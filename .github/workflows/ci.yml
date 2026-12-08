@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.15.0
+
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: lightparty
+          POSTGRES_PASSWORD: lightparty
+          POSTGRES_DB: lightparty
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U lightparty -d lightparty"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+    env:
+      TEST_DATABASE_URL: postgres://lightparty:lightparty@localhost:5432/lightparty?sslmode=disable
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Install migrate
+        run: go install -tags postgres github.com/golang-migrate/migrate/v4/cmd/migrate@v4.20.1
+      - name: Apply migrations
+        run: migrate -path db/migrations -database "$TEST_DATABASE_URL" up
+      - name: Verify sqlc output is up to date
+        run: |
+          go install github.com/sqlc-dev/sqlc/cmd/sqlc@v1.31.1
+          sqlc generate -f db/sqlc.yaml
+          git diff --exit-code -- internal/db
+      - name: Unit + integration tests
+        run: go test -race -count=1 -tags integration ./...
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Fetch DaisyUI bundles
+        run: make daisyui-install
+      - name: Build production image
+        run: docker build -t light-party:ci .
+      - name: Build dev image
+        run: docker build -f Dockerfile.dev -t light-party-dev:ci .

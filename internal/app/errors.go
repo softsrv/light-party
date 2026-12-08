@@ -1,0 +1,34 @@
+package app
+
+import (
+	"errors"
+	"fmt"
+	"time"
+)
+
+var (
+	ErrInvalidCredentials   = errors.New("invalid email or password")
+	ErrAccountLocked        = errors.New("account is temporarily locked")
+	ErrUserNotFound         = errors.New("user not found")
+	ErrTokenNotFound        = errors.New("token not found")
+	ErrTokenRevoked         = errors.New("token has been revoked")
+	ErrTokenExpired         = errors.New("token has expired")
+	ErrTokenInvalid         = errors.New("token is invalid")
+	ErrTokenUsed            = errors.New("token has already been used")
+	ErrEmailAlreadyVerified = errors.New("email is already verified")
+	ErrForbidden            = errors.New("access denied")
+	ErrPhotoNotFound        = errors.New("photo not found")
+	ErrPhotoTooLarge        = errors.New("photo is too large")
+	ErrPhotoUnsupported     = errors.New("photo must be a JPEG, PNG, or WebP image")
+	ErrPhotoLimitReached    = errors.New("photo limit reached")
+)
+
+// RateLimitedError is returned when an operation is attempted too frequently.
+// RetryAt is the earliest time the caller may try again.
+type RateLimitedError struct {
+	RetryAt time.Time
+}
+
+func (e RateLimitedError) Error() string {
+	return fmt.Sprintf("rate limited: retry after %s", e.RetryAt.Format(time.RFC3339))
+}
