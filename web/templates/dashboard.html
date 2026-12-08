@@ -1,0 +1,39 @@
+{{define "title"}}Dashboard{{end}}
+
+{{define "width"}}max-w-3xl{{end}}
+
+{{define "content"}}
+<div class="space-y-6">
+  <div class="card bg-base-100 shadow-xl">
+    <div class="card-body">
+      <h2 class="card-title">Welcome back</h2>
+      <p class="text-base-content/70">{{.User.Email}}</p>
+    </div>
+  </div>
+
+  <div class="card bg-base-100 shadow-xl">
+    <div class="card-body space-y-4">
+      <div>
+        <h2 class="card-title">Your house photos</h2>
+        <p class="text-sm text-base-content/70">
+          Upload a photo of your house, inside or out. JPEG, PNG, or WebP up to {{.MaxMB}} MB.
+        </p>
+      </div>
+
+      <form data-reset-on-success action="/photos" method="post" enctype="multipart/form-data"
+            hx-post="/photos" hx-encoding="multipart/form-data"
+            hx-target="#photo-gallery" hx-swap="outerHTML"
+            class="flex flex-col gap-3 sm:flex-row sm:items-center">
+        <input type="file" name="photo" accept="image/jpeg,image/png,image/webp" required
+               class="file-input file-input-bordered w-full sm:flex-1" />
+        <button type="submit" class="btn btn-primary">
+          <span class="loading loading-spinner loading-sm htmx-indicator"></span>
+          Upload
+        </button>
+      </form>
+
+      {{template "partials/photo-gallery.html" .}}
+    </div>
+  </div>
+</div>
+{{end}}

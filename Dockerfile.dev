@@ -1,0 +1,25 @@
+# Development image: Go toolchain + hot-reload tooling. Source is NOT copied in;
+# compose.dev.yaml bind-mounts the repo at /src so air and Tailwind see edits live.
+FROM golang:1.27-alpine
+
+RUN apk add --no-cache curl libstdc++ libgcc git
+
+# Tailwind CSS standalone CLI — same version and checksums as the prod Dockerfile.
+RUN ARCH=$(uname -m) && \
+    if [ "$ARCH" = "aarch64" ]; then \
+        TW_ARCH="arm64-musl"; \
+        TW_HASH="9c106e815ce7ea99a65f91c13be2c51f00388dd3c0127c7a13a38f76cd1e26aa"; \
+    else \
+        TW_ARCH="x64-musl"; \
+        TW_HASH="d861210e7c772e3b8a8b302d51bd4c8e2ab2e6f5dcb7545b16da6e9676c99079"; \
+    fi && \
+    curl -fsSL "https://github.com/tailwindlabs/tailwindcss/releases/download/v4.3.0/tailwindcss-linux-${TW_ARCH}" \
+         -o /usr/local/bin/tailwindcss && \
+    echo "${TW_HASH}  /usr/local/bin/tailwindcss" | sha256sum -c && \
+    chmod +x /usr/local/bin/tailwindcss
+
+# air (hot reload) and golang-migrate (with only the postgres driver).
+RUN go install github.com/air-verse/air@v1.67.5 && \
+    go install -tags postgres github.com/golang-migrate/migrate/v4/cmd/migrate@v4.20.1
+
+WORKDIR /src

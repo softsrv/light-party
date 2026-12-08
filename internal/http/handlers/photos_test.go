@@ -1,0 +1,213 @@
+package handlers_test
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/google/uuid"
+
+	"github.com/softsrv/light-party/internal/app"
+	"github.com/softsrv/light-party/internal/db"
+	"github.com/softsrv/light-party/internal/http/handlers"
+)
+
+type stubPhotoService struct {
+	uploaded []byte
+	uploadFn func([]byte) error
+	photos   map[uuid.UUID]db.Photo // keyed by photo ID
+	owner    uuid.UUID
+}
+
+func (s *stubPhotoService) Upload(_ context.Context, _ uuid.UUID, r io.Reader) (db.Photo, error) {
+	b, err := io.ReadAll(r)
+	if err != nil {
+		return db.Photo{}, err
+	}
+	s.uploaded = b
+	if s.uploadFn != nil {
+		if err := s.uploadFn(b); err != nil {
+			return db.Photo{}, err
+		}
+	}
+	return db.Photo{ID: uuid.New()}, nil
+}
+
+func (s *stubPhotoService) List(context.Context, uuid.UUID) ([]db.Photo, error) {
+	out := []db.Photo{}
+	for _, p := range s.photos {
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+func (s *stubPhotoService) Open(_ context.Context, userID, photoID uuid.UUID) (db.Photo, io.ReadCloser, error) {
+	p, ok := s.photos[photoID]
+	if !ok || userID != s.owner {
+		return db.Photo{}, nil, app.ErrPhotoNotFound
+	}
+	return p, io.NopCloser(strings.NewReader("imgbytes")), nil
+}
+
+func (s *stubPhotoService) Delete(_ context.Context, userID, photoID uuid.UUID) error {
+	if _, ok := s.photos[photoID]; !ok || userID != s.owner {
+		return app.ErrPhotoNotFound
+	}
+	delete(s.photos, photoID)
+	return nil
+}
+
+func (s *stubPhotoService) MaxBytes() int64 { return 10 << 20 }
+
+func multipartBody(t *testing.T, field, filename string, data []byte) (*bytes.Buffer, string) {
+	t.Helper()
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	if err := mw.WriteField("other", "ignored"); err != nil {
+		t.Fatal(err)
+	}
+	fw, err := mw.CreateFormFile(field, filename)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fw.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return &buf, mw.FormDataContentType()
+}
+
+func TestPhotoUpload_StreamsFileToService(t *testing.T) {
+	t.Parallel()
+	stub := &stubPhotoService{}
+	h := handlers.NewPhotoHandler(stub, newTestRenderer(t))
+
+	protected, req := authedRequest(t, h.Upload, uuid.New(), http.MethodPost, "/photos")
+	body, ct := multipartBody(t, "photo", "house.jpg", []byte("filecontents"))
+	req.Body = io.NopCloser(body)
+	req.Header.Set("Content-Type", ct)
+	req.Header.Set("HX-Request", "true")
+	rr := httptest.NewRecorder()
+	protected.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rr.Code)
+	}
+	if string(stub.uploaded) != "filecontents" {
+		t.Errorf("service received %q", stub.uploaded)
+	}
+	if got := rr.Body.String(); got != "photos:0 error:" {
+		t.Errorf("body = %q", got)
+	}
+}
+
+func TestPhotoUpload_ErrorsRenderInline(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name     string
+		field    string
+		err      error
+		wantCode int
+		wantMsg  string
+	}{
+		{"missing file", "notphoto", nil, http.StatusBadRequest, "Choose a photo"},
+		{"unsupported", "photo", app.ErrPhotoUnsupported, http.StatusUnsupportedMediaType, "JPEG, PNG, or WebP"},
+		{"too large", "photo", app.ErrPhotoTooLarge, http.StatusRequestEntityTooLarge, "limit is 10 MB"},
+		{"limit reached", "photo", app.ErrPhotoLimitReached, http.StatusConflict, "photo limit"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			stub := &stubPhotoService{uploadFn: func([]byte) error { return tc.err }}
+			h := handlers.NewPhotoHandler(stub, newTestRenderer(t))
+
+			protected, req := authedRequest(t, h.Upload, uuid.New(), http.MethodPost, "/photos")
+			body, ct := multipartBody(t, tc.field, "x.jpg", []byte("x"))
+			req.Body = io.NopCloser(body)
+			req.Header.Set("Content-Type", ct)
+			rr := httptest.NewRecorder()
+			protected.ServeHTTP(rr, req)
+
+			if rr.Code != tc.wantCode {
+				t.Errorf("status = %d, want %d", rr.Code, tc.wantCode)
+			}
+			if !strings.Contains(rr.Body.String(), tc.wantMsg) {
+				t.Errorf("body = %q, want it to contain %q", rr.Body.String(), tc.wantMsg)
+			}
+		})
+	}
+}
+
+func TestPhotoServe_OwnerOnly(t *testing.T) {
+	t.Parallel()
+	owner := uuid.New()
+	photoID := uuid.New()
+	stub := &stubPhotoService{
+		owner:  owner,
+		photos: map[uuid.UUID]db.Photo{photoID: {ID: photoID, UserID: owner, ContentType: "image/jpeg", SizeBytes: 8}},
+	}
+	h := handlers.NewPhotoHandler(stub, newTestRenderer(t))
+
+	serve := func(userID uuid.UUID, id string) *httptest.ResponseRecorder {
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /photos/{id}", h.Serve)
+		protected, req := authedRequest(t, mux.ServeHTTP, userID, http.MethodGet, "/photos/"+id)
+		rr := httptest.NewRecorder()
+		protected.ServeHTTP(rr, req)
+		return rr
+	}
+
+	rr := serve(owner, photoID.String())
+	if rr.Code != http.StatusOK {
+		t.Fatalf("owner: status = %d, want 200", rr.Code)
+	}
+	if rr.Header().Get("Content-Type") != "image/jpeg" {
+		t.Errorf("Content-Type = %q", rr.Header().Get("Content-Type"))
+	}
+	if !strings.HasPrefix(rr.Header().Get("Cache-Control"), "private") {
+		t.Errorf("Cache-Control = %q, want private", rr.Header().Get("Cache-Control"))
+	}
+	if rr.Body.String() != "imgbytes" {
+		t.Errorf("body = %q", rr.Body.String())
+	}
+
+	if rr := serve(uuid.New(), photoID.String()); rr.Code != http.StatusNotFound {
+		t.Errorf("other user: status = %d, want 404", rr.Code)
+	}
+	if rr := serve(owner, "not-a-uuid"); rr.Code != http.StatusNotFound {
+		t.Errorf("bad id: status = %d, want 404", rr.Code)
+	}
+}
+
+func TestPhotoDelete_OwnerOnly(t *testing.T) {
+	t.Parallel()
+	owner := uuid.New()
+	photoID := uuid.New()
+	stub := &stubPhotoService{owner: owner, photos: map[uuid.UUID]db.Photo{photoID: {ID: photoID}}}
+	h := handlers.NewPhotoHandler(stub, newTestRenderer(t))
+
+	del := func(userID uuid.UUID) *httptest.ResponseRecorder {
+		mux := http.NewServeMux()
+		mux.HandleFunc("DELETE /photos/{id}", h.Delete)
+		protected, req := authedRequest(t, mux.ServeHTTP, userID, http.MethodDelete, "/photos/"+photoID.String())
+		req.Header.Set("HX-Request", "true")
+		rr := httptest.NewRecorder()
+		protected.ServeHTTP(rr, req)
+		return rr
+	}
+
+	if rr := del(uuid.New()); rr.Code != http.StatusNotFound {
+		t.Errorf("other user: status = %d, want 404", rr.Code)
+	}
+	rr := del(owner)
+	if rr.Code != http.StatusOK || rr.Body.String() != "photos:0 error:" {
+		t.Errorf("owner: status = %d body = %q", rr.Code, rr.Body.String())
+	}
+}

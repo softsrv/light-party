@@ -1,0 +1,28 @@
+{{define "partials/photo-gallery.html"}}
+<div id="photo-gallery" class="space-y-4">
+  {{if .Error}}{{template "partials/error.html" .}}{{end}}
+
+  {{if .Photos}}
+  <ul class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+    {{range .Photos}}
+    <li class="card card-compact bg-base-200">
+      <figure class="aspect-[4/3] bg-base-300">
+        <img src="/photos/{{.ID}}" alt="House photo uploaded {{.CreatedAt.Time.Format "Jan 2, 2006"}}"
+             loading="lazy" class="h-full w-full object-cover" />
+      </figure>
+      <div class="card-body flex-row items-center justify-between">
+        <span class="text-sm text-base-content/70">{{.CreatedAt.Time.Format "Jan 2, 2006"}}</span>
+        <button type="button" class="btn btn-ghost btn-sm text-error"
+                hx-delete="/photos/{{.ID}}" hx-target="#photo-gallery" hx-swap="outerHTML"
+                hx-confirm="Delete this photo?">
+          Delete
+        </button>
+      </div>
+    </li>
+    {{end}}
+  </ul>
+  {{else}}
+  <p class="text-center text-sm text-base-content/60 py-6">No photos yet. Upload one to get started.</p>
+  {{end}}
+</div>
+{{end}}

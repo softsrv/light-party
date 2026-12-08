@@ -1,0 +1,86 @@
+# Local development stack, driven by `make dev`. Three containers:
+#   light-party-postgres  database (data persists in the light-party-pgdata volume)
+#   light-party-smtp4dev  catches all outgoing email; inbox UI on :5000
+#   light-party-dev       the app, hot-reloaded by air from the bind-mounted source
+#
+# Values below can be overridden from .env (compose reads it for ${...}).
+name: light-party
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: light-party-postgres
+    environment:
+      POSTGRES_USER: lightparty
+      POSTGRES_PASSWORD: lightparty
+      POSTGRES_DB: lightparty
+    ports:
+      - "${DEV_POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lightparty -d lightparty"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  smtp4dev:
+    image: rnwood/smtp4dev
+    container_name: light-party-smtp4dev
+    ports:
+      - "${DEV_SMTP_PORT:-2525}:25"
+      - "${DEV_SMTP_WEB_PORT:-5000}:80"
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile.dev
+    image: light-party-dev
+    container_name: light-party-dev
+    init: true # forward signals so Ctrl-C / `make dev-down` stop air promptly
+    depends_on:
+      postgres:
+        condition: service_healthy
+      smtp4dev:
+        condition: service_started
+    ports:
+      - "${PORT:-8080}:8080"
+    environment:
+      APP_ENV: development
+      PORT: "8080"
+      APP_BASE_URL: http://localhost:${PORT:-8080}
+      # Container-network addresses; these intentionally ignore .env's host values.
+      DATABASE_URL: postgres://lightparty:lightparty@postgres:5432/lightparty?sslmode=disable
+      SMTP_HOST: smtp4dev
+      SMTP_PORT: "25"
+      SMTP_USERNAME: ""
+      SMTP_PASSWORD: ""
+      SMTP_FROM_EMAIL: ${SMTP_FROM_EMAIL:-noreply@lightparty.local}
+      SMTP_FROM_NAME: ${SMTP_FROM_NAME:-Light Party}
+      JWT_SECRET: ${JWT_SECRET:-dev-only-insecure-jwt-secret-change-me-0123456789}
+      BCRYPT_COST: ${BCRYPT_COST:-12}
+      PHOTO_STORAGE_DIR: /src/data/photos
+      PHOTO_MAX_MB: ${PHOTO_MAX_MB:-15}
+      PHOTO_MAX_PER_USER: ${PHOTO_MAX_PER_USER:-20}
+    volumes:
+      - .:/src
+      - gomod:/go/pkg/mod
+      - gobuild:/root/.cache/go-build
+    # Migrate, then run Tailwind's watcher in the background and air in the
+    # foreground. `exec` makes air the main process so it receives SIGTERM.
+    command:
+      - sh
+      - -c
+      - |
+        set -e
+        migrate -path db/migrations -database "$$DATABASE_URL" up
+        tailwindcss -i ./web/static/css/app.css -o ./web/static/css/dist/app.css --watch=always &
+        exec air -c .air.toml
+
+volumes:
+  pgdata:
+    name: light-party-pgdata
+  gomod:
+    name: light-party-gomod
+  gobuild:
+    name: light-party-gobuild
