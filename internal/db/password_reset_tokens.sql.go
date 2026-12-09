@@ -89,6 +89,17 @@ func (q *Queries) InsertPasswordResetToken(ctx context.Context, arg InsertPasswo
 	return i, err
 }
 
+const lockPasswordResetsForEmail = `-- name: LockPasswordResetsForEmail :exec
+SELECT pg_advisory_xact_lock(hashtextextended('password_reset:' || $1::text, 0))
+`
+
+// Serializes the per-address reset cap: held until the transaction ends, so
+// the count below and the insert that follows are one decision per address.
+func (q *Queries) LockPasswordResetsForEmail(ctx context.Context, email string) error {
+	_, err := q.db.Exec(ctx, lockPasswordResetsForEmail, email)
+	return err
+}
+
 const markPasswordResetTokenUsed = `-- name: MarkPasswordResetTokenUsed :exec
 UPDATE password_reset_tokens SET used_at = NOW() WHERE id = $1
 `

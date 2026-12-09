@@ -9,6 +9,11 @@ SELECT * FROM password_reset_tokens WHERE token_hash = $1 LIMIT 1;
 -- name: MarkPasswordResetTokenUsed :exec
 UPDATE password_reset_tokens SET used_at = NOW() WHERE id = $1;
 
+-- name: LockPasswordResetsForEmail :exec
+-- Serializes the per-address reset cap: held until the transaction ends, so
+-- the count below and the insert that follows are one decision per address.
+SELECT pg_advisory_xact_lock(hashtextextended('password_reset:' || sqlc.arg(email)::text, 0));
+
 -- name: CountRecentPasswordResetsByEmail :one
 SELECT COUNT(*) FROM password_reset_tokens prt
 JOIN users u ON u.id = prt.user_id

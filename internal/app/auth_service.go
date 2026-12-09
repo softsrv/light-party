@@ -26,7 +26,8 @@ const (
 
 	// passwordResetsPerHour caps reset requests per address; the window is
 	// the one hour in CountRecentPasswordResetsByEmail. This is the only
-	// counter of the forgot-password per-address cap.
+	// counter of the forgot-password per-address cap, decided under a
+	// per-address lock by issueCappedResetToken.
 	passwordResetsPerHour = 3
 )
 
@@ -280,31 +281,26 @@ func (s *AuthService) RequestPasswordReset(ctx context.Context, rawEmail string)
 		return fmt.Errorf("get user: %w", err)
 	}
 
-	count, err := s.q.CountRecentPasswordResetsByEmail(ctx, normalizedEmail)
-	if err != nil {
-		return fmt.Errorf("count resets: %w", err)
-	}
-	if count >= passwordResetsPerHour {
-		return nil
-	}
-
 	rawToken, hashedToken, err := auth.GenerateResetToken()
 	if err != nil {
 		return fmt.Errorf("generate reset token: %w", err)
 	}
-
 	id, err := uuid.NewV7()
 	if err != nil {
 		return fmt.Errorf("generate token id: %w", err)
 	}
-	_, err = s.q.InsertPasswordResetToken(ctx, db.InsertPasswordResetTokenParams{
+
+	issued, err := s.issueCappedResetToken(ctx, normalizedEmail, db.InsertPasswordResetTokenParams{
 		ID:        id,
 		UserID:    user.ID,
 		TokenHash: hashedToken,
 		ExpiresAt: pgtype.Timestamptz{Time: time.Now().Add(time.Hour), Valid: true},
 	})
 	if err != nil {
-		return fmt.Errorf("insert reset token: %w", err)
+		return err
+	}
+	if !issued {
+		return nil
 	}
 
 	resetURL := fmt.Sprintf("%s/reset-password?token=%s", s.cfg.AppBaseURL, rawToken)
@@ -316,6 +312,39 @@ func (s *AuthService) RequestPasswordReset(ctx context.Context, rawEmail string)
 	})
 
 	return nil
+}
+
+// issueCappedResetToken decides the per-address cap and inserts the token as
+// one serialized step: inside one transaction it takes a per-address advisory
+// lock, counts the address's resets in the last hour and inserts only when
+// under passwordResetsPerHour. Overlapping requests for one address wait on
+// the lock, so they cannot both see the same count. issued is false when the
+// address is at the cap.
+func (s *AuthService) issueCappedResetToken(ctx context.Context, normalizedEmail string, arg db.InsertPasswordResetTokenParams) (issued bool, err error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, fmt.Errorf("begin tx: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+
+	qtx := s.q.WithTx(tx)
+	if err := qtx.LockPasswordResetsForEmail(ctx, normalizedEmail); err != nil {
+		return false, fmt.Errorf("lock resets: %w", err)
+	}
+	count, err := qtx.CountRecentPasswordResetsByEmail(ctx, normalizedEmail)
+	if err != nil {
+		return false, fmt.Errorf("count resets: %w", err)
+	}
+	if count >= passwordResetsPerHour {
+		return false, nil
+	}
+	if _, err := qtx.InsertPasswordResetToken(ctx, arg); err != nil {
+		return false, fmt.Errorf("insert reset token: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, fmt.Errorf("commit: %w", err)
+	}
+	return true, nil
 }
 
 // CompletePasswordReset validates the token and updates the user's password.

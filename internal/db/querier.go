@@ -37,6 +37,9 @@ type Querier interface {
 	ListActiveRefreshTokensByUserID(ctx context.Context, userID uuid.UUID) ([]RefreshToken, error)
 	ListPhotosByUserID(ctx context.Context, userID uuid.UUID) ([]Photo, error)
 	LockAccount(ctx context.Context, arg LockAccountParams) error
+	// Serializes the per-address reset cap: held until the transaction ends, so
+	// the count below and the insert that follows are one decision per address.
+	LockPasswordResetsForEmail(ctx context.Context, email string) error
 	MarkPasswordResetTokenUsed(ctx context.Context, id uuid.UUID) error
 	MarkVerificationCodeUsed(ctx context.Context, id uuid.UUID) error
 	ResetLoginAttempts(ctx context.Context, id uuid.UUID) error
