@@ -2,6 +2,7 @@ package handlers_test
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -310,6 +311,40 @@ func TestResendVerification_Success(t *testing.T) {
 	}
 	if got := rr.Header().Get("Location"); got != "/verify-email?resent=1" {
 		t.Errorf("redirect = %q, want /verify-email?resent=1", got)
+	}
+}
+
+// TestForgotPassword_AlwaysOKSameBody: whatever the service answers (nil for an
+// unknown, under-cap or capped address, or an error), the client gets the same
+// 200 and flash body, never a 429.
+func TestForgotPassword_AlwaysOKSameBody(t *testing.T) {
+	t.Parallel()
+	const want = "flash:If that email is registered, a reset link has been sent."
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{"service nil", nil},
+		{"service error", errors.New("db down")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			stub := &stubAuthService{
+				reqResetFn: func(context.Context, string) error { return tc.err },
+			}
+			h := handlers.NewAuthHandler(stub, newTestRenderer(t), false, 0)
+
+			rr := httptest.NewRecorder()
+			h.ForgotPassword(rr, postForm(url.Values{"email": {" A@B.com "}}))
+
+			if rr.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200", rr.Code)
+			}
+			if got := rr.Body.String(); got != want {
+				t.Errorf("body = %q, want %q", got, want)
+			}
+		})
 	}
 }
 

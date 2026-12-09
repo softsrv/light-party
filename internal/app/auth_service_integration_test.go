@@ -151,6 +151,43 @@ func TestIntegration_PasswordReset(t *testing.T) {
 	}
 }
 
+func TestIntegration_PasswordResetCap(t *testing.T) {
+	pool := testDB(t)
+	svc := testAuthService(t, pool)
+	ctx := context.Background()
+
+	user, err := svc.Register(ctx, "reset-cap@example.com", "oldpassword123")
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = pool.Exec(ctx, "DELETE FROM password_reset_tokens WHERE user_id = $1", user.ID)
+		_, _ = pool.Exec(ctx, "DELETE FROM users WHERE id = $1", user.ID)
+	})
+
+	// Case and spacing variants of one address share one cap.
+	variants := []string{
+		"reset-cap@example.com",
+		" Reset-Cap@Example.com",
+		"RESET-CAP@EXAMPLE.COM ",
+		"  reset-cap@Example.com  ",
+	}
+	for _, v := range variants {
+		if err := svc.RequestPasswordReset(ctx, v); err != nil {
+			t.Fatalf("RequestPasswordReset(%q): %v", v, err)
+		}
+	}
+
+	var n int
+	if err := pool.QueryRow(ctx,
+		"SELECT count(*) FROM password_reset_tokens WHERE user_id = $1", user.ID).Scan(&n); err != nil {
+		t.Fatalf("count tokens: %v", err)
+	}
+	if n != 3 {
+		t.Errorf("password_reset_tokens rows = %d, want 3", n)
+	}
+}
+
 func TestIntegration_AccountLockout(t *testing.T) {
 	pool := testDB(t)
 	svc := testAuthService(t, pool)

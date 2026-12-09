@@ -23,6 +23,11 @@ import (
 const (
 	maxFailedLoginAttempts = 10
 	lockDuration           = time.Hour
+
+	// passwordResetsPerHour caps reset requests per address; the window is
+	// the one hour in CountRecentPasswordResetsByEmail. This is the only
+	// counter of the forgot-password per-address cap.
+	passwordResetsPerHour = 3
 )
 
 // DeviceMeta holds metadata captured from the HTTP request.
@@ -279,7 +284,7 @@ func (s *AuthService) RequestPasswordReset(ctx context.Context, rawEmail string)
 	if err != nil {
 		return fmt.Errorf("count resets: %w", err)
 	}
-	if count >= 3 {
+	if count >= passwordResetsPerHour {
 		return nil
 	}
 
