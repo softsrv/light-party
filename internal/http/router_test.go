@@ -1,10 +1,13 @@
 package http
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"html/template"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -13,15 +16,21 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/yuin/goldmark"
 	mdast "github.com/yuin/goldmark/ast"
 	"github.com/yuin/goldmark/extension"
 	east "github.com/yuin/goldmark/extension/ast"
 	"github.com/yuin/goldmark/text"
+	"golang.org/x/crypto/bcrypt"
 
-	"github.com/softsrv/light-party/internal/http/middleware"
+	"github.com/softsrv/light-party/internal/app"
+	"github.com/softsrv/light-party/internal/db"
+	"github.com/softsrv/light-party/internal/email"
+	"github.com/softsrv/light-party/internal/http/handlers"
+	"github.com/softsrv/light-party/web"
 )
 
 const forgotRoute = "POST /auth/forgot-password"
@@ -239,7 +248,7 @@ func emailKeyFuncs(files []*ast.File) (inspected, offenders []string) {
 
 // limiterCall is the argument list of a middleware.NewRateLimiter call.
 type limiterCall struct {
-	limit, window, key ast.Expr
+	limit, window ast.Expr
 }
 
 // forgotLimiter finds the NewRateLimiter call whose limiter wraps the forgot
@@ -287,7 +296,7 @@ func forgotLimiter(f *ast.File) (limiterCall, error) {
 			return true
 		}
 		if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "NewRateLimiter" {
-			out = &limiterCall{limit: call.Args[1], window: call.Args[2], key: call.Args[3]}
+			out = &limiterCall{limit: call.Args[1], window: call.Args[2]}
 		}
 		return true
 	})
@@ -298,17 +307,15 @@ func forgotLimiter(f *ast.File) (limiterCall, error) {
 }
 
 // forgotLimiterViolations returns what is wrong with the forgot-password
-// limiter in f: the key must be the ipKey ident, the limit its own literal
-// (not the service's per-address 3), the window time.Hour.
+// limiter's literal arguments in f: the limit its own integer literal (not the
+// service's per-address 3), the window time.Hour. What the key resolves to is
+// proven by driving the built router (TestForgotPasswordLimiterIsPerIP).
 func forgotLimiterViolations(f *ast.File) []string {
 	lc, err := forgotLimiter(f)
 	if err != nil {
 		return []string{err.Error()}
 	}
 	var v []string
-	if id, ok := lc.key.(*ast.Ident); !ok || id.Name != "ipKey" {
-		v = append(v, "forgot-password limiter is not keyed on the ipKey variable")
-	}
 	if n, ok := intLit(lc.limit); !ok {
 		v = append(v, "forgot-password limiter limit is not an integer literal")
 	} else if n == 3 {
@@ -390,7 +397,7 @@ func TestForgotPasswordLimiterNotEmailKeyed(t *testing.T) {
 		}
 	})
 
-	t.Run("real router keys the forgot-password limiter on ipKey", func(t *testing.T) {
+	t.Run("real router builds the forgot-password limiter from its own literals", func(t *testing.T) {
 		if v := forgotLimiterViolations(parseFile(t, "router.go")); len(v) > 0 {
 			t.Fatalf("forgot-password limiter: %v", v)
 		}
@@ -478,7 +485,7 @@ func Fake(r *http.Request) string { return r.FormValue("email") }`
 		}
 	})
 
-	t.Run("detector flags a forgot-password limiter not keyed on ipKey", func(t *testing.T) {
+	t.Run("detector flags a forgot-password limiter with the wrong literals", func(t *testing.T) {
 		const tmpl = `package http
 func f() {
 	ipKey := middleware.IPKeyFunc(0)
@@ -487,9 +494,8 @@ func f() {
 	mux.Handle("POST /auth/forgot-password", forgotRL.Middleware(h))
 }`
 		bad := [][3]string{
-			{"10", "time.Hour", "middleware.FormEmailKeyFunc"},
-			{"10", "time.Hour", "otherKey"},
 			{"3", "time.Hour", "ipKey"},
+			{"limit", "time.Hour", "ipKey"},
 			{"10", "time.Minute", "ipKey"},
 		}
 		for _, b := range bad {
@@ -520,36 +526,104 @@ func TestForgotPasswordLimiterIsPerIP(t *testing.T) {
 		t.Fatalf("forgot-password limit = %v (literal %v), want its own literal 10", limit, ok)
 	}
 
-	// Drive the real limiter with the router's limit and key: one IP, a
-	// different email on every request.
-	rl := middleware.NewRateLimiter(t.Context(), limit, time.Hour, middleware.IPKeyFunc(0))
-	h := rl.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	send := func(ip, email string) *httptest.ResponseRecorder {
-		form := url.Values{"email": {email}}
+	// Drive the registered route of the router as built, with its production
+	// limiter and the real handler. Each request carries a different email and
+	// a different refresh-token cookie, so only a key on the client IP puts
+	// them in one bucket.
+	t.Run("direct clients", func(t *testing.T) {
+		send := routerSender(t, 0)
+		for i := 0; i < limit; i++ {
+			rec := send("192.0.2.1", "", fmt.Sprintf("user%d@example.com", i), i)
+			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), forgotFlash) {
+				t.Fatalf("request %d: status %d body %q, want 200 with the flash", i+1, rec.Code, rec.Body.String())
+			}
+		}
+		for i, email := range []string{"user0@example.com", "never-seen@example.com", "USER0@EXAMPLE.COM"} {
+			rec := send("192.0.2.1", "", email, 100+i)
+			if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") == "" {
+				t.Errorf("email %q over the limit: status %d Retry-After %q, want 429 with Retry-After",
+					email, rec.Code, rec.Header().Get("Retry-After"))
+			}
+		}
+		// Another client has its own quota: the key is the IP, not the email.
+		if rec := send("192.0.2.2", "", "user0@example.com", 200); rec.Code != http.StatusOK {
+			t.Errorf("other IP: status %d, want 200", rec.Code)
+		}
+	})
+
+	// Behind a trusted proxy the client is the forwarded address, so the route
+	// is keyed by IPKeyFunc(cfg.TrustedProxyCount), not the socket peer.
+	t.Run("behind a trusted proxy", func(t *testing.T) {
+		send := routerSender(t, 1)
+		for i := 0; i < limit; i++ {
+			if rec := send("10.0.0.1", "198.51.100.1", fmt.Sprintf("p%d@example.com", i), i); rec.Code != http.StatusOK {
+				t.Fatalf("request %d: status %d, want 200", i+1, rec.Code)
+			}
+		}
+		if rec := send("10.0.0.1", "198.51.100.1", "other@example.com", 50); rec.Code != http.StatusTooManyRequests {
+			t.Errorf("same forwarded client over the limit: status %d, want 429", rec.Code)
+		}
+		if rec := send("10.0.0.1", "198.51.100.2", "p0@example.com", 51); rec.Code != http.StatusOK {
+			t.Errorf("second forwarded client through the same proxy: status %d, want 200", rec.Code)
+		}
+	})
+}
+
+const forgotFlash = "If that email is registered, a reset link has been sent."
+
+// noUserDB is the database seen by the real AuthService in the route test:
+// every lookup finds no row, so RequestPasswordReset takes its unknown-email
+// path and the handler answers its 200 flash without a Postgres.
+type noUserDB struct{}
+
+func (noUserDB) Exec(context.Context, string, ...interface{}) (pgconn.CommandTag, error) {
+	return pgconn.CommandTag{}, errors.New("noUserDB: unexpected Exec")
+}
+
+func (noUserDB) Query(context.Context, string, ...interface{}) (pgx.Rows, error) {
+	return nil, errors.New("noUserDB: unexpected Query")
+}
+
+func (noUserDB) QueryRow(context.Context, string, ...interface{}) pgx.Row { return noRow{} }
+
+type noRow struct{}
+
+func (noRow) Scan(...any) error { return pgx.ErrNoRows }
+
+// routerSender builds the production router with NewRouter and returns a
+// function posting the forgot-password form to it from peer, optionally
+// forwarded for client, with the given email and a refresh-token cookie unique
+// to n.
+func routerSender(t *testing.T, trustedProxies int) func(peer, client, email string, n int) *httptest.ResponseRecorder {
+	t.Helper()
+	q := db.New(noUserDB{})
+	base, err := template.ParseFS(web.FS, "templates/base.html")
+	if err != nil {
+		t.Fatalf("parse base template: %v", err)
+	}
+	if _, err := base.ParseFS(web.FS, "templates/partials/*.html"); err != nil {
+		t.Fatalf("parse partials: %v", err)
+	}
+	router := NewRouter(t.Context(), RouterConfig{
+		Queries:           q,
+		AuthSvc:           app.NewAuthService(q, nil, &email.NoopMailer{}, app.AuthServiceConfig{BCryptCost: bcrypt.MinCost}),
+		PhotoSvc:          app.NewPhotoService(nil, nil, app.PhotoServiceConfig{}),
+		Renderer:          handlers.NewTemplateRenderer(base, web.FS, "templates"),
+		JWTSecret:         "router-test-secret-at-least-32-bytes!!",
+		TrustedProxyCount: trustedProxies,
+	})
+	return func(peer, client, addr string, n int) *httptest.ResponseRecorder {
+		form := url.Values{"email": {addr}}
 		req := httptest.NewRequest(http.MethodPost, "/auth/forgot-password", strings.NewReader(form.Encode()))
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		req.RemoteAddr = ip + ":4000"
+		req.AddCookie(&http.Cookie{Name: "refresh_token", Value: fmt.Sprintf("refresh-token-%04d-unique", n)})
+		if client != "" {
+			req.Header.Set("X-Forwarded-For", client)
+		}
+		req.RemoteAddr = peer + ":4000"
 		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
+		router.ServeHTTP(rec, req)
 		return rec
-	}
-	for i := 0; i < limit; i++ {
-		if rec := send("192.0.2.1", fmt.Sprintf("user%d@example.com", i)); rec.Code != http.StatusOK {
-			t.Fatalf("request %d: status %d, want 200", i+1, rec.Code)
-		}
-	}
-	for _, email := range []string{"user0@example.com", "never-seen@example.com", "USER0@EXAMPLE.COM"} {
-		rec := send("192.0.2.1", email)
-		if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") == "" {
-			t.Errorf("email %q over the limit: status %d Retry-After %q, want 429 with Retry-After",
-				email, rec.Code, rec.Header().Get("Retry-After"))
-		}
-	}
-	// Another client is not affected: the key is the IP, not the email.
-	if rec := send("192.0.2.2", "user0@example.com"); rec.Code != http.StatusOK {
-		t.Errorf("other IP: status %d, want 200", rec.Code)
 	}
 }
 
