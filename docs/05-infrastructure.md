@@ -251,7 +251,7 @@ No production deployment exists yet, and no host or platform is named. Not decid
 
 ### Logs
 
-The app writes logs to stdout only. With `APP_ENV=production` they are JSON at Info level; otherwise they are text at Debug level (`cmd/app/main.go`). Not decided yet: which collector reads the stdout stream, and where logs are kept.
+The app's structured logs go to stdout through the handler installed by `setupLogger` (`cmd/app/main.go`): with `APP_ENV=production` they are JSON at Info level; otherwise they are text at Debug level. Not everything goes through that handler. Configuration is loaded before the handler is installed, so a startup failure such as a missing required setting (for example `APP_BASE_URL`) or a too-short `JWT_SECRET` is logged by Go's default logger to stderr, in plain text, before the process exits. After the handler is installed, Go's `log` package output is routed into it too, so `net/http` server diagnostics (the server sets no `ErrorLog`), including panics recovered from a request handler, reach stdout through it. A panic that crashes the process prints its stack trace to stderr. A collector must therefore capture both stdout and stderr. Not decided yet: which collector reads them, and where logs are kept.
 
 ### Release
 
