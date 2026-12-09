@@ -103,12 +103,6 @@ func IPKeyFunc(trustedProxies int) func(*http.Request) string {
 	}
 }
 
-// FormEmailKeyFunc extracts the email field from the form body.
-func FormEmailKeyFunc(r *http.Request) string {
-	_ = r.ParseForm()
-	return "email:" + r.FormValue("email")
-}
-
 // CookieRefreshTokenKeyFunc extracts the refresh token cookie as the rate-limit key.
 func CookieRefreshTokenKeyFunc(r *http.Request) string {
 	if c, err := r.Cookie("refresh_token"); err == nil {
