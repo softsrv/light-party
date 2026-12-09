@@ -3,206 +3,209 @@ package docs_test
 import (
 	"fmt"
 	"os"
-	"regexp"
 	"strings"
 	"testing"
+	"unicode"
+
+	"github.com/yuin/goldmark"
+	"github.com/yuin/goldmark/ast"
+	"github.com/yuin/goldmark/text"
 )
 
 const templatePurpose = "A production-ready web application built for longevity"
 
-// htmlTag matches an HTML tag, which renders as no visible text.
-var htmlTag = regexp.MustCompile(`<[^>]*>`)
+// markdown is the one CommonMark parser every rendered check goes through.
+var markdown = goldmark.New()
 
-// mdLink matches an inline Markdown link and captures its destination.
-var mdLink = regexp.MustCompile(`\[[^\]]+\]\(([^)\s]+)\)`)
-
-// docLine is one line of a document as a reader sees it.
-type docLine struct {
-	text   string
-	fenced bool // inside (or on the edge of) a code fence
+// parsed is a document as CommonMark renders it: its source and its AST.
+type parsed struct {
+	src []byte
+	doc ast.Node
 }
 
-// render is the one place that decides what a reader sees: HTML comments
-// (also multi-line, and an unterminated one hides the rest) are removed
-// outside code fences, and every line is marked as fenced or not.
-func render(doc string) []docLine {
-	var out []docLine
-	inFence, inComment := false, false
-	for _, raw := range strings.Split(doc, "\n") {
-		line := raw
-		if !inComment {
-			trimmed := strings.TrimSpace(line)
-			if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
-				inFence = !inFence
-				out = append(out, docLine{text: line, fenced: true})
-				continue
-			}
+func parse(doc string) parsed {
+	src := []byte(doc)
+	return parsed{src: src, doc: markdown.Parser().Parse(text.NewReader(src))}
+}
+
+// textOf joins the literal text segments under n. It reads *ast.Text and
+// *ast.String values, so raw HTML (comments, tags) contributes nothing.
+func textOf(n ast.Node, src []byte) string {
+	var b strings.Builder
+	_ = ast.Walk(n, func(c ast.Node, entering bool) (ast.WalkStatus, error) {
+		if !entering {
+			return ast.WalkContinue, nil
 		}
-		if inFence {
-			out = append(out, docLine{text: line, fenced: true})
-			continue
-		}
-		var kept strings.Builder
-		for line != "" {
-			if inComment {
-				end := strings.Index(line, "-->")
-				if end < 0 {
-					line = ""
-					break
-				}
-				line, inComment = line[end+3:], false
-				continue
+		switch t := c.(type) {
+		case *ast.Text:
+			b.Write(t.Value(src))
+			if t.SoftLineBreak() || t.HardLineBreak() {
+				b.WriteByte(' ')
 			}
-			start := strings.Index(line, "<!--")
-			if start < 0 {
-				kept.WriteString(line)
-				break
-			}
-			kept.WriteString(line[:start])
-			line, inComment = line[start+4:], true
+		case *ast.String:
+			b.Write(t.Value)
 		}
-		out = append(out, docLine{text: kept.String()})
+		return ast.WalkContinue, nil
+	})
+	return b.String()
+}
+
+// blocks returns the document's top-level blocks in order.
+func blocks(p parsed) []ast.Node {
+	var out []ast.Node
+	for c := p.doc.FirstChild(); c != nil; c = c.NextSibling() {
+		out = append(out, c)
 	}
 	return out
 }
 
-func joinLines(lines []docLine) string {
-	texts := make([]string, len(lines))
-	for i, l := range lines {
-		texts[i] = l.text
-	}
-	return strings.Join(texts, "\n")
-}
-
-// headingLevel returns the level of an ATX heading line, or 0.
-func headingLevel(text string) int {
-	trimmed := strings.TrimRight(text, " \t\r")
-	n := len(trimmed) - len(strings.TrimLeft(trimmed, "#"))
-	if n == 0 || n == len(trimmed) || trimmed[n] != ' ' {
-		return 0
-	}
-	return n
-}
-
-// headingIndex returns the index of the first visible heading line equal to
-// heading, or -1.
-func headingIndex(lines []docLine, heading string) int {
-	for i, l := range lines {
-		if !l.fenced && strings.TrimRight(l.text, " \t\r") == heading {
+// headingIndex returns the index in nodes of the first heading of the given
+// level whose text is name, or -1. A heading inside a code block or an HTML
+// comment is not a heading node, so it never matches.
+func headingIndex(nodes []ast.Node, src []byte, level int, name string) int {
+	for i, n := range nodes {
+		if h, ok := n.(*ast.Heading); ok && h.Level == level && strings.TrimSpace(textOf(h, src)) == name {
 			return i
 		}
 	}
 	return -1
 }
 
-// visible is the text a reader sees: no comments, no tags.
-func visible(doc string) string {
-	return htmlTag.ReplaceAllString(joinLines(render(doc)), "")
-}
-
-// section returns the rendered body of the first visible heading line equal
-// to heading (for example "## Goals"), up to the next heading of the same or
-// a higher level. found is false when the heading is absent.
-func section(doc, heading string) (body string, found bool) {
-	lines := render(doc)
-	start := headingIndex(lines, heading)
+// section returns the blocks of nodes after the heading (level, name) up to
+// the next heading of the same or a higher level. found is false when the
+// heading is absent.
+func section(nodes []ast.Node, src []byte, level int, name string) (body []ast.Node, found bool) {
+	start := headingIndex(nodes, src, level, name)
 	if start < 0 {
-		return "", false
+		return nil, false
 	}
-	level := headingLevel(heading)
-	end := len(lines)
-	for i := start + 1; i < len(lines); i++ {
-		if l := headingLevel(lines[i].text); !lines[i].fenced && l > 0 && l <= level {
-			end = i
+	for _, n := range nodes[start+1:] {
+		if h, ok := n.(*ast.Heading); ok && h.Level <= level {
 			break
 		}
+		body = append(body, n)
 	}
-	return joinLines(lines[start+1 : end]), true
+	return body, true
 }
 
-// requireSection fails when the heading is missing or no visible text
-// remains in its body.
-func requireSection(doc, heading string) error {
-	body, found := section(doc, heading)
-	if !found {
-		return fmt.Errorf("missing heading %q", heading)
-	}
-	if strings.TrimSpace(htmlTag.ReplaceAllString(body, "")) == "" {
-		return fmt.Errorf("section %q is empty", heading)
-	}
-	return nil
-}
-
-// requireLink fails unless doc holds a live Markdown link, outside comments
-// and code fences, whose destination is exactly dest.
-func requireLink(doc, dest string) error {
-	for _, l := range render(doc) {
-		if l.fenced {
-			continue
-		}
-		for _, m := range mdLink.FindAllStringSubmatch(l.text, -1) {
-			if m[1] == dest {
-				return nil
+// hasVisibleText reports whether any node holds a letter or digit a reader
+// sees: inline text (code spans included) or the lines of a code block.
+// HTML blocks and inline raw HTML show nothing.
+func hasVisibleText(nodes []ast.Node, src []byte) bool {
+	for _, n := range nodes {
+		seen := textOf(n, src)
+		if n.Kind() == ast.KindCodeBlock || n.Kind() == ast.KindFencedCodeBlock {
+			lines := n.Lines()
+			for i := 0; i < lines.Len(); i++ {
+				seg := lines.At(i)
+				seen += string(seg.Value(src))
 			}
 		}
+		if strings.IndexFunc(seen, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }) >= 0 {
+			return true
+		}
 	}
-	return fmt.Errorf("no link to %q", dest)
+	return false
 }
 
-// requireSectionLink requires heading's section to hold a link to dest.
-func requireSectionLink(doc, heading, dest string) error {
-	if err := requireSection(doc, heading); err != nil {
+// hasLink reports whether any node holds a live link (an *ast.Link, never
+// text in a code span, a fence or a comment) whose destination is exactly
+// dest.
+func hasLink(nodes []ast.Node, dest string) bool {
+	found := false
+	for _, n := range nodes {
+		_ = ast.Walk(n, func(c ast.Node, entering bool) (ast.WalkStatus, error) {
+			if l, ok := c.(*ast.Link); ok && entering && string(l.Destination) == dest {
+				found = true
+				return ast.WalkStop, nil
+			}
+			return ast.WalkContinue, nil
+		})
+	}
+	return found
+}
+
+func headingName(level int, name string) string {
+	return strings.Repeat("#", level) + " " + name
+}
+
+// requireSection fails when the heading is missing or its body shows no text.
+func requireSection(nodes []ast.Node, src []byte, level int, name string) ([]ast.Node, error) {
+	body, found := section(nodes, src, level, name)
+	if !found {
+		return nil, fmt.Errorf("missing heading %q", headingName(level, name))
+	}
+	if !hasVisibleText(body, src) {
+		return nil, fmt.Errorf("section %q is empty", headingName(level, name))
+	}
+	return body, nil
+}
+
+// requireSectionLink requires the section to exist, hold text and hold a
+// live link to dest.
+func requireSectionLink(nodes []ast.Node, src []byte, level int, name, dest string) error {
+	body, err := requireSection(nodes, src, level, name)
+	if err != nil {
 		return err
 	}
-	body, _ := section(doc, heading)
-	if err := requireLink(body, dest); err != nil {
-		return fmt.Errorf("%s: %w", heading, err)
+	if !hasLink(body, dest) {
+		return fmt.Errorf("%s: no link to %q", headingName(level, name), dest)
 	}
 	return nil
 }
 
 func checkReadme(doc string) error {
-	for _, h := range []string{"## Goals", "## Non-goals"} {
-		if err := requireSection(doc, h); err != nil {
+	p := parse(doc)
+	for _, h := range []string{"Goals", "Non-goals"} {
+		if _, err := requireSection(blocks(p), p.src, 2, h); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+// checkOverview reads the raw bytes, whitespace collapsed, for the starter
+// sentence (so a comment or a re-wrap does not hide it), then the rendered
+// Purpose section for its README link.
 func checkOverview(doc string) error {
-	if strings.Contains(visible(doc), templatePurpose) {
+	if strings.Contains(strings.Join(strings.Fields(doc), " "), templatePurpose) {
 		return fmt.Errorf("starter template purpose text is back: %q", templatePurpose)
 	}
-	return requireSectionLink(doc, "## Purpose", "../README.md")
+	p := parse(doc)
+	return requireSectionLink(blocks(p), p.src, 2, "Purpose", "../README.md")
 }
 
 func checkClaude(doc string) error {
-	if err := requireSectionLink(doc, "## Product scope", "README.md"); err != nil {
+	p := parse(doc)
+	top := blocks(p)
+	if err := requireSectionLink(top, p.src, 2, "Product scope", "README.md"); err != nil {
 		return err
 	}
-	if err := requireSectionLink(doc, "## Operations", "docs/05-infrastructure.md#operations"); err != nil {
+	if err := requireSectionLink(top, p.src, 2, "Operations", "docs/05-infrastructure.md#operations"); err != nil {
 		return err
 	}
-	lines := render(doc)
-	scope, commands := headingIndex(lines, "## Product scope"), headingIndex(lines, "## Commands")
-	if commands >= 0 && scope > commands {
+	commands := headingIndex(top, p.src, 2, "Commands")
+	if commands < 0 {
+		return fmt.Errorf("missing heading %q", "## Commands")
+	}
+	if headingIndex(top, p.src, 2, "Product scope") > commands {
 		return fmt.Errorf("## Product scope must come before ## Commands")
 	}
 	return nil
 }
 
-var operationsHeadings = []string{"### Production", "### Logs", "### Release", "### Rollback", "### Specs"}
+var operationsHeadings = []string{"Production", "Logs", "Release", "Rollback", "Specs"}
 
-// checkInfra requires ## Operations and each of its five subsections to exist
-// inside it and to hold content ("Not decided yet" counts).
+// checkInfra requires ## Operations and each of its five ### subsections to
+// exist inside it and to hold content ("Not decided yet" counts).
 func checkInfra(doc string) error {
-	if err := requireSection(doc, "## Operations"); err != nil {
+	p := parse(doc)
+	ops, err := requireSection(blocks(p), p.src, 2, "Operations")
+	if err != nil {
 		return err
 	}
-	ops, _ := section(doc, "## Operations")
 	for _, h := range operationsHeadings {
-		if err := requireSection(ops, h); err != nil {
+		if _, err := requireSection(ops, p.src, 3, h); err != nil {
 			return fmt.Errorf("## Operations: %w", err)
 		}
 	}
@@ -240,6 +243,9 @@ func TestScopeDocs(t *testing.T) {
 				"goals only a comment":   "# X\n\n## Goals\n\n<!-- Rewrite these goals before launch. -->\n\n## Non-goals\n\nNot decided yet.\n",
 				"multiline comment body": "# X\n\n## Goals\n\nPhotos today.\n\n## Non-goals\n\n<!--\nNot decided yet.\n-->\n",
 				"heading in comment":     "# X\n\n<!--\n## Goals\n-->\nPhotos today.\n\n## Non-goals\n\nNot decided yet.\n",
+				"empty list item":        "# X\n\n## Goals\n\n-\n\n## Non-goals\n\nNot decided yet.\n",
+				"only html tag":          "# X\n\n## Goals\n\n<br>\n\n## Non-goals\n\nNot decided yet.\n",
+				"heading is setext h1":   "# X\n\nGoals\n=====\n\nPhotos today.\n\n## Non-goals\n\nNot decided yet.\n",
 			},
 		},
 		{
@@ -254,6 +260,10 @@ func TestScopeDocs(t *testing.T) {
 				"wrong link target":      "# O\n\n## Purpose\n\nSee [README](README.md).\n",
 				"template in plain tags": "# O\n\n## Purpose\n\n" + templatePurpose + " [README](../README.md)\n\n",
 				"no purpose heading":     "# O\n\nSee [README.md](../README.md).\n",
+				"link only in fence":     "# O\n\n## Purpose\n\nA photo app.\n\n```\n[README](../README.md)\n```\n",
+				"link only in code span": "# O\n\n## Purpose\n\nSee `[README](../README.md)`.\n",
+				"template re-wrapped":    "# O\n\n## Purpose\n\nA production-ready web\napplication built for longevity. See [README](../README.md).\n",
+				"template in comment":    "# O\n\n## Purpose\n\n<!-- " + templatePurpose + " -->\nSee [README](../README.md).\n",
 			},
 		},
 		{
@@ -276,6 +286,8 @@ func TestScopeDocs(t *testing.T) {
 				"ops link commented out":      "# C\n\n## Product scope\n\nSee [README.md](README.md).\n\n## Operations\n\n<!-- See [ops](docs/05-infrastructure.md#operations). -->\n\n## Commands\n\nmake test\n",
 				"ops link without anchor":     "# C\n\n## Product scope\n\nSee [README.md](README.md).\n\n## Operations\n\nSee [ops](docs/05-infrastructure.md).\n\n## Commands\n\nmake test\n",
 				"ops link other anchor":       "# C\n\n## Product scope\n\nSee [README.md](README.md).\n\n## Operations\n\nSee [ops](docs/05-infrastructure.md#stack).\n\n## Commands\n\nmake test\n",
+				"no commands heading":         "# C\n\n## Product scope\n\nSee [README.md](README.md).\n\n## Operations\n\nSee [ops](docs/05-infrastructure.md#operations).\n",
+				"scope link in code span":     "# C\n\n## Product scope\n\nSee `[README.md](README.md)`.\n\n## Operations\n\nSee [ops](docs/05-infrastructure.md#operations).\n\n## Commands\n\nmake test\n",
 			},
 		},
 		{
