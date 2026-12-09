@@ -2,7 +2,9 @@
 
 ## Purpose
 
-A production-ready web application built for longevity and maintainability. The stack is chosen to minimize operational complexity: one compiled binary, one database, no runtime dependencies beyond the OS. All dynamics are handled server-side with HTMX partial swaps rather than a heavy frontend framework.
+What Light Party is for, its goals and its non-goals are written in the [README](../README.md), the single source for the product scope.
+
+The engineering approach is longevity and maintainability. The stack is chosen to minimize operational complexity: one compiled binary, one database, no runtime dependencies beyond the OS. All dynamics are handled server-side with HTMX partial swaps rather than a heavy frontend framework.
 
 ## Technology Stack
 

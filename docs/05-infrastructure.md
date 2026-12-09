@@ -240,3 +240,27 @@ docker run --env-file .env app:prod
 - No `.env` files are present inside the image
 - `/ready` endpoint is wired to the load balancer health check
 - Log aggregation is consuming the JSON log stream
+
+## Operations
+
+What is true today about running Light Party outside a developer's machine. Where the repo cannot say, the text says "Not decided yet"; replace it when the decision is made.
+
+### Production
+
+No production deployment exists yet, and no host or platform is named. Not decided yet: where production runs. The repo has no production compose file, Kubernetes manifests, Terraform, `fly.toml` or Procfile. Photos are stored on local disk (`PHOTO_STORAGE_DIR`), so photos need persistent storage (a mounted volume) whenever the container is removed or replaced, for example when deploying a new image. Restarting the same container keeps its writable layer, so a plain restart does not lose them.
+
+### Logs
+
+The app's structured logs go to stdout through the handler installed by `setupLogger` (`cmd/app/main.go`): with `APP_ENV=production` they are JSON at Info level; otherwise they are text at Debug level. Not everything goes through that handler. Configuration is loaded before the handler is installed, so a startup failure such as a missing required setting (for example `APP_BASE_URL`) or a too-short `JWT_SECRET` is logged by Go's default logger to stderr, in plain text, before the process exits. After the handler is installed, Go's `log` package output is routed into it too, so `net/http` server diagnostics (the server sets no `ErrorLog`), including panics recovered from a request handler, reach stdout through it. A panic that crashes the process prints its stack trace to stderr. A collector must therefore capture both stdout and stderr. Not decided yet: which collector reads them, and where logs are kept.
+
+### Release
+
+There are no git tags, no image registry, no image push and no release or deploy workflow. `make prod` builds the image `light-party:prod` on the local machine only. CI (`.github/workflows/ci.yml`) lints, tests and builds the images but publishes nothing. Not decided yet: image tagging, the registry, and how migrations run in production.
+
+### Rollback
+
+There is no image rollback process, because nothing is published. The schema can be rolled back one step with `make migrate-down`, which runs only inside the dev compose container; each migration has a down file in `db/migrations/`. Not decided yet: how production rolls back an image or a schema.
+
+### Specs
+
+For feature specs, see [docs/specs/README.md](specs/README.md); it is the only place that states their location's status and contents.

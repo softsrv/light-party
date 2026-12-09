@@ -2,6 +2,14 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+## Product scope
+
+What Light Party is for, what is built, what is planned and the non-goals are in [README.md](README.md). Read it first and keep it true when scope changes. Do not build features that are not listed there as goals.
+
+## Operations
+
+Where production runs, where logs go, how a release is made and rolled back, and where specs live are in the Operations section of [docs/05-infrastructure.md](docs/05-infrastructure.md#operations). Items marked "Not decided yet" there are open: ask before assuming.
+
 ## Commands
 
 ```bash
