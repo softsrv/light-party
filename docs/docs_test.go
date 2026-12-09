@@ -88,20 +88,42 @@ func section(nodes []ast.Node, src []byte, level int, name string) (body []ast.N
 	return body, true
 }
 
-// hasVisibleText reports whether any node holds a letter or digit a reader
-// sees: inline text (code spans included) or the lines of a code block.
-// HTML blocks and inline raw HTML show nothing.
-func hasVisibleText(nodes []ast.Node, src []byte) bool {
-	for _, n := range nodes {
-		seen := textOf(n, src)
-		if n.Kind() == ast.KindCodeBlock || n.Kind() == ast.KindFencedCodeBlock {
-			lines := n.Lines()
+// contentOf joins the text a reader sees under n as section content: inline
+// text (code spans included) and the lines of code blocks. A heading is a
+// label, not content, so every *ast.Heading subtree is skipped; prose under a
+// nested heading is its own block and still counts. HTML blocks and inline
+// raw HTML show nothing.
+func contentOf(n ast.Node, src []byte) string {
+	var b strings.Builder
+	_ = ast.Walk(n, func(c ast.Node, entering bool) (ast.WalkStatus, error) {
+		if !entering {
+			return ast.WalkContinue, nil
+		}
+		switch t := c.(type) {
+		case *ast.Heading:
+			return ast.WalkSkipChildren, nil
+		case *ast.CodeBlock, *ast.FencedCodeBlock:
+			lines := t.Lines()
 			for i := 0; i < lines.Len(); i++ {
 				seg := lines.At(i)
-				seen += string(seg.Value(src))
+				b.Write(seg.Value(src))
 			}
+		case *ast.Text:
+			b.Write(t.Value(src))
+			b.WriteByte(' ')
+		case *ast.String:
+			b.Write(t.Value)
 		}
-		if strings.IndexFunc(seen, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }) >= 0 {
+		return ast.WalkContinue, nil
+	})
+	return b.String()
+}
+
+// hasVisibleText reports whether any node holds a letter or digit a reader
+// sees as content, outside any heading (see contentOf).
+func hasVisibleText(nodes []ast.Node, src []byte) bool {
+	for _, n := range nodes {
+		if strings.IndexFunc(contentOf(n, src), func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }) >= 0 {
 			return true
 		}
 	}
@@ -230,22 +252,32 @@ func TestScopeDocs(t *testing.T) {
 		file  string
 		check func(string) error
 		good  string
-		bad   map[string]string
+		// alsoGood are further fixtures that must pass.
+		alsoGood map[string]string
+		bad      map[string]string
 	}{
 		{
 			name: "README goals and non-goals", file: "../README.md", check: checkReadme, good: goodReadme,
+			alsoGood: map[string]string{
+				"prose under nested headings":    "# X\n\n## Goals\n\n### Today\n\nPhotos today.\n\n### Planned\n\nLight design.\n\n## Non-goals\n\nNot decided yet.\n",
+				"prose under one nested heading": "# X\n\n## Goals\n\n### Today\n\n### Planned\n\nNot decided yet.\n\n## Non-goals\n\nNot decided yet.\n",
+			},
 			bad: map[string]string{
-				"no goals heading":       "# X\n\n## Non-goals\n\nNot decided yet.\n",
-				"no non-goals heading":   "# X\n\n## Goals\n\nPhotos today.\n",
-				"blank goals":            "# X\n\n## Goals\n\n   \n\n## Non-goals\n\nNot decided yet.\n",
-				"blank non-goals at end": "# X\n\n## Goals\n\nPhotos today.\n\n## Non-goals\n\n",
-				"heading only in fence":  "# X\n\n```\n## Goals\nx\n```\n\n## Non-goals\n\nNot decided yet.\n",
-				"goals only a comment":   "# X\n\n## Goals\n\n<!-- Rewrite these goals before launch. -->\n\n## Non-goals\n\nNot decided yet.\n",
-				"multiline comment body": "# X\n\n## Goals\n\nPhotos today.\n\n## Non-goals\n\n<!--\nNot decided yet.\n-->\n",
-				"heading in comment":     "# X\n\n<!--\n## Goals\n-->\nPhotos today.\n\n## Non-goals\n\nNot decided yet.\n",
-				"empty list item":        "# X\n\n## Goals\n\n-\n\n## Non-goals\n\nNot decided yet.\n",
-				"only html tag":          "# X\n\n## Goals\n\n<br>\n\n## Non-goals\n\nNot decided yet.\n",
-				"heading is setext h1":   "# X\n\nGoals\n=====\n\nPhotos today.\n\n## Non-goals\n\nNot decided yet.\n",
+				"goals only nested headings":    "# X\n\n## Goals\n\n### Today\n\n### Planned\n\n## Non-goals\n\nNot decided yet.\n",
+				"non-goals only nested heading": "# X\n\n## Goals\n\nPhotos today.\n\n## Non-goals\n\n### Later\n",
+				"goals only quoted heading":     "# X\n\n## Goals\n\n> ### Today\n\n## Non-goals\n\nNot decided yet.\n",
+				"goals only heading in list":    "# X\n\n## Goals\n\n- ### Today\n\n## Non-goals\n\nNot decided yet.\n",
+				"no goals heading":              "# X\n\n## Non-goals\n\nNot decided yet.\n",
+				"no non-goals heading":          "# X\n\n## Goals\n\nPhotos today.\n",
+				"blank goals":                   "# X\n\n## Goals\n\n   \n\n## Non-goals\n\nNot decided yet.\n",
+				"blank non-goals at end":        "# X\n\n## Goals\n\nPhotos today.\n\n## Non-goals\n\n",
+				"heading only in fence":         "# X\n\n```\n## Goals\nx\n```\n\n## Non-goals\n\nNot decided yet.\n",
+				"goals only a comment":          "# X\n\n## Goals\n\n<!-- Rewrite these goals before launch. -->\n\n## Non-goals\n\nNot decided yet.\n",
+				"multiline comment body":        "# X\n\n## Goals\n\nPhotos today.\n\n## Non-goals\n\n<!--\nNot decided yet.\n-->\n",
+				"heading in comment":            "# X\n\n<!--\n## Goals\n-->\nPhotos today.\n\n## Non-goals\n\nNot decided yet.\n",
+				"empty list item":               "# X\n\n## Goals\n\n-\n\n## Non-goals\n\nNot decided yet.\n",
+				"only html tag":                 "# X\n\n## Goals\n\n<br>\n\n## Non-goals\n\nNot decided yet.\n",
+				"heading is setext h1":          "# X\n\nGoals\n=====\n\nPhotos today.\n\n## Non-goals\n\nNot decided yet.\n",
 			},
 		},
 		{
@@ -260,6 +292,7 @@ func TestScopeDocs(t *testing.T) {
 				"wrong link target":      "# O\n\n## Purpose\n\nSee [README](README.md).\n",
 				"template in plain tags": "# O\n\n## Purpose\n\n" + templatePurpose + " [README](../README.md)\n\n",
 				"no purpose heading":     "# O\n\nSee [README.md](../README.md).\n",
+				"purpose only a heading": "# O\n\n## Purpose\n\n### See [README](../README.md)\n\n## Stack\n\nGo.\n",
 				"link only in fence":     "# O\n\n## Purpose\n\nA photo app.\n\n```\n[README](../README.md)\n```\n",
 				"link only in code span": "# O\n\n## Purpose\n\nSee `[README](../README.md)`.\n",
 				"template re-wrapped":    "# O\n\n## Purpose\n\nA production-ready web\napplication built for longevity. See [README](../README.md).\n",
@@ -286,14 +319,25 @@ func TestScopeDocs(t *testing.T) {
 				"ops link commented out":      "# C\n\n## Product scope\n\nSee [README.md](README.md).\n\n## Operations\n\n<!-- See [ops](docs/05-infrastructure.md#operations). -->\n\n## Commands\n\nmake test\n",
 				"ops link without anchor":     "# C\n\n## Product scope\n\nSee [README.md](README.md).\n\n## Operations\n\nSee [ops](docs/05-infrastructure.md).\n\n## Commands\n\nmake test\n",
 				"ops link other anchor":       "# C\n\n## Product scope\n\nSee [README.md](README.md).\n\n## Operations\n\nSee [ops](docs/05-infrastructure.md#stack).\n\n## Commands\n\nmake test\n",
+				"scope only a heading":        "# C\n\n## Product scope\n\n### [README.md](README.md)\n\n## Operations\n\nSee [ops](docs/05-infrastructure.md#operations).\n\n## Commands\n\nmake test\n",
+				"ops only a heading":          "# C\n\n## Product scope\n\nSee [README.md](README.md).\n\n## Operations\n\n### [ops](docs/05-infrastructure.md#operations)\n\n## Commands\n\nmake test\n",
 				"no commands heading":         "# C\n\n## Product scope\n\nSee [README.md](README.md).\n\n## Operations\n\nSee [ops](docs/05-infrastructure.md#operations).\n",
 				"scope link in code span":     "# C\n\n## Product scope\n\nSee `[README.md](README.md)`.\n\n## Operations\n\nSee [ops](docs/05-infrastructure.md#operations).\n\n## Commands\n\nmake test\n",
 			},
 		},
 		{
 			name: "infrastructure operations", file: "05-infrastructure.md", check: checkInfra, good: goodInfra,
+			alsoGood: map[string]string{
+				"prose under h4 heading": strings.Replace(goodInfra, "### Production\n\nNot decided yet.\n", "### Production\n\n#### Host\n\nNot decided yet.\n", 1),
+			},
 			bad: map[string]string{
 				"no operations":                 "# I\n\n## Stack\n\nGo.\n",
+				"operations only headings":      "# I\n\n## Operations\n\n### Production\n\n### Logs\n\n### Release\n\n### Rollback\n\n### Specs\n",
+				"production only h4 heading":    strings.Replace(goodInfra, "### Production\n\nNot decided yet.\n", "### Production\n\n#### Host\n", 1),
+				"logs only h4 heading":          strings.Replace(goodInfra, "### Logs\n\nstdout.\n", "### Logs\n\n#### Destination\n", 1),
+				"release only h4 heading":       strings.Replace(goodInfra, "### Release\n\nNone.\n", "### Release\n\n#### Steps\n", 1),
+				"rollback only h4 heading":      strings.Replace(goodInfra, "### Rollback\n\nNone.\n", "### Rollback\n\n#### Steps\n", 1),
+				"specs only h4 heading at end":  strings.Replace(goodInfra, "### Specs\n\ndocs/specs/.\n", "### Specs\n\n#### Where\n", 1),
 				"empty operations":              "# I\n\n## Operations\n\n## Stack\n\nGo.\n",
 				"operations only fence":         "# I\n\n```\n## Operations\n```\n",
 				"operations only in comment":    "# I\n\n<!--\n## Operations\n-->\n",
@@ -325,6 +369,11 @@ func TestScopeDocs(t *testing.T) {
 
 			if err := c.check(c.good); err != nil {
 				t.Fatalf("good fixture rejected: %v", err)
+			}
+			for name, doc := range c.alsoGood {
+				if err := c.check(doc); err != nil {
+					t.Errorf("%s: good fixture rejected: %v", name, err)
+				}
 			}
 			for name, doc := range c.bad {
 				if err := c.check(doc); err == nil {
