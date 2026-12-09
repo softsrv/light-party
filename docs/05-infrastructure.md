@@ -239,7 +239,7 @@ docker run --env-file .env app:prod
 - Container runs as UID 1000 (enforced by Dockerfile)
 - No `.env` files are present inside the image
 - `/ready` endpoint is wired to the load balancer health check
-- Log aggregation is consuming the JSON log stream
+- Configure the hosting platform to collect both stdout and stderr. App logs are JSON on stdout with `APP_ENV=production` and text on stdout otherwise; early configuration failures are plain text on stderr. No hosting platform or log collector has been selected yet. See [Logs](#logs).
 
 ## Operations
 
