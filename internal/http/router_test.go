@@ -28,46 +28,67 @@ const forgotRoute = "POST /auth/forgot-password"
 
 // ── Pure checks (decided on parsed syntax, never on function names) ──────────
 
-// isHTTPRequestPtr reports whether e is the type expression *http.Request.
-func isHTTPRequestPtr(e ast.Expr) bool {
-	star, ok := e.(*ast.StarExpr)
-	if !ok {
-		return false
+// httpImportName returns the name f refers to package net/http by: its alias,
+// "http" when unaliased, "." for a dot import, "" when f does not import it.
+func httpImportName(f *ast.File) string {
+	for _, imp := range f.Imports {
+		if p, err := strconv.Unquote(imp.Path.Value); err != nil || p != "net/http" {
+			continue
+		}
+		if imp.Name != nil {
+			if imp.Name.Name == "_" {
+				return ""
+			}
+			return imp.Name.Name
+		}
+		return "http"
 	}
-	sel, ok := star.X.(*ast.SelectorExpr)
-	if !ok {
-		return false
-	}
-	pkg, ok := sel.X.(*ast.Ident)
-	return ok && pkg.Name == "http" && sel.Sel.Name == "Request"
+	return ""
 }
 
-// isKeyFuncType reports whether t has the shape func(*http.Request) string.
-func isKeyFuncType(t *ast.FuncType) bool {
+// isHTTPRequestPtr reports whether e is the type *net/http.Request, where
+// httpName is the file's name for net/http (see httpImportName).
+func isHTTPRequestPtr(e ast.Expr, httpName string) bool {
+	star, ok := e.(*ast.StarExpr)
+	if !ok || httpName == "" {
+		return false
+	}
+	switch x := star.X.(type) {
+	case *ast.SelectorExpr:
+		pkg, ok := x.X.(*ast.Ident)
+		return ok && httpName != "." && pkg.Name == httpName && x.Sel.Name == "Request"
+	case *ast.Ident:
+		return httpName == "." && x.Name == "Request"
+	}
+	return false
+}
+
+// isKeyFuncType reports whether t has the shape func(*net/http.Request) string.
+func isKeyFuncType(t *ast.FuncType, httpName string) bool {
 	if t == nil || t.Params == nil || t.Results == nil {
 		return false
 	}
 	if t.Params.NumFields() != 1 || t.Results.NumFields() != 1 {
 		return false
 	}
-	if !isHTTPRequestPtr(t.Params.List[0].Type) {
+	if !isHTTPRequestPtr(t.Params.List[0].Type, httpName) {
 		return false
 	}
 	res, ok := t.Results.List[0].Type.(*ast.Ident)
 	return ok && res.Name == "string"
 }
 
-// isKeyFuncDecl reports whether fd is a rate-limit key function by signature:
-// func(*http.Request) string, or a func returning one.
-func isKeyFuncDecl(fd *ast.FuncDecl) bool {
-	if isKeyFuncType(fd.Type) {
+// isKeyFuncSig reports whether t is a rate-limit key function by signature:
+// func(*net/http.Request) string, or a func returning one.
+func isKeyFuncSig(t *ast.FuncType, httpName string) bool {
+	if isKeyFuncType(t, httpName) {
 		return true
 	}
-	if fd.Type.Results == nil || fd.Type.Results.NumFields() != 1 {
+	if t == nil || t.Results == nil || t.Results.NumFields() != 1 {
 		return false
 	}
-	inner, ok := fd.Type.Results.List[0].Type.(*ast.FuncType)
-	return ok && isKeyFuncType(inner)
+	inner, ok := t.Results.List[0].Type.(*ast.FuncType)
+	return ok && isKeyFuncType(inner, httpName)
 }
 
 // stringLit returns the unquoted value of e when it is a string literal.
@@ -80,9 +101,71 @@ func stringLit(e ast.Expr) (string, bool) {
 	return s, err == nil
 }
 
+// stringConsts collects every string constant declared in files (package level
+// or inside a function body) by name, resolving constants built from other
+// constants, literals and + concatenation.
+func stringConsts(files []*ast.File) map[string]string {
+	pending := map[string]ast.Expr{}
+	for _, f := range files {
+		ast.Inspect(f, func(n ast.Node) bool {
+			gd, ok := n.(*ast.GenDecl)
+			if !ok || gd.Tok != token.CONST {
+				return true
+			}
+			for _, spec := range gd.Specs {
+				vs := spec.(*ast.ValueSpec)
+				for i, name := range vs.Names {
+					if i < len(vs.Values) {
+						pending[name.Name] = vs.Values[i]
+					}
+				}
+			}
+			return true
+		})
+	}
+	out := map[string]string{}
+	for changed := true; changed; {
+		changed = false
+		for name, e := range pending {
+			if v, ok := stringValue(e, out); ok {
+				out[name] = v
+				delete(pending, name)
+				changed = true
+			}
+		}
+	}
+	return out
+}
+
+// stringValue evaluates e to a string: a literal, a known constant, or a
+// parenthesised or + concatenation of those.
+func stringValue(e ast.Expr, consts map[string]string) (string, bool) {
+	switch x := e.(type) {
+	case *ast.BasicLit:
+		return stringLit(x)
+	case *ast.Ident:
+		v, ok := consts[x.Name]
+		return v, ok
+	case *ast.ParenExpr:
+		return stringValue(x.X, consts)
+	case *ast.BinaryExpr:
+		if x.Op != token.ADD {
+			return "", false
+		}
+		l, ok := stringValue(x.X, consts)
+		if !ok {
+			return "", false
+		}
+		r, ok := stringValue(x.Y, consts)
+		return l + r, ok
+	}
+	return "", false
+}
+
 // readsFormEmail reports whether body reads the form value "email" through
-// FormValue, PostFormValue, or Form.Get / PostForm.Get.
-func readsFormEmail(body *ast.BlockStmt) bool {
+// FormValue, PostFormValue, or Form.Get / PostForm.Get, the field name given
+// by any expression whose constant value is "email".
+func readsFormEmail(body ast.Node, consts map[string]string) bool {
 	found := false
 	ast.Inspect(body, func(n ast.Node) bool {
 		call, ok := n.(*ast.CallExpr)
@@ -93,7 +176,7 @@ func readsFormEmail(body *ast.BlockStmt) bool {
 		if !ok {
 			return true
 		}
-		arg, ok := stringLit(call.Args[0])
+		arg, ok := stringValue(call.Args[0], consts)
 		if !ok || !strings.EqualFold(arg, "email") {
 			return true
 		}
@@ -110,18 +193,44 @@ func readsFormEmail(body *ast.BlockStmt) bool {
 	return found
 }
 
-// emailKeyFuncs walks the files' function declarations. It returns the names of
-// every key function it inspected and those among them that read the form email.
+// emailKeyFuncs walks the files' top-level key functions: function
+// declarations and package-level variables holding a function literal. It
+// returns the names of every key function it inspected and those among them
+// that read the form email.
 func emailKeyFuncs(files []*ast.File) (inspected, offenders []string) {
+	consts := stringConsts(files)
+	check := func(name string, t *ast.FuncType, body ast.Node, httpName string) {
+		if body == nil || !isKeyFuncSig(t, httpName) {
+			return
+		}
+		inspected = append(inspected, name)
+		if readsFormEmail(body, consts) {
+			offenders = append(offenders, name)
+		}
+	}
 	for _, f := range files {
+		httpName := httpImportName(f)
 		for _, d := range f.Decls {
-			fd, ok := d.(*ast.FuncDecl)
-			if !ok || fd.Body == nil || !isKeyFuncDecl(fd) {
-				continue
-			}
-			inspected = append(inspected, fd.Name.Name)
-			if readsFormEmail(fd.Body) {
-				offenders = append(offenders, fd.Name.Name)
+			switch decl := d.(type) {
+			case *ast.FuncDecl:
+				if decl.Body != nil {
+					check(decl.Name.Name, decl.Type, decl.Body, httpName)
+				}
+			case *ast.GenDecl:
+				if decl.Tok != token.VAR {
+					continue
+				}
+				for _, spec := range decl.Specs {
+					vs := spec.(*ast.ValueSpec)
+					for i, name := range vs.Names {
+						if i >= len(vs.Values) {
+							continue
+						}
+						if lit, ok := vs.Values[i].(*ast.FuncLit); ok {
+							check(name.Name, lit.Type, lit.Body, httpName)
+						}
+					}
+				}
 			}
 		}
 	}
@@ -303,6 +412,32 @@ import "net/http"
 func Make(n int) func(*http.Request) string {
 	return func(r *http.Request) string { return r.PostForm.Get("email") }
 }`,
+			"net/http imported under an alias": `package m
+import nethttp "net/http"
+func Aliased(r *nethttp.Request) string { return r.FormValue("email") }`,
+			"net/http dot-imported": `package m
+import . "net/http"
+func Dotted(r *Request) string { return r.FormValue("email") }`,
+			"field name as a package constant": `package m
+import "net/http"
+const emailField = "email"
+func Named(r *http.Request) string { return "e:" + r.FormValue(emailField) }`,
+			"field name as a constant built from constants": `package m
+import "net/http"
+const (
+	prefix = "em"
+	field  = prefix + "ail"
+)
+func Built(r *http.Request) string { return r.Form.Get(field) }`,
+			"field name as a local constant": `package m
+import "net/http"
+func Local(r *http.Request) string {
+	const f = "email"
+	return r.PostFormValue(f)
+}`,
+			"key func held by a package variable": `package m
+import "net/http"
+var VarKey = func(r *http.Request) string { return r.FormValue("email") }`,
 		}
 		for name, src := range cases {
 			inspected, offenders := emailKeyFuncs([]*ast.File{parseSrc(t, "x.go", src)})
@@ -315,17 +450,31 @@ func Make(n int) func(*http.Request) string {
 	t.Run("detector ignores RequireEmailVerified and non-email keys", func(t *testing.T) {
 		src := `package m
 import "net/http"
+const nameField = "name"
 func RequireEmailVerified(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { next.ServeHTTP(w, r) })
 }
 func NotAKey(r *http.Request) { _ = r.FormValue("email") }
-func IPish(r *http.Request) string { return r.FormValue("name") }`
+func IPish(r *http.Request) string { return r.FormValue(nameField) }`
 		inspected, offenders := emailKeyFuncs([]*ast.File{parseSrc(t, "x.go", src)})
 		if len(offenders) != 0 {
 			t.Fatalf("false positives: %v", offenders)
 		}
 		if contains(inspected, "RequireEmailVerified") || contains(inspected, "NotAKey") {
 			t.Fatalf("non key functions were inspected: %v", inspected)
+		}
+		if !contains(inspected, "IPish") {
+			t.Fatalf("key function IPish was not inspected: %v", inspected)
+		}
+	})
+
+	t.Run("detector decides the request type by import path, not spelling", func(t *testing.T) {
+		// A package spelled http that is not net/http has no *http.Request key func.
+		src := `package m
+import http "example.com/fake/http"
+func Fake(r *http.Request) string { return r.FormValue("email") }`
+		if inspected, _ := emailKeyFuncs([]*ast.File{parseSrc(t, "x.go", src)}); len(inspected) != 0 {
+			t.Fatalf("non net/http Request treated as a key function: %v", inspected)
 		}
 	})
 
