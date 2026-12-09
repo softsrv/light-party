@@ -1,6 +1,6 @@
 # Light Party
 
-Upload a pic of your house, outside or inside. Light Party will help you design and decide what lights to set up to decorate for the holidays.
+Upload a photo of the front of your house. Light Party will help you find holiday light displays that fit it, show the lights on your real photo, and link to matching Amazon products of the right colour, length and size. Today you can upload your photos; light design is planned and not built yet, and it covers the outside of the house only (see [Goals](#goals) and [Non-goals](#non-goals)).
 
 This README is the single source for what Light Party is for. [CLAUDE.md](CLAUDE.md) and [docs/01-system-overview.md](docs/01-system-overview.md) link here instead of repeating it.
 
