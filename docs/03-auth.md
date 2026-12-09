@@ -272,8 +272,10 @@ Implemented as in-memory middleware using `sync.Map` with atomic counters and TT
 | `POST /auth/login` | 5 attempts | 15 minutes | IP address |
 | `POST /auth/register` | 3 attempts | 1 hour | IP address |
 | `POST /auth/refresh` | 10 attempts | 1 minute | refresh token hash (falls back to IP) |
-| `POST /auth/forgot-password` | 3 requests | 1 hour | lowercase email |
+| `POST /auth/forgot-password` | 10 requests | 1 hour | IP address |
 | `POST /auth/reset-password` | 5 attempts | 1 hour | IP address |
+
+The per-address cap on forgot-password (3 per hour per normalized email) is not a middleware limiter: it is counted once, in the service, from the database (see [Password Reset](#request-reset-post-authforgot-password)).
 
 **Response when limit exceeded:**
 - HTTP 429 Too Many Requests

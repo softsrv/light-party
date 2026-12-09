@@ -117,7 +117,7 @@ Users upload house photos on the dashboard (`POST /photos`, multipart field `pho
 
 ### Rate limiting
 
-In-memory (`sync.Map`), not shared across instances. Key functions: `IPKeyFunc`, `CookieRefreshTokenKeyFunc`, `FormEmailKeyFunc`. Limits: login 5/15min, register 3/hr, refresh 10/min, forgot-password 3/hr, reset-password 5/hr, photo upload 30/hr.
+In-memory (`sync.Map`), not shared across instances. Key functions: `IPKeyFunc`, `CookieRefreshTokenKeyFunc`. Limits: login 5/15min, register 3/hr, refresh 10/min, forgot-password 10/hr per IP (the 3/hr per-address cap lives in `AuthService.RequestPasswordReset`), reset-password 5/hr, photo upload 30/hr.
 
 ## Database
 
