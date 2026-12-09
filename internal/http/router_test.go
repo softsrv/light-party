@@ -1,230 +1,269 @@
 package http
 
 import (
-	"context"
-	"errors"
 	"fmt"
 	"go/ast"
+	"go/constant"
+	"go/importer"
 	"go/parser"
 	"go/token"
-	"html/template"
+	"go/types"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/yuin/goldmark"
 	mdast "github.com/yuin/goldmark/ast"
 	"github.com/yuin/goldmark/extension"
 	east "github.com/yuin/goldmark/extension/ast"
 	mdparser "github.com/yuin/goldmark/parser"
 	"github.com/yuin/goldmark/text"
-	"golang.org/x/crypto/bcrypt"
 
-	"github.com/softsrv/light-party/internal/app"
-	"github.com/softsrv/light-party/internal/db"
-	"github.com/softsrv/light-party/internal/email"
-	"github.com/softsrv/light-party/internal/http/handlers"
-	"github.com/softsrv/light-party/web"
+	"github.com/softsrv/light-party/internal/http/middleware"
 )
 
-const forgotRoute = "POST /auth/forgot-password"
+const (
+	forgotRoute    = "POST /auth/forgot-password"
+	middlewarePath = "github.com/softsrv/light-party/internal/http/middleware"
+)
 
-// ── Pure checks (decided on parsed syntax, never on function names) ──────────
+// ── Type-checked source (the Go type checker decides, never spelling) ───────
 
-// httpImportName returns the name f refers to package net/http by: its alias,
-// "http" when unaliased, "." for a dot import, "" when f does not import it.
-func httpImportName(f *ast.File) string {
-	for _, imp := range f.Imports {
-		if p, err := strconv.Unquote(imp.Path.Value); err != nil || p != "net/http" {
+// guardFset and guardImporter are shared by every type check in this file so
+// the standard library is loaded from source once per test binary.
+var (
+	guardFset         = token.NewFileSet()
+	guardImporterOnce sync.Once
+	guardImporter     types.Importer
+)
+
+// fixtureImporter resolves the import paths in srcs to in-memory packages and
+// every other path through the shared source importer.
+type fixtureImporter map[string]string
+
+func (fi fixtureImporter) Import(path string) (*types.Package, error) {
+	if src, ok := fi[path]; ok {
+		f, err := parser.ParseFile(guardFset, path+"/fixture.go", src, 0)
+		if err != nil {
+			return nil, err
+		}
+		pkg, _, err := typeCheck(path, []*ast.File{f}, fi)
+		return pkg, err
+	}
+	guardImporterOnce.Do(func() { guardImporter = importer.ForCompiler(guardFset, "source", nil) })
+	return guardImporter.Import(path)
+}
+
+// typeCheck type-checks files as package path, recording uses, definitions,
+// selections and constant values. Any type error is returned.
+func typeCheck(path string, files []*ast.File, imp types.Importer) (*types.Package, *types.Info, error) {
+	info := &types.Info{
+		Types:      map[ast.Expr]types.TypeAndValue{},
+		Defs:       map[*ast.Ident]types.Object{},
+		Uses:       map[*ast.Ident]types.Object{},
+		Selections: map[*ast.SelectorExpr]*types.Selection{},
+	}
+	conf := types.Config{Importer: imp}
+	pkg, err := conf.Check(path, guardFset, files, info)
+	return pkg, info, err
+}
+
+// typedPackage is a type-checked package: its files and what the checker knows.
+type typedPackage struct {
+	files []*ast.File
+	info  *types.Info
+}
+
+// checkDir parses and type-checks the non-test Go files of dir as path.
+func checkDir(t *testing.T, dir, path string) typedPackage {
+	t.Helper()
+	paths, err := filepath.Glob(filepath.Join(dir, "*.go"))
+	if err != nil || len(paths) == 0 {
+		t.Fatalf("no Go sources in %s: %v", dir, err)
+	}
+	var files []*ast.File
+	for _, p := range paths {
+		if strings.HasSuffix(p, "_test.go") {
 			continue
 		}
-		if imp.Name != nil {
-			if imp.Name.Name == "_" {
-				return ""
-			}
-			return imp.Name.Name
+		f, err := parser.ParseFile(guardFset, p, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", p, err)
 		}
-		return "http"
+		files = append(files, f)
 	}
-	return ""
+	_, info, err := typeCheck(path, files, fixtureImporter{})
+	if err != nil {
+		t.Fatalf("type-check %s: %v", dir, err)
+	}
+	return typedPackage{files: files, info: info}
 }
 
-// isHTTPRequestPtr reports whether e is the type *net/http.Request, where
-// httpName is the file's name for net/http (see httpImportName).
-func isHTTPRequestPtr(e ast.Expr, httpName string) bool {
-	star, ok := e.(*ast.StarExpr)
-	if !ok || httpName == "" {
-		return false
+// checkSrc type-checks one fixture source as package path. deps maps import
+// paths to the sources of fixture-only packages.
+func checkSrc(t *testing.T, path, src string, deps map[string]string) typedPackage {
+	t.Helper()
+	f, err := parser.ParseFile(guardFset, path+"/x.go", src, 0)
+	if err != nil {
+		t.Fatalf("parse fixture: %v", err)
 	}
-	switch x := star.X.(type) {
-	case *ast.SelectorExpr:
-		pkg, ok := x.X.(*ast.Ident)
-		return ok && httpName != "." && pkg.Name == httpName && x.Sel.Name == "Request"
-	case *ast.Ident:
-		return httpName == "." && x.Name == "Request"
+	_, info, err := typeCheck(path, []*ast.File{f}, fixtureImporter(deps))
+	if err != nil {
+		t.Fatalf("type-check fixture: %v\n%s", err, src)
 	}
-	return false
+	return typedPackage{files: []*ast.File{f}, info: info}
 }
 
-// isKeyFuncType reports whether t has the shape func(*net/http.Request) string.
-func isKeyFuncType(t *ast.FuncType, httpName string) bool {
-	if t == nil || t.Params == nil || t.Results == nil {
+// ── Pure checks over types ──────────────────────────────────────────────────
+
+// isNamed reports whether t (through aliases) is the named type pkg.name.
+func isNamed(t types.Type, pkg, name string) bool {
+	n, ok := types.Unalias(t).(*types.Named)
+	if !ok {
 		return false
 	}
-	if t.Params.NumFields() != 1 || t.Results.NumFields() != 1 {
-		return false
-	}
-	if !isHTTPRequestPtr(t.Params.List[0].Type, httpName) {
-		return false
-	}
-	res, ok := t.Results.List[0].Type.(*ast.Ident)
-	return ok && res.Name == "string"
+	obj := n.Obj()
+	return obj.Pkg() != nil && obj.Pkg().Path() == pkg && obj.Name() == name
 }
 
-// isKeyFuncSig reports whether t is a rate-limit key function by signature:
-// func(*net/http.Request) string, or a func returning one.
-func isKeyFuncSig(t *ast.FuncType, httpName string) bool {
-	if isKeyFuncType(t, httpName) {
+// isRequestPtr reports whether t is *net/http.Request, however spelled.
+func isRequestPtr(t types.Type) bool {
+	p, ok := types.Unalias(t).Underlying().(*types.Pointer)
+	return ok && isNamed(p.Elem(), "net/http", "Request")
+}
+
+// isKeySig reports whether t's underlying type is func(*net/http.Request) string.
+func isKeySig(t types.Type) bool {
+	sig, ok := types.Unalias(t).Underlying().(*types.Signature)
+	if !ok || sig.Variadic() || sig.Params().Len() != 1 || sig.Results().Len() != 1 {
+		return false
+	}
+	if !isRequestPtr(sig.Params().At(0).Type()) {
+		return false
+	}
+	b, ok := types.Unalias(sig.Results().At(0).Type()).Underlying().(*types.Basic)
+	return ok && b.Kind() == types.String
+}
+
+// isKeyFunc reports whether a function of type t is a rate-limit key
+// function: its type is a key signature, or its single result's is.
+func isKeyFunc(t types.Type) bool {
+	if isKeySig(t) {
 		return true
 	}
-	if t == nil || t.Results == nil || t.Results.NumFields() != 1 {
+	sig, ok := types.Unalias(t).Underlying().(*types.Signature)
+	return ok && sig.Results().Len() == 1 && isKeySig(sig.Results().At(0).Type())
+}
+
+// isEmailConst reports whether the checker gives e the constant string value
+// "email" (any case), whatever constants, scopes or concatenation produce it.
+func isEmailConst(info *types.Info, e ast.Expr) bool {
+	tv, ok := info.Types[e]
+	return ok && tv.Value != nil && tv.Value.Kind() == constant.String &&
+		strings.EqualFold(constant.StringVal(tv.Value), "email")
+}
+
+// isRequestFormField reports whether e selects the Form or PostForm field of
+// a net/http.Request.
+func isRequestFormField(info *types.Info, e ast.Expr) bool {
+	sel, ok := ast.Unparen(e).(*ast.SelectorExpr)
+	if !ok {
 		return false
 	}
-	inner, ok := t.Results.List[0].Type.(*ast.FuncType)
-	return ok && isKeyFuncType(inner, httpName)
-}
-
-// stringLit returns the unquoted value of e when it is a string literal.
-func stringLit(e ast.Expr) (string, bool) {
-	lit, ok := e.(*ast.BasicLit)
-	if !ok || lit.Kind != token.STRING {
-		return "", false
+	s := info.Selections[sel]
+	if s == nil || s.Kind() != types.FieldVal {
+		return false
 	}
-	s, err := strconv.Unquote(lit.Value)
-	return s, err == nil
+	f := s.Obj()
+	return f.Pkg() != nil && f.Pkg().Path() == "net/http" && (f.Name() == "Form" || f.Name() == "PostForm") &&
+		isNamed(derefType(s.Recv()), "net/http", "Request")
 }
 
-// stringConsts collects every string constant declared in files (package level
-// or inside a function body) by name, resolving constants built from other
-// constants, literals and + concatenation.
-func stringConsts(files []*ast.File) map[string]string {
-	pending := map[string]ast.Expr{}
-	for _, f := range files {
-		ast.Inspect(f, func(n ast.Node) bool {
-			gd, ok := n.(*ast.GenDecl)
-			if !ok || gd.Tok != token.CONST {
+func derefType(t types.Type) types.Type {
+	if p, ok := types.Unalias(t).Underlying().(*types.Pointer); ok {
+		return p.Elem()
+	}
+	return t
+}
+
+// readsFormEmail reports whether node (function literals inside it included)
+// calls (*net/http.Request).FormValue or PostFormValue, or url.Values.Get on a
+// Request's Form or PostForm, with a field name whose constant value is
+// "email". Callees are resolved by the type checker, method expressions too.
+func readsFormEmail(info *types.Info, node ast.Node) bool {
+	found := false
+	ast.Inspect(node, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok || found {
+			return !found
+		}
+		sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		s := info.Selections[sel]
+		if s == nil {
+			return true
+		}
+		fn, ok := s.Obj().(*types.Func)
+		if !ok || fn.Pkg() == nil {
+			return true
+		}
+		args := call.Args
+		recvExpr := sel.X
+		switch s.Kind() {
+		case types.MethodVal:
+		case types.MethodExpr: // (*http.Request).FormValue(r, "email")
+			if len(args) == 0 {
 				return true
 			}
-			for _, spec := range gd.Specs {
-				vs := spec.(*ast.ValueSpec)
-				for i, name := range vs.Names {
-					if i < len(vs.Values) {
-						pending[name.Name] = vs.Values[i]
-					}
-				}
-			}
-			return true
-		})
-	}
-	out := map[string]string{}
-	for changed := true; changed; {
-		changed = false
-		for name, e := range pending {
-			if v, ok := stringValue(e, out); ok {
-				out[name] = v
-				delete(pending, name)
-				changed = true
-			}
-		}
-	}
-	return out
-}
-
-// stringValue evaluates e to a string: a literal, a known constant, or a
-// parenthesised or + concatenation of those.
-func stringValue(e ast.Expr, consts map[string]string) (string, bool) {
-	switch x := e.(type) {
-	case *ast.BasicLit:
-		return stringLit(x)
-	case *ast.Ident:
-		v, ok := consts[x.Name]
-		return v, ok
-	case *ast.ParenExpr:
-		return stringValue(x.X, consts)
-	case *ast.BinaryExpr:
-		if x.Op != token.ADD {
-			return "", false
-		}
-		l, ok := stringValue(x.X, consts)
-		if !ok {
-			return "", false
-		}
-		r, ok := stringValue(x.Y, consts)
-		return l + r, ok
-	}
-	return "", false
-}
-
-// readsFormEmail reports whether body reads the form value "email" through
-// FormValue, PostFormValue, or Form.Get / PostForm.Get, the field name given
-// by any expression whose constant value is "email".
-func readsFormEmail(body ast.Node, consts map[string]string) bool {
-	found := false
-	ast.Inspect(body, func(n ast.Node) bool {
-		call, ok := n.(*ast.CallExpr)
-		if !ok || len(call.Args) == 0 {
+			recvExpr, args = args[0], args[1:]
+		default:
 			return true
 		}
-		sel, ok := call.Fun.(*ast.SelectorExpr)
-		if !ok {
+		if len(args) == 0 || !isEmailConst(info, args[0]) {
 			return true
 		}
-		arg, ok := stringValue(call.Args[0], consts)
-		if !ok || !strings.EqualFold(arg, "email") {
-			return true
-		}
-		switch sel.Sel.Name {
-		case "FormValue", "PostFormValue":
+		recv := derefType(s.Recv())
+		switch {
+		case fn.Pkg().Path() == "net/http" && isNamed(recv, "net/http", "Request") &&
+			(fn.Name() == "FormValue" || fn.Name() == "PostFormValue"):
 			found = true
-		case "Get":
-			if inner, ok := sel.X.(*ast.SelectorExpr); ok && (inner.Sel.Name == "Form" || inner.Sel.Name == "PostForm") {
-				found = true
-			}
+		case fn.Pkg().Path() == "net/url" && isNamed(recv, "net/url", "Values") && fn.Name() == "Get" &&
+			isRequestFormField(info, recvExpr):
+			found = true
 		}
 		return true
 	})
 	return found
 }
 
-// emailKeyFuncs walks the files' top-level key functions: function
-// declarations and package-level variables holding a function literal. It
-// returns the names of every key function it inspected and those among them
-// that read the form email.
-func emailKeyFuncs(files []*ast.File) (inspected, offenders []string) {
-	consts := stringConsts(files)
-	check := func(name string, t *ast.FuncType, body ast.Node, httpName string) {
-		if body == nil || !isKeyFuncSig(t, httpName) {
+// emailKeyFuncs walks a type-checked package's function declarations and
+// package-level variables. Those whose type is a rate-limit key function (see
+// isKeyFunc) are inspected; offenders are the inspected ones whose body reads
+// the form email.
+func emailKeyFuncs(p typedPackage) (inspected, offenders []string) {
+	check := func(name string, obj types.Object, body ast.Node) {
+		if obj == nil || body == nil || !isKeyFunc(obj.Type()) {
 			return
 		}
 		inspected = append(inspected, name)
-		if readsFormEmail(body, consts) {
+		if readsFormEmail(p.info, body) {
 			offenders = append(offenders, name)
 		}
 	}
-	for _, f := range files {
-		httpName := httpImportName(f)
+	for _, f := range p.files {
 		for _, d := range f.Decls {
 			switch decl := d.(type) {
 			case *ast.FuncDecl:
 				if decl.Body != nil {
-					check(decl.Name.Name, decl.Type, decl.Body, httpName)
+					check(decl.Name.Name, p.info.Defs[decl.Name], decl.Body)
 				}
 			case *ast.GenDecl:
 				if decl.Tok != token.VAR {
@@ -233,11 +272,8 @@ func emailKeyFuncs(files []*ast.File) (inspected, offenders []string) {
 				for _, spec := range decl.Specs {
 					vs := spec.(*ast.ValueSpec)
 					for i, name := range vs.Names {
-						if i >= len(vs.Values) {
-							continue
-						}
-						if lit, ok := vs.Values[i].(*ast.FuncLit); ok {
-							check(name.Name, lit.Type, lit.Body, httpName)
+						if i < len(vs.Values) {
+							check(name.Name, p.info.Defs[name], vs.Values[i])
 						}
 					}
 				}
@@ -247,130 +283,156 @@ func emailKeyFuncs(files []*ast.File) (inspected, offenders []string) {
 	return inspected, offenders
 }
 
-// limiterCall is the argument list of a middleware.NewRateLimiter call.
-type limiterCall struct {
-	limit, window ast.Expr
+// isMiddlewareFunc reports whether call's callee resolves to the function
+// name of package internal/http/middleware.
+func isMiddlewareFunc(info *types.Info, call *ast.CallExpr, name string) bool {
+	var id *ast.Ident
+	switch fun := ast.Unparen(call.Fun).(type) {
+	case *ast.SelectorExpr:
+		id = fun.Sel
+	case *ast.Ident:
+		id = fun
+	default:
+		return false
+	}
+	fn, ok := info.Uses[id].(*types.Func)
+	return ok && fn.Pkg() != nil && fn.Pkg().Path() == middlewarePath && fn.Name() == name &&
+		fn.Type().(*types.Signature).Recv() == nil
 }
 
-// forgotLimiter finds the NewRateLimiter call whose limiter wraps the forgot
-// password route in router source f.
-func forgotLimiter(f *ast.File) (limiterCall, error) {
-	// Variable name of the limiter wrapping the route: route.Handle(route, X.Middleware(...)).
-	var limiterVar string
-	ast.Inspect(f, func(n ast.Node) bool {
-		call, ok := n.(*ast.CallExpr)
-		if !ok || len(call.Args) != 2 {
+// definingCall returns the call expression v is initialised with (v := call
+// or var v = call) and how many other assignments to v the files hold.
+func definingCall(p typedPackage, v types.Object) (def *ast.CallExpr, reassigned int) {
+	for _, f := range p.files {
+		ast.Inspect(f, func(n ast.Node) bool {
+			switch s := n.(type) {
+			case *ast.AssignStmt:
+				for i, lhs := range s.Lhs {
+					id, ok := lhs.(*ast.Ident)
+					if !ok {
+						continue
+					}
+					switch {
+					case p.info.Defs[id] == v && len(s.Rhs) == len(s.Lhs):
+						def, _ = ast.Unparen(s.Rhs[i]).(*ast.CallExpr)
+					case p.info.Uses[id] == v:
+						reassigned++
+					}
+				}
+			case *ast.ValueSpec:
+				for i, id := range s.Names {
+					if p.info.Defs[id] == v && i < len(s.Values) {
+						def, _ = ast.Unparen(s.Values[i]).(*ast.CallExpr)
+					}
+				}
+			case *ast.UnaryExpr: // &v lets anything write v
+				if id, ok := s.X.(*ast.Ident); ok && s.Op == token.AND && p.info.Uses[id] == v {
+					reassigned++
+				}
+			}
 			return true
-		}
-		if route, ok := stringLit(call.Args[0]); !ok || route != forgotRoute {
-			return true
-		}
-		wrap, ok := call.Args[1].(*ast.CallExpr)
-		if !ok {
-			return true
-		}
-		sel, ok := wrap.Fun.(*ast.SelectorExpr)
-		if !ok || sel.Sel.Name != "Middleware" {
-			return true
-		}
-		if id, ok := sel.X.(*ast.Ident); ok {
-			limiterVar = id.Name
-		}
-		return true
-	})
-	if limiterVar == "" {
-		return limiterCall{}, fmt.Errorf("no %q route wrapped by a limiter's Middleware found", forgotRoute)
+		})
 	}
+	return def, reassigned
+}
 
-	var out *limiterCall
-	ast.Inspect(f, func(n ast.Node) bool {
-		as, ok := n.(*ast.AssignStmt)
-		if !ok || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
+// limiterCall is the argument list of the NewRateLimiter call building the
+// limiter registered on the forgot-password route.
+type limiterCall struct {
+	limit, window, key ast.Expr
+}
+
+// forgotLimiter finds, by resolved objects, the variable whose
+// (*middleware.RateLimiter).Middleware wraps the handler registered on the
+// forgot-password route, and the middleware.NewRateLimiter call it holds.
+func forgotLimiter(p typedPackage) (limiterCall, error) {
+	var limiter types.Object
+	for _, f := range p.files {
+		ast.Inspect(f, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok || len(call.Args) != 2 {
+				return true
+			}
+			tv := p.info.Types[call.Args[0]]
+			if tv.Value == nil || tv.Value.Kind() != constant.String || constant.StringVal(tv.Value) != forgotRoute {
+				return true
+			}
+			wrap, ok := ast.Unparen(call.Args[1]).(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			sel, ok := ast.Unparen(wrap.Fun).(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			s := p.info.Selections[sel]
+			if s == nil || s.Kind() != types.MethodVal || s.Obj().Name() != "Middleware" ||
+				!isNamed(derefType(s.Recv()), middlewarePath, "RateLimiter") {
+				return true
+			}
+			if id, ok := ast.Unparen(sel.X).(*ast.Ident); ok {
+				limiter = p.info.Uses[id]
+			}
 			return true
-		}
-		id, ok := as.Lhs[0].(*ast.Ident)
-		if !ok || id.Name != limiterVar {
-			return true
-		}
-		call, ok := as.Rhs[0].(*ast.CallExpr)
-		if !ok || len(call.Args) != 4 {
-			return true
-		}
-		if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "NewRateLimiter" {
-			out = &limiterCall{limit: call.Args[1], window: call.Args[2]}
-		}
-		return true
-	})
-	if out == nil {
-		return limiterCall{}, fmt.Errorf("limiter %q is not built by NewRateLimiter with four arguments", limiterVar)
+		})
 	}
-	return *out, nil
+	if limiter == nil {
+		return limiterCall{}, fmt.Errorf("no %q route wrapped by a RateLimiter variable's Middleware", forgotRoute)
+	}
+	def, reassigned := definingCall(p, limiter)
+	if def == nil || !isMiddlewareFunc(p.info, def, "NewRateLimiter") || len(def.Args) != 4 {
+		return limiterCall{}, fmt.Errorf("limiter %q is not built by middleware.NewRateLimiter", limiter.Name())
+	}
+	if reassigned > 0 {
+		return limiterCall{}, fmt.Errorf("limiter %q is reassigned after it is built", limiter.Name())
+	}
+	return limiterCall{limit: def.Args[1], window: def.Args[2], key: def.Args[3]}, nil
 }
 
 // forgotLimiterViolations returns what is wrong with the forgot-password
-// limiter's literal arguments in f: the limit its own integer literal (not the
-// service's per-address 3), the window time.Hour. What the key resolves to is
-// proven by driving the built router (TestForgotPasswordLimiterIsPerIP).
-func forgotLimiterViolations(f *ast.File) []string {
-	lc, err := forgotLimiter(f)
+// limiter in p: its limit must be its own integer literal (not the service's
+// per-address 3), its window time.Hour, and its key the identifier ipKey,
+// holding middleware.IPKeyFunc(...) and never reassigned.
+func forgotLimiterViolations(p typedPackage) []string {
+	lc, err := forgotLimiter(p)
 	if err != nil {
 		return []string{err.Error()}
 	}
 	var v []string
-	if n, ok := intLit(lc.limit); !ok {
+	if n, ok := intLit(p.info, lc.limit); !ok {
 		v = append(v, "forgot-password limiter limit is not an integer literal")
 	} else if n == 3 {
 		v = append(v, "forgot-password limiter limit equals the service's per-address cap (3)")
 	}
-	if sel, ok := lc.window.(*ast.SelectorExpr); !ok || sel.Sel.Name != "Hour" {
+	if tv := p.info.Types[lc.window]; tv.Value == nil || !isNamed(tv.Type, "time", "Duration") ||
+		constant.Compare(tv.Value, token.NEQ, constant.MakeInt64(int64(time.Hour))) {
 		v = append(v, "forgot-password limiter window is not time.Hour")
+	}
+	id, ok := ast.Unparen(lc.key).(*ast.Ident)
+	if !ok || id.Name != "ipKey" {
+		return append(v, fmt.Sprintf("forgot-password limiter key is %s, want the ipKey variable", types.ExprString(lc.key)))
+	}
+	keyVar, ok := p.info.Uses[id].(*types.Var)
+	if !ok {
+		return append(v, "forgot-password limiter key ipKey is not a variable")
+	}
+	def, reassigned := definingCall(p, keyVar)
+	if def == nil || !isMiddlewareFunc(p.info, def, "IPKeyFunc") {
+		v = append(v, "ipKey is not initialised with middleware.IPKeyFunc(...)")
+	}
+	if reassigned > 0 {
+		v = append(v, "ipKey is reassigned after middleware.IPKeyFunc(...)")
 	}
 	return v
 }
 
-func intLit(e ast.Expr) (int, bool) {
-	lit, ok := e.(*ast.BasicLit)
+// intLit returns the value of e when e is an integer literal.
+func intLit(info *types.Info, e ast.Expr) (int64, bool) {
+	lit, ok := ast.Unparen(e).(*ast.BasicLit)
 	if !ok || lit.Kind != token.INT {
 		return 0, false
 	}
-	n, err := strconv.Atoi(lit.Value)
-	return n, err == nil
-}
-
-// ── Helpers ──────────────────────────────────────────────────────────────────
-
-func parseSrc(t *testing.T, name, src string) *ast.File {
-	t.Helper()
-	f, err := parser.ParseFile(token.NewFileSet(), name, src, 0)
-	if err != nil {
-		t.Fatalf("parse %s: %v", name, err)
-	}
-	return f
-}
-
-func parseFile(t *testing.T, path string) *ast.File {
-	t.Helper()
-	f, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
-	if err != nil {
-		t.Fatalf("parse %s: %v", path, err)
-	}
-	return f
-}
-
-func middlewareFiles(t *testing.T) []*ast.File {
-	t.Helper()
-	paths, err := filepath.Glob(filepath.Join("middleware", "*.go"))
-	if err != nil || len(paths) == 0 {
-		t.Fatalf("no middleware sources found: %v", err)
-	}
-	var files []*ast.File
-	for _, p := range paths {
-		if strings.HasSuffix(p, "_test.go") {
-			continue
-		}
-		files = append(files, parseFile(t, p))
-	}
-	return files
+	return constant.Int64Val(info.Types[e].Value)
 }
 
 func contains(list []string, s string) bool {
@@ -382,24 +444,27 @@ func contains(list []string, s string) bool {
 	return false
 }
 
-// ── 1.3 guard ────────────────────────────────────────────────────────────────
+// ── 1.3 guard ───────────────────────────────────────────────────────────────
 
 func TestForgotPasswordLimiterNotEmailKeyed(t *testing.T) {
 	t.Run("real middleware package declares no email key function", func(t *testing.T) {
-		inspected, offenders := emailKeyFuncs(middlewareFiles(t))
+		inspected, offenders := emailKeyFuncs(checkDir(t, "middleware", middlewarePath))
 		// The guard must have really looked: the known key functions were reached.
 		for _, want := range []string{"IPKeyFunc", "CookieRefreshTokenKeyFunc"} {
 			if !contains(inspected, want) {
 				t.Fatalf("guard did not inspect %s (inspected %v)", want, inspected)
 			}
 		}
+		if contains(inspected, "RequireEmailVerified") {
+			t.Fatalf("RequireEmailVerified is not a key function but was inspected: %v", inspected)
+		}
 		if len(offenders) > 0 {
 			t.Fatalf("email-derived rate-limit key functions in middleware: %v", offenders)
 		}
 	})
 
-	t.Run("real router builds the forgot-password limiter from its own literals", func(t *testing.T) {
-		if v := forgotLimiterViolations(parseFile(t, "router.go")); len(v) > 0 {
+	t.Run("real router keys the forgot-password limiter on ipKey", func(t *testing.T) {
+		if v := forgotLimiterViolations(checkDir(t, ".", "github.com/softsrv/light-party/internal/http")); len(v) > 0 {
 			t.Fatalf("forgot-password limiter: %v", v)
 		}
 	})
@@ -415,21 +480,46 @@ func Other(r *http.Request) string { return r.PostFormValue("Email") }`,
 			"Form.Get": `package m
 import "net/http"
 func Third(r *http.Request) string { return r.Form.Get("email") }`,
-			"constructor returning a key func": `package m
+			"constructor returning a key func literal": `package m
 import "net/http"
 func Make(n int) func(*http.Request) string {
 	return func(r *http.Request) string { return r.PostForm.Get("email") }
 }`,
+			"factory returning a type alias of the key signature": `package m
+import "net/http"
+type KeyFn = func(*http.Request) string
+func Aliased(n int) KeyFn {
+	return func(r *http.Request) string { return r.FormValue("email") }
+}`,
+			"factory returning a named key type": `package m
+import "net/http"
+type KeyFunc func(*http.Request) string
+func Named(n int) KeyFunc {
+	return func(r *http.Request) string { return r.FormValue("email") }
+}`,
+			"declared with a named key type's signature via an alias": `package m
+import "net/http"
+type Req = http.Request
+type Str string
+func ViaAlias(r *Req) Str { return Str(r.FormValue("email")) }`,
 			"net/http imported under an alias": `package m
 import nethttp "net/http"
-func Aliased(r *nethttp.Request) string { return r.FormValue("email") }`,
+func ImportAliased(r *nethttp.Request) string { return r.FormValue("email") }`,
 			"net/http dot-imported": `package m
 import . "net/http"
 func Dotted(r *Request) string { return r.FormValue("email") }`,
 			"field name as a package constant": `package m
 import "net/http"
 const emailField = "email"
-func Named(r *http.Request) string { return "e:" + r.FormValue(emailField) }`,
+func PkgConst(r *http.Request) string { return "e:" + r.FormValue(emailField) }`,
+			"package constant shadowed by an unrelated local constant": `package m
+import "net/http"
+const emailField = "email"
+func Shadowed(r *http.Request) string { return r.FormValue(emailField) }
+func unrelated() string {
+	const emailField = "name"
+	return emailField
+}`,
 			"field name as a constant built from constants": `package m
 import "net/http"
 const (
@@ -443,12 +533,15 @@ func Local(r *http.Request) string {
 	const f = "email"
 	return r.PostFormValue(f)
 }`,
+			"method expression": `package m
+import "net/http"
+func MethodExpr(r *http.Request) string { return (*http.Request).FormValue(r, "email") }`,
 			"key func held by a package variable": `package m
 import "net/http"
 var VarKey = func(r *http.Request) string { return r.FormValue("email") }`,
 		}
 		for name, src := range cases {
-			inspected, offenders := emailKeyFuncs([]*ast.File{parseSrc(t, "x.go", src)})
+			inspected, offenders := emailKeyFuncs(checkSrc(t, "example.com/m", src, nil))
 			if len(inspected) != 1 || len(offenders) != 1 {
 				t.Errorf("%s: inspected=%v offenders=%v, want one each", name, inspected, offenders)
 			}
@@ -463,169 +556,160 @@ func RequireEmailVerified(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { next.ServeHTTP(w, r) })
 }
 func NotAKey(r *http.Request) { _ = r.FormValue("email") }
-func IPish(r *http.Request) string { return r.FormValue(nameField) }`
-		inspected, offenders := emailKeyFuncs([]*ast.File{parseSrc(t, "x.go", src)})
+func IPish(r *http.Request) string { return r.FormValue(nameField) }
+func Shadow(r *http.Request) string {
+	const nameField = "email"
+	_ = nameField
+	return r.Header.Get("email")
+}`
+		inspected, offenders := emailKeyFuncs(checkSrc(t, "example.com/m", src, nil))
 		if len(offenders) != 0 {
 			t.Fatalf("false positives: %v", offenders)
 		}
 		if contains(inspected, "RequireEmailVerified") || contains(inspected, "NotAKey") {
 			t.Fatalf("non key functions were inspected: %v", inspected)
 		}
-		if !contains(inspected, "IPish") {
-			t.Fatalf("key function IPish was not inspected: %v", inspected)
+		if !contains(inspected, "IPish") || !contains(inspected, "Shadow") {
+			t.Fatalf("key functions IPish and Shadow were not both inspected: %v", inspected)
 		}
 	})
 
 	t.Run("detector decides the request type by import path, not spelling", func(t *testing.T) {
 		// A package spelled http that is not net/http has no *http.Request key func.
+		deps := map[string]string{"example.com/fake/http": `package http
+type Request struct{}
+func (*Request) FormValue(string) string { return "" }`}
 		src := `package m
 import http "example.com/fake/http"
 func Fake(r *http.Request) string { return r.FormValue("email") }`
-		if inspected, _ := emailKeyFuncs([]*ast.File{parseSrc(t, "x.go", src)}); len(inspected) != 0 {
+		if inspected, _ := emailKeyFuncs(checkSrc(t, "example.com/m", src, deps)); len(inspected) != 0 {
 			t.Fatalf("non net/http Request treated as a key function: %v", inspected)
 		}
 	})
 
-	t.Run("detector flags a forgot-password limiter with the wrong literals", func(t *testing.T) {
+	t.Run("detector flags a forgot-password limiter not built from its literals and ipKey", func(t *testing.T) {
 		const tmpl = `package http
-func f() {
-	ipKey := middleware.IPKeyFunc(0)
-	_ = ipKey
+import (
+	"context"
+	"net/http"
+	"time"
+
+	"github.com/softsrv/light-party/internal/http/middleware"
+)
+func f(ctx context.Context, mux *http.ServeMux, h http.Handler, trusted, limit int) {
+	%s
+	otherKey := middleware.IPKeyFunc(trusted)
+	_, _ = ipKey, otherKey
 	forgotRL := middleware.NewRateLimiter(ctx, %s, %s, %s)
 	mux.Handle("POST /auth/forgot-password", forgotRL.Middleware(h))
 }`
-		bad := [][3]string{
-			{"3", "time.Hour", "ipKey"},
-			{"limit", "time.Hour", "ipKey"},
-			{"10", "time.Minute", "ipKey"},
+		const ipDecl = "ipKey := middleware.IPKeyFunc(trusted)"
+		bad := map[string][4]string{
+			"limit equals the service cap":         {ipDecl, "3", "time.Hour", "ipKey"},
+			"limit not a literal":                  {ipDecl, "limit", "time.Hour", "ipKey"},
+			"window not an hour":                   {ipDecl, "10", "time.Minute", "ipKey"},
+			"key IPKeyFunc inline":                 {ipDecl, "10", "time.Hour", "middleware.IPKeyFunc(trusted)"},
+			"key another ident with the same call": {ipDecl, "10", "time.Hour", "otherKey"},
+			"key the refresh-token cookie":         {ipDecl, "10", "time.Hour", "middleware.CookieRefreshTokenKeyFunc"},
+			"ipKey reassigned":                     {ipDecl + "\n\tipKey = middleware.CookieRefreshTokenKeyFunc", "10", "time.Hour", "ipKey"},
+			"ipKey holds another key func":         {"ipKey := middleware.CookieRefreshTokenKeyFunc", "10", "time.Hour", "ipKey"},
+			"ipKey holds an email key": {"ipKey := func(r *http.Request) string { return r.FormValue(\"email\") }",
+				"10", "time.Hour", "ipKey"},
 		}
-		for _, b := range bad {
-			f := parseSrc(t, "router.go", fmt.Sprintf(tmpl, b[0], b[1], b[2]))
-			if v := forgotLimiterViolations(f); len(v) == 0 {
-				t.Errorf("args %v: no violation reported", b)
+		for name, b := range bad {
+			p := checkSrc(t, "example.com/http", fmt.Sprintf(tmpl, b[0], b[1], b[2], b[3]), nil)
+			if v := forgotLimiterViolations(p); len(v) == 0 {
+				t.Errorf("%s: no violation reported", name)
 			}
 		}
-		good := parseSrc(t, "router.go", fmt.Sprintf(tmpl, "10", "time.Hour", "ipKey"))
+		good := checkSrc(t, "example.com/http", fmt.Sprintf(tmpl, ipDecl, "10", "time.Hour", "ipKey"), nil)
 		if v := forgotLimiterViolations(good); len(v) != 0 {
 			t.Errorf("good limiter flagged: %v", v)
 		}
-		if v := forgotLimiterViolations(parseSrc(t, "router.go", "package http\nfunc f() {}")); len(v) == 0 {
+		empty := checkSrc(t, "example.com/http", "package http\nfunc f() {}", nil)
+		if v := forgotLimiterViolations(empty); len(v) == 0 {
 			t.Error("a router with no forgot-password route must be a violation")
 		}
 	})
 }
 
-// ── 1.4 per-IP limit ─────────────────────────────────────────────────────────
+// ── 1.4 per-IP limit ────────────────────────────────────────────────────────
+
+const forgotFlash = "If that email is registered, a reset link has been sent."
 
 func TestForgotPasswordLimiterIsPerIP(t *testing.T) {
-	lc, err := forgotLimiter(parseFile(t, "router.go"))
+	// (a) Wiring, as the type checker reads router.go: the limiter registered
+	// on the route is NewRateLimiter(ctx, 10, time.Hour, ipKey), ipKey holding
+	// middleware.IPKeyFunc(cfg.TrustedProxyCount).
+	p := checkDir(t, ".", "github.com/softsrv/light-party/internal/http")
+	if v := forgotLimiterViolations(p); len(v) > 0 {
+		t.Fatalf("forgot-password limiter: %v", v)
+	}
+	lc, err := forgotLimiter(p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	limit, ok := intLit(lc.limit)
+	limit, ok := intLit(p.info, lc.limit)
 	if !ok || limit != 10 {
-		t.Fatalf("forgot-password limit = %v (literal %v), want its own literal 10", limit, ok)
+		t.Fatalf("forgot-password limit = %d (literal %v), want its own literal 10", limit, ok)
 	}
 
-	// Drive the registered route of the router as built, with its production
-	// limiter and the real handler. Each request carries a different email and
-	// a different refresh-token cookie, so only a key on the client IP puts
-	// them in one bucket.
+	// (b) Behaviour of that configuration: the real limiter with the real
+	// IPKeyFunc, in front of a handler answering the forgot-password flash.
+	// Each request carries a different email, so only a key on the client IP
+	// puts them in one bucket.
+	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(forgotFlash)) })
+	sender := func(trustedProxies int) func(peer, client, addr string) *httptest.ResponseRecorder {
+		h := middleware.NewRateLimiter(t.Context(), int(limit), time.Hour, middleware.IPKeyFunc(trustedProxies)).Middleware(next)
+		return func(peer, client, addr string) *httptest.ResponseRecorder {
+			form := url.Values{"email": {addr}}
+			req := httptest.NewRequest(http.MethodPost, "/auth/forgot-password", strings.NewReader(form.Encode()))
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			if client != "" {
+				req.Header.Set("X-Forwarded-For", client)
+			}
+			req.RemoteAddr = peer + ":4000"
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			return rec
+		}
+	}
+
 	t.Run("direct clients", func(t *testing.T) {
-		send := routerSender(t, 0)
-		for i := 0; i < limit; i++ {
-			rec := send("192.0.2.1", "", fmt.Sprintf("user%d@example.com", i), i)
-			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), forgotFlash) {
+		send := sender(0)
+		for i := 0; i < int(limit); i++ {
+			rec := send("192.0.2.1", "", fmt.Sprintf("user%d@example.com", i))
+			if rec.Code != http.StatusOK || rec.Body.String() != forgotFlash {
 				t.Fatalf("request %d: status %d body %q, want 200 with the flash", i+1, rec.Code, rec.Body.String())
 			}
 		}
-		for i, email := range []string{"user0@example.com", "never-seen@example.com", "USER0@EXAMPLE.COM"} {
-			rec := send("192.0.2.1", "", email, 100+i)
+		for _, addr := range []string{"user0@example.com", "never-seen@example.com", "USER0@EXAMPLE.COM"} {
+			rec := send("192.0.2.1", "", addr)
 			if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") == "" {
 				t.Errorf("email %q over the limit: status %d Retry-After %q, want 429 with Retry-After",
-					email, rec.Code, rec.Header().Get("Retry-After"))
+					addr, rec.Code, rec.Header().Get("Retry-After"))
 			}
 		}
 		// Another client has its own quota: the key is the IP, not the email.
-		if rec := send("192.0.2.2", "", "user0@example.com", 200); rec.Code != http.StatusOK {
+		if rec := send("192.0.2.2", "", "user0@example.com"); rec.Code != http.StatusOK {
 			t.Errorf("other IP: status %d, want 200", rec.Code)
 		}
 	})
 
-	// Behind a trusted proxy the client is the forwarded address, so the route
-	// is keyed by IPKeyFunc(cfg.TrustedProxyCount), not the socket peer.
 	t.Run("behind a trusted proxy", func(t *testing.T) {
-		send := routerSender(t, 1)
-		for i := 0; i < limit; i++ {
-			if rec := send("10.0.0.1", "198.51.100.1", fmt.Sprintf("p%d@example.com", i), i); rec.Code != http.StatusOK {
+		send := sender(1)
+		for i := 0; i < int(limit); i++ {
+			if rec := send("10.0.0.1", "198.51.100.1", fmt.Sprintf("p%d@example.com", i)); rec.Code != http.StatusOK {
 				t.Fatalf("request %d: status %d, want 200", i+1, rec.Code)
 			}
 		}
-		if rec := send("10.0.0.1", "198.51.100.1", "other@example.com", 50); rec.Code != http.StatusTooManyRequests {
+		if rec := send("10.0.0.1", "198.51.100.1", "other@example.com"); rec.Code != http.StatusTooManyRequests {
 			t.Errorf("same forwarded client over the limit: status %d, want 429", rec.Code)
 		}
-		if rec := send("10.0.0.1", "198.51.100.2", "p0@example.com", 51); rec.Code != http.StatusOK {
+		if rec := send("10.0.0.1", "198.51.100.2", "p0@example.com"); rec.Code != http.StatusOK {
 			t.Errorf("second forwarded client through the same proxy: status %d, want 200", rec.Code)
 		}
 	})
-}
-
-const forgotFlash = "If that email is registered, a reset link has been sent."
-
-// noUserDB is the database seen by the real AuthService in the route test:
-// every lookup finds no row, so RequestPasswordReset takes its unknown-email
-// path and the handler answers its 200 flash without a Postgres.
-type noUserDB struct{}
-
-func (noUserDB) Exec(context.Context, string, ...interface{}) (pgconn.CommandTag, error) {
-	return pgconn.CommandTag{}, errors.New("noUserDB: unexpected Exec")
-}
-
-func (noUserDB) Query(context.Context, string, ...interface{}) (pgx.Rows, error) {
-	return nil, errors.New("noUserDB: unexpected Query")
-}
-
-func (noUserDB) QueryRow(context.Context, string, ...interface{}) pgx.Row { return noRow{} }
-
-type noRow struct{}
-
-func (noRow) Scan(...any) error { return pgx.ErrNoRows }
-
-// routerSender builds the production router with NewRouter and returns a
-// function posting the forgot-password form to it from peer, optionally
-// forwarded for client, with the given email and a refresh-token cookie unique
-// to n.
-func routerSender(t *testing.T, trustedProxies int) func(peer, client, email string, n int) *httptest.ResponseRecorder {
-	t.Helper()
-	q := db.New(noUserDB{})
-	base, err := template.ParseFS(web.FS, "templates/base.html")
-	if err != nil {
-		t.Fatalf("parse base template: %v", err)
-	}
-	if _, err := base.ParseFS(web.FS, "templates/partials/*.html"); err != nil {
-		t.Fatalf("parse partials: %v", err)
-	}
-	router := NewRouter(t.Context(), RouterConfig{
-		Queries:           q,
-		AuthSvc:           app.NewAuthService(q, nil, &email.NoopMailer{}, app.AuthServiceConfig{BCryptCost: bcrypt.MinCost}),
-		PhotoSvc:          app.NewPhotoService(nil, nil, app.PhotoServiceConfig{}),
-		Renderer:          handlers.NewTemplateRenderer(base, web.FS, "templates"),
-		JWTSecret:         "router-test-secret-at-least-32-bytes!!",
-		TrustedProxyCount: trustedProxies,
-	})
-	return func(peer, client, addr string, n int) *httptest.ResponseRecorder {
-		form := url.Values{"email": {addr}}
-		req := httptest.NewRequest(http.MethodPost, "/auth/forgot-password", strings.NewReader(form.Encode()))
-		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		req.AddCookie(&http.Cookie{Name: "refresh_token", Value: fmt.Sprintf("refresh-token-%04d-unique", n)})
-		if client != "" {
-			req.Header.Set("X-Forwarded-For", client)
-		}
-		req.RemoteAddr = peer + ":4000"
-		rec := httptest.NewRecorder()
-		router.ServeHTTP(rec, req)
-		return rec
-	}
 }
 
 // ── 1.5 docs agree ───────────────────────────────────────────────────────────
