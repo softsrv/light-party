@@ -83,6 +83,13 @@ func checkClaude(doc string) error {
 	if !strings.Contains(body, "](README.md)") {
 		return fmt.Errorf("## Product scope does not link to README.md")
 	}
+	if err := requireSection(doc, "## Operations"); err != nil {
+		return err
+	}
+	ops, _ := section(doc, "## Operations")
+	if !strings.Contains(ops, "](docs/05-infrastructure.md") {
+		return fmt.Errorf("## Operations does not link to docs/05-infrastructure.md")
+	}
 	scope := strings.Index(doc, "\n## Product scope")
 	commands := strings.Index(doc, "\n## Commands")
 	if commands >= 0 && scope > commands {
@@ -91,11 +98,30 @@ func checkClaude(doc string) error {
 	return nil
 }
 
+var operationsHeadings = []string{"### Production", "### Logs", "### Release", "### Rollback", "### Specs"}
+
+// checkInfra requires ## Operations and each of its five subsections to exist
+// inside it and to hold content ("Not decided yet" counts).
+func checkInfra(doc string) error {
+	if err := requireSection(doc, "## Operations"); err != nil {
+		return err
+	}
+	ops, _ := section(doc, "## Operations")
+	for _, h := range operationsHeadings {
+		if err := requireSection(ops, h); err != nil {
+			return fmt.Errorf("## Operations: %w", err)
+		}
+	}
+	return nil
+}
+
 const goodReadme = "# X\n\n## Goals\n\nPhotos today.\n\n## Non-goals\n\nNot decided yet.\n"
 
 const goodOverview = "# O\n\n## Purpose\n\nSee the [README](../README.md).\n\n## Stack\n\nGo.\n"
 
-const goodClaude = "# C\n\n## Product scope\n\nSee [README.md](README.md).\n\n## Commands\n\nmake test\n"
+const goodInfra = "# I\n\n## Stack\n\nGo.\n\n## Operations\n\nIntro.\n\n### Production\n\nNot decided yet.\n\n### Logs\n\nstdout.\n\n### Release\n\nNone.\n\n### Rollback\n\nNone.\n\n### Specs\n\ndocs/specs/.\n"
+
+const goodClaude = "# C\n\n## Product scope\n\nSee [README.md](README.md).\n\n## Operations\n\nSee [ops](docs/05-infrastructure.md#operations).\n\n## Commands\n\nmake test\n"
 
 // TestScopeDocs runs each check over fixtures that must fail and over the
 // real files, which must pass.
@@ -131,10 +157,33 @@ func TestScopeDocs(t *testing.T) {
 		{
 			name: "CLAUDE product scope", file: "../CLAUDE.md", check: checkClaude, good: goodClaude,
 			bad: map[string]string{
-				"no section":     "# C\n\n## Commands\n\nmake test\n",
-				"no link":        "# C\n\n## Product scope\n\nPhotos.\n\n## Commands\n\nmake test\n",
-				"empty section":  "# C\n\n## Product scope\n\n## Commands\n\nmake test\n",
-				"after commands": "# C\n\n## Commands\n\nmake test\n\n## Product scope\n\nSee [README.md](README.md).\n",
+				"no section":                 "# C\n\n## Commands\n\nmake test\n",
+				"no link":                    "# C\n\n## Product scope\n\nPhotos.\n\n## Operations\n\nSee [ops](docs/05-infrastructure.md#operations).\n\n## Commands\n\nmake test\n",
+				"no operations section":      "# C\n\n## Product scope\n\nSee [README.md](README.md).\n\n## Commands\n\nmake test\n",
+				"empty operations":           "# C\n\n## Product scope\n\nSee [README.md](README.md).\n\n## Operations\n\n## Commands\n\nmake test\n",
+				"operations no pointer":      "# C\n\n## Product scope\n\nSee [README.md](README.md).\n\n## Operations\n\nAsk someone.\n\n## Commands\n\nmake test\n",
+				"pointer outside operations": "# C\n\n## Product scope\n\nSee [README.md](README.md) and [ops](docs/05-infrastructure.md).\n\n## Operations\n\nAsk someone.\n\n## Commands\n\nmake test\n",
+				"empty section":              "# C\n\n## Product scope\n\n## Commands\n\nmake test\n",
+				"after commands":             "# C\n\n## Commands\n\nmake test\n\n## Product scope\n\nSee [README.md](README.md).\n",
+			},
+		},
+		{
+			name: "infrastructure operations", file: "05-infrastructure.md", check: checkInfra, good: goodInfra,
+			bad: map[string]string{
+				"no operations":                 "# I\n\n## Stack\n\nGo.\n",
+				"empty operations":              "# I\n\n## Operations\n\n## Stack\n\nGo.\n",
+				"operations only fence":         "# I\n\n```\n## Operations\n```\n",
+				"no production":                 strings.Replace(goodInfra, "### Production\n\nNot decided yet.\n\n", "", 1),
+				"no logs":                       strings.Replace(goodInfra, "### Logs\n\nstdout.\n\n", "", 1),
+				"no release":                    strings.Replace(goodInfra, "### Release\n\nNone.\n\n", "", 1),
+				"no rollback":                   strings.Replace(goodInfra, "### Rollback\n\nNone.\n\n", "", 1),
+				"no specs":                      strings.Replace(goodInfra, "### Specs\n\ndocs/specs/.\n", "", 1),
+				"empty production":              strings.Replace(goodInfra, "Not decided yet.\n", "\n", 1),
+				"empty logs":                    strings.Replace(goodInfra, "stdout.\n", "  \n", 1),
+				"empty release":                 strings.Replace(goodInfra, "### Release\n\nNone.\n", "### Release\n\n", 1),
+				"empty rollback":                strings.Replace(goodInfra, "### Rollback\n\nNone.\n", "### Rollback\n\n", 1),
+				"empty specs at end":            strings.Replace(goodInfra, "docs/specs/.\n", "", 1),
+				"subsection outside operations": "# I\n\n## Operations\n\nIntro.\n\n## Other\n\n### Production\n\nx\n### Logs\n\nx\n### Release\n\nx\n### Rollback\n\nx\n### Specs\n\nx\n",
 			},
 		},
 	}
