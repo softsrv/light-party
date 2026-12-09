@@ -10,56 +10,153 @@ import (
 
 const templatePurpose = "A production-ready web application built for longevity"
 
-// htmlComment matches an HTML comment, which renders as nothing; an
-// unterminated one hides the rest of the document, as in Markdown.
-var htmlComment = regexp.MustCompile(`(?s)<!--.*?(?:-->|$)`)
+// htmlTag matches an HTML tag, which renders as no visible text.
+var htmlTag = regexp.MustCompile(`<[^>]*>`)
 
-// stripComments removes what a reader never sees, so a heading, a link or a
-// body hidden in a comment does not count.
-func stripComments(doc string) string {
-	return htmlComment.ReplaceAllString(doc, "")
+// mdLink matches an inline Markdown link and captures its destination.
+var mdLink = regexp.MustCompile(`\[[^\]]+\]\(([^)\s]+)\)`)
+
+// docLine is one line of a document as a reader sees it.
+type docLine struct {
+	text   string
+	fenced bool // inside (or on the edge of) a code fence
 }
 
-// section returns the body of the first heading line equal to heading (for
-// example "## Goals"), up to the next heading of the same or a higher level.
-// Lines inside code fences are never headings. found is false when the
-// heading is absent.
-func section(doc, heading string) (body string, found bool) {
-	doc = stripComments(doc)
-	level := strings.IndexByte(heading, ' ')
-	var out []string
-	inFence, inSection := false, false
-	for _, line := range strings.Split(doc, "\n") {
-		trimmed := strings.TrimRight(line, " \t\r")
-		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
-			inFence = !inFence
-		}
-		isHeading := !inFence && strings.HasPrefix(trimmed, "#")
-		if isHeading && inSection {
-			hashes := strings.IndexByte(trimmed+" ", ' ')
-			if hashes <= level {
-				break
+// render is the one place that decides what a reader sees: HTML comments
+// (also multi-line, and an unterminated one hides the rest) are removed
+// outside code fences, and every line is marked as fenced or not.
+func render(doc string) []docLine {
+	var out []docLine
+	inFence, inComment := false, false
+	for _, raw := range strings.Split(doc, "\n") {
+		line := raw
+		if !inComment {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
+				inFence = !inFence
+				out = append(out, docLine{text: line, fenced: true})
+				continue
 			}
 		}
-		if isHeading && !inSection && trimmed == heading {
-			inSection, found = true, true
+		if inFence {
+			out = append(out, docLine{text: line, fenced: true})
 			continue
 		}
-		if inSection {
-			out = append(out, line)
+		var kept strings.Builder
+		for line != "" {
+			if inComment {
+				end := strings.Index(line, "-->")
+				if end < 0 {
+					line = ""
+					break
+				}
+				line, inComment = line[end+3:], false
+				continue
+			}
+			start := strings.Index(line, "<!--")
+			if start < 0 {
+				kept.WriteString(line)
+				break
+			}
+			kept.WriteString(line[:start])
+			line, inComment = line[start+4:], true
 		}
+		out = append(out, docLine{text: kept.String()})
 	}
-	return strings.Join(out, "\n"), found
+	return out
 }
 
-// requireSection fails when the heading is missing or its body is blank.
+func joinLines(lines []docLine) string {
+	texts := make([]string, len(lines))
+	for i, l := range lines {
+		texts[i] = l.text
+	}
+	return strings.Join(texts, "\n")
+}
+
+// headingLevel returns the level of an ATX heading line, or 0.
+func headingLevel(text string) int {
+	trimmed := strings.TrimRight(text, " \t\r")
+	n := len(trimmed) - len(strings.TrimLeft(trimmed, "#"))
+	if n == 0 || n == len(trimmed) || trimmed[n] != ' ' {
+		return 0
+	}
+	return n
+}
+
+// headingIndex returns the index of the first visible heading line equal to
+// heading, or -1.
+func headingIndex(lines []docLine, heading string) int {
+	for i, l := range lines {
+		if !l.fenced && strings.TrimRight(l.text, " \t\r") == heading {
+			return i
+		}
+	}
+	return -1
+}
+
+// visible is the text a reader sees: no comments, no tags.
+func visible(doc string) string {
+	return htmlTag.ReplaceAllString(joinLines(render(doc)), "")
+}
+
+// section returns the rendered body of the first visible heading line equal
+// to heading (for example "## Goals"), up to the next heading of the same or
+// a higher level. found is false when the heading is absent.
+func section(doc, heading string) (body string, found bool) {
+	lines := render(doc)
+	start := headingIndex(lines, heading)
+	if start < 0 {
+		return "", false
+	}
+	level := headingLevel(heading)
+	end := len(lines)
+	for i := start + 1; i < len(lines); i++ {
+		if l := headingLevel(lines[i].text); !lines[i].fenced && l > 0 && l <= level {
+			end = i
+			break
+		}
+	}
+	return joinLines(lines[start+1 : end]), true
+}
+
+// requireSection fails when the heading is missing or no visible text
+// remains in its body.
 func requireSection(doc, heading string) error {
 	body, found := section(doc, heading)
 	if !found {
 		return fmt.Errorf("missing heading %q", heading)
 	}
-	if strings.TrimSpace(body) == "" {
+	if strings.TrimSpace(htmlTag.ReplaceAllString(body, "")) == "" {
 		return fmt.Errorf("section %q is empty", heading)
+	}
+	return nil
+}
+
+// requireLink fails unless doc holds a live Markdown link, outside comments
+// and code fences, whose destination is exactly dest.
+func requireLink(doc, dest string) error {
+	for _, l := range render(doc) {
+		if l.fenced {
+			continue
+		}
+		for _, m := range mdLink.FindAllStringSubmatch(l.text, -1) {
+			if m[1] == dest {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("no link to %q", dest)
+}
+
+// requireSectionLink requires heading's section to hold a link to dest.
+func requireSectionLink(doc, heading, dest string) error {
+	if err := requireSection(doc, heading); err != nil {
+		return err
+	}
+	body, _ := section(doc, heading)
+	if err := requireLink(body, dest); err != nil {
+		return fmt.Errorf("%s: %w", heading, err)
 	}
 	return nil
 }
@@ -74,36 +171,21 @@ func checkReadme(doc string) error {
 }
 
 func checkOverview(doc string) error {
-	if strings.Contains(doc, templatePurpose) {
+	if strings.Contains(visible(doc), templatePurpose) {
 		return fmt.Errorf("starter template purpose text is back: %q", templatePurpose)
 	}
-	if err := requireSection(doc, "## Purpose"); err != nil {
-		return err
-	}
-	body, _ := section(doc, "## Purpose")
-	if !strings.Contains(body, "](../README.md") {
-		return fmt.Errorf("## Purpose does not link to ../README.md")
-	}
-	return nil
+	return requireSectionLink(doc, "## Purpose", "../README.md")
 }
 
 func checkClaude(doc string) error {
-	if err := requireSection(doc, "## Product scope"); err != nil {
+	if err := requireSectionLink(doc, "## Product scope", "README.md"); err != nil {
 		return err
 	}
-	body, _ := section(doc, "## Product scope")
-	if !strings.Contains(body, "](README.md)") {
-		return fmt.Errorf("## Product scope does not link to README.md")
-	}
-	if err := requireSection(doc, "## Operations"); err != nil {
+	if err := requireSectionLink(doc, "## Operations", "docs/05-infrastructure.md#operations"); err != nil {
 		return err
 	}
-	ops, _ := section(doc, "## Operations")
-	if !strings.Contains(ops, "](docs/05-infrastructure.md#operations)") {
-		return fmt.Errorf("## Operations does not link to docs/05-infrastructure.md#operations")
-	}
-	scope := strings.Index(doc, "\n## Product scope")
-	commands := strings.Index(doc, "\n## Commands")
+	lines := render(doc)
+	scope, commands := headingIndex(lines, "## Product scope"), headingIndex(lines, "## Commands")
 	if commands >= 0 && scope > commands {
 		return fmt.Errorf("## Product scope must come before ## Commands")
 	}
@@ -168,24 +250,32 @@ func TestScopeDocs(t *testing.T) {
 				"filename not a link":    "# O\n\n## Purpose\n\nSee README.md for product scope.\n",
 				"link commented out":     "# O\n\n## Purpose\n\n<!-- See [README](../README.md). -->\n\nA photo app.\n",
 				"link outside purpose":   "# O\n\n## Purpose\n\nA photo app.\n\n## Stack\n\n[README.md](../README.md)\n",
+				"partial link target":    "# O\n\n## Purpose\n\nSee [README](../README.md.bak).\n",
+				"wrong link target":      "# O\n\n## Purpose\n\nSee [README](README.md).\n",
+				"template in plain tags": "# O\n\n## Purpose\n\n" + templatePurpose + " [README](../README.md)\n\n",
 				"no purpose heading":     "# O\n\nSee [README.md](../README.md).\n",
 			},
 		},
 		{
 			name: "CLAUDE product scope", file: "../CLAUDE.md", check: checkClaude, good: goodClaude,
 			bad: map[string]string{
-				"no section":                 "# C\n\n## Commands\n\nmake test\n",
-				"no link":                    "# C\n\n## Product scope\n\nPhotos.\n\n## Operations\n\nSee [ops](docs/05-infrastructure.md#operations).\n\n## Commands\n\nmake test\n",
-				"no operations section":      "# C\n\n## Product scope\n\nSee [README.md](README.md).\n\n## Commands\n\nmake test\n",
-				"empty operations":           "# C\n\n## Product scope\n\nSee [README.md](README.md).\n\n## Operations\n\n## Commands\n\nmake test\n",
-				"operations no pointer":      "# C\n\n## Product scope\n\nSee [README.md](README.md).\n\n## Operations\n\nAsk someone.\n\n## Commands\n\nmake test\n",
-				"pointer outside operations": "# C\n\n## Product scope\n\nSee [README.md](README.md) and [ops](docs/05-infrastructure.md).\n\n## Operations\n\nAsk someone.\n\n## Commands\n\nmake test\n",
-				"empty section":              "# C\n\n## Product scope\n\n## Commands\n\nmake test\n",
-				"after commands":             "# C\n\n## Operations\n\nSee [ops](docs/05-infrastructure.md#operations).\n\n## Commands\n\nmake test\n\n## Product scope\n\nSee [README.md](README.md).\n",
-				"link commented out":         "# C\n\n## Product scope\n\n<!-- See [README.md](README.md). -->\n\nRead the scope first.\n\n## Operations\n\nSee [ops](docs/05-infrastructure.md#operations).\n\n## Commands\n\nmake test\n",
-				"ops link commented out":     "# C\n\n## Product scope\n\nSee [README.md](README.md).\n\n## Operations\n\n<!-- See [ops](docs/05-infrastructure.md#operations). -->\n\n## Commands\n\nmake test\n",
-				"ops link without anchor":    "# C\n\n## Product scope\n\nSee [README.md](README.md).\n\n## Operations\n\nSee [ops](docs/05-infrastructure.md).\n\n## Commands\n\nmake test\n",
-				"ops link other anchor":      "# C\n\n## Product scope\n\nSee [README.md](README.md).\n\n## Operations\n\nSee [ops](docs/05-infrastructure.md#stack).\n\n## Commands\n\nmake test\n",
+				"no section":                  "# C\n\n## Operations\n\nSee [ops](docs/05-infrastructure.md#operations).\n\n## Commands\n\nmake test\n",
+				"no link":                     "# C\n\n## Product scope\n\nPhotos.\n\n## Operations\n\nSee [ops](docs/05-infrastructure.md#operations).\n\n## Commands\n\nmake test\n",
+				"no operations section":       "# C\n\n## Product scope\n\nSee [README.md](README.md).\n\n## Commands\n\nmake test\n",
+				"empty operations":            "# C\n\n## Product scope\n\nSee [README.md](README.md).\n\n## Operations\n\n## Commands\n\nmake test\n",
+				"operations no pointer":       "# C\n\n## Product scope\n\nSee [README.md](README.md).\n\n## Operations\n\nAsk someone.\n\n## Commands\n\nmake test\n",
+				"pointer outside operations":  "# C\n\n## Product scope\n\nSee [README.md](README.md) and [ops](docs/05-infrastructure.md).\n\n## Operations\n\nAsk someone.\n\n## Commands\n\nmake test\n",
+				"empty section":               "# C\n\n## Product scope\n\n## Operations\n\nSee [ops](docs/05-infrastructure.md#operations).\n\n## Commands\n\nmake test\n",
+				"scope only a comment":        "# C\n\n## Product scope\n\n<!-- See [README.md](README.md). -->\n\n## Operations\n\nSee [ops](docs/05-infrastructure.md#operations).\n\n## Commands\n\nmake test\n",
+				"scope link partial target":   "# C\n\n## Product scope\n\nSee [README](README.md.bak).\n\n## Operations\n\nSee [ops](docs/05-infrastructure.md#operations).\n\n## Commands\n\nmake test\n",
+				"scope README as plain text":  "# C\n\n## Product scope\n\nSee README.md.\n\n## Operations\n\nSee [ops](docs/05-infrastructure.md#operations).\n\n## Commands\n\nmake test\n",
+				"ops pointer only in a fence": "# C\n\n## Product scope\n\nSee [README.md](README.md).\n\n## Operations\n\nAsk.\n\n```\n[ops](docs/05-infrastructure.md#operations)\n```\n\n## Commands\n\nmake test\n",
+				"ops heading in comment":      "# C\n\n## Product scope\n\nSee [README.md](README.md).\n\n<!--\n## Operations\n-->\nSee [ops](docs/05-infrastructure.md#operations).\n\n## Commands\n\nmake test\n",
+				"after commands":              "# C\n\n## Operations\n\nSee [ops](docs/05-infrastructure.md#operations).\n\n## Commands\n\nmake test\n\n## Product scope\n\nSee [README.md](README.md).\n",
+				"link commented out":          "# C\n\n## Product scope\n\n<!-- See [README.md](README.md). -->\n\nRead the scope first.\n\n## Operations\n\nSee [ops](docs/05-infrastructure.md#operations).\n\n## Commands\n\nmake test\n",
+				"ops link commented out":      "# C\n\n## Product scope\n\nSee [README.md](README.md).\n\n## Operations\n\n<!-- See [ops](docs/05-infrastructure.md#operations). -->\n\n## Commands\n\nmake test\n",
+				"ops link without anchor":     "# C\n\n## Product scope\n\nSee [README.md](README.md).\n\n## Operations\n\nSee [ops](docs/05-infrastructure.md).\n\n## Commands\n\nmake test\n",
+				"ops link other anchor":       "# C\n\n## Product scope\n\nSee [README.md](README.md).\n\n## Operations\n\nSee [ops](docs/05-infrastructure.md#stack).\n\n## Commands\n\nmake test\n",
 			},
 		},
 		{
@@ -194,6 +284,8 @@ func TestScopeDocs(t *testing.T) {
 				"no operations":                 "# I\n\n## Stack\n\nGo.\n",
 				"empty operations":              "# I\n\n## Operations\n\n## Stack\n\nGo.\n",
 				"operations only fence":         "# I\n\n```\n## Operations\n```\n",
+				"operations only in comment":    "# I\n\n<!--\n## Operations\n-->\n",
+				"operations only html tag":      "# I\n\n## Operations\n\n<br>\n",
 				"no production":                 strings.Replace(goodInfra, "### Production\n\nNot decided yet.\n\n", "", 1),
 				"no logs":                       strings.Replace(goodInfra, "### Logs\n\nstdout.\n\n", "", 1),
 				"no release":                    strings.Replace(goodInfra, "### Release\n\nNone.\n\n", "", 1),
