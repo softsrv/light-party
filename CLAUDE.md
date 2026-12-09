@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Product scope
 
-What Light Party is for, what is built today, what is planned (light design) and the non-goals are in [README.md](README.md). Read it first and keep it true when scope changes. Do not build features that are not listed there as goals.
+What Light Party is for, what is built, what is planned and the non-goals are in [README.md](README.md). Read it first and keep it true when scope changes. Do not build features that are not listed there as goals.
 
 ## Operations
 

@@ -3,17 +3,29 @@ package docs_test
 import (
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 )
 
 const templatePurpose = "A production-ready web application built for longevity"
 
+// htmlComment matches an HTML comment, which renders as nothing; an
+// unterminated one hides the rest of the document, as in Markdown.
+var htmlComment = regexp.MustCompile(`(?s)<!--.*?(?:-->|$)`)
+
+// stripComments removes what a reader never sees, so a heading, a link or a
+// body hidden in a comment does not count.
+func stripComments(doc string) string {
+	return htmlComment.ReplaceAllString(doc, "")
+}
+
 // section returns the body of the first heading line equal to heading (for
 // example "## Goals"), up to the next heading of the same or a higher level.
 // Lines inside code fences are never headings. found is false when the
 // heading is absent.
 func section(doc, heading string) (body string, found bool) {
+	doc = stripComments(doc)
 	level := strings.IndexByte(heading, ' ')
 	var out []string
 	inFence, inSection := false, false
@@ -69,8 +81,8 @@ func checkOverview(doc string) error {
 		return err
 	}
 	body, _ := section(doc, "## Purpose")
-	if !strings.Contains(body, "README.md") {
-		return fmt.Errorf("## Purpose does not link to README.md")
+	if !strings.Contains(body, "](../README.md") {
+		return fmt.Errorf("## Purpose does not link to ../README.md")
 	}
 	return nil
 }
@@ -87,8 +99,8 @@ func checkClaude(doc string) error {
 		return err
 	}
 	ops, _ := section(doc, "## Operations")
-	if !strings.Contains(ops, "](docs/05-infrastructure.md") {
-		return fmt.Errorf("## Operations does not link to docs/05-infrastructure.md")
+	if !strings.Contains(ops, "](docs/05-infrastructure.md#operations)") {
+		return fmt.Errorf("## Operations does not link to docs/05-infrastructure.md#operations")
 	}
 	scope := strings.Index(doc, "\n## Product scope")
 	commands := strings.Index(doc, "\n## Commands")
@@ -143,6 +155,9 @@ func TestScopeDocs(t *testing.T) {
 				"blank goals":            "# X\n\n## Goals\n\n   \n\n## Non-goals\n\nNot decided yet.\n",
 				"blank non-goals at end": "# X\n\n## Goals\n\nPhotos today.\n\n## Non-goals\n\n",
 				"heading only in fence":  "# X\n\n```\n## Goals\nx\n```\n\n## Non-goals\n\nNot decided yet.\n",
+				"goals only a comment":   "# X\n\n## Goals\n\n<!-- Rewrite these goals before launch. -->\n\n## Non-goals\n\nNot decided yet.\n",
+				"multiline comment body": "# X\n\n## Goals\n\nPhotos today.\n\n## Non-goals\n\n<!--\nNot decided yet.\n-->\n",
+				"heading in comment":     "# X\n\n<!--\n## Goals\n-->\nPhotos today.\n\n## Non-goals\n\nNot decided yet.\n",
 			},
 		},
 		{
@@ -150,6 +165,8 @@ func TestScopeDocs(t *testing.T) {
 			bad: map[string]string{
 				"template sentence back": "# O\n\n## Purpose\n\n" + templatePurpose + " and [README.md](../README.md).\n",
 				"no README link":         "# O\n\n## Purpose\n\nA photo app.\n",
+				"filename not a link":    "# O\n\n## Purpose\n\nSee README.md for product scope.\n",
+				"link commented out":     "# O\n\n## Purpose\n\n<!-- See [README](../README.md). -->\n\nA photo app.\n",
 				"link outside purpose":   "# O\n\n## Purpose\n\nA photo app.\n\n## Stack\n\n[README.md](../README.md)\n",
 				"no purpose heading":     "# O\n\nSee [README.md](../README.md).\n",
 			},
@@ -164,7 +181,11 @@ func TestScopeDocs(t *testing.T) {
 				"operations no pointer":      "# C\n\n## Product scope\n\nSee [README.md](README.md).\n\n## Operations\n\nAsk someone.\n\n## Commands\n\nmake test\n",
 				"pointer outside operations": "# C\n\n## Product scope\n\nSee [README.md](README.md) and [ops](docs/05-infrastructure.md).\n\n## Operations\n\nAsk someone.\n\n## Commands\n\nmake test\n",
 				"empty section":              "# C\n\n## Product scope\n\n## Commands\n\nmake test\n",
-				"after commands":             "# C\n\n## Commands\n\nmake test\n\n## Product scope\n\nSee [README.md](README.md).\n",
+				"after commands":             "# C\n\n## Operations\n\nSee [ops](docs/05-infrastructure.md#operations).\n\n## Commands\n\nmake test\n\n## Product scope\n\nSee [README.md](README.md).\n",
+				"link commented out":         "# C\n\n## Product scope\n\n<!-- See [README.md](README.md). -->\n\nRead the scope first.\n\n## Operations\n\nSee [ops](docs/05-infrastructure.md#operations).\n\n## Commands\n\nmake test\n",
+				"ops link commented out":     "# C\n\n## Product scope\n\nSee [README.md](README.md).\n\n## Operations\n\n<!-- See [ops](docs/05-infrastructure.md#operations). -->\n\n## Commands\n\nmake test\n",
+				"ops link without anchor":    "# C\n\n## Product scope\n\nSee [README.md](README.md).\n\n## Operations\n\nSee [ops](docs/05-infrastructure.md).\n\n## Commands\n\nmake test\n",
+				"ops link other anchor":      "# C\n\n## Product scope\n\nSee [README.md](README.md).\n\n## Operations\n\nSee [ops](docs/05-infrastructure.md#stack).\n\n## Commands\n\nmake test\n",
 			},
 		},
 		{
@@ -183,6 +204,12 @@ func TestScopeDocs(t *testing.T) {
 				"empty release":                 strings.Replace(goodInfra, "### Release\n\nNone.\n", "### Release\n\n", 1),
 				"empty rollback":                strings.Replace(goodInfra, "### Rollback\n\nNone.\n", "### Rollback\n\n", 1),
 				"empty specs at end":            strings.Replace(goodInfra, "docs/specs/.\n", "", 1),
+				"production only a comment":     strings.Replace(goodInfra, "Not decided yet.\n", "<!-- Not decided yet. -->\n", 1),
+				"logs only a comment":           strings.Replace(goodInfra, "stdout.\n", "<!-- stdout. -->\n", 1),
+				"release only a comment":        strings.Replace(goodInfra, "### Release\n\nNone.\n", "### Release\n\n<!-- None. -->\n", 1),
+				"rollback only a comment":       strings.Replace(goodInfra, "### Rollback\n\nNone.\n", "### Rollback\n\n<!-- None. -->\n", 1),
+				"specs only a comment":          strings.Replace(goodInfra, "docs/specs/.\n", "<!-- docs/specs/. -->\n", 1),
+				"heading hidden in comment":     strings.Replace(goodInfra, "### Logs\n\nstdout.\n", "<!--\n### Logs\n-->\nstdout.\n", 1),
 				"subsection outside operations": "# I\n\n## Operations\n\nIntro.\n\n## Other\n\n### Production\n\nx\n### Logs\n\nx\n### Release\n\nx\n### Rollback\n\nx\n### Specs\n\nx\n",
 			},
 		},

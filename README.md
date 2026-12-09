@@ -9,7 +9,7 @@ This README is the single source for what Light Party is for. [CLAUDE.md](CLAUDE
 **Today (built):**
 
 - Sign up, log in and manage your account (email verification, password reset, sessions).
-- Upload a photo of your house (JPEG, PNG or WebP; up to 15 MB each, 20 per user), view it and delete it. Routes: `POST /photos`, `GET /photos/{id}`, `DELETE /photos/{id}` (`internal/http/router.go`).
+- Upload a photo of your house (JPEG, PNG or WebP; the size and per-user count limits are set by `PHOTO_MAX_MB` and `PHOTO_MAX_PER_USER`, read in `cmd/app/main.go`), view it and delete it. Routes: `POST /photos`, `GET /photos/{id}`, `DELETE /photos/{id}` (`internal/http/router.go`).
 
 **Planned (light design, not built yet):**
 

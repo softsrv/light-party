@@ -247,7 +247,7 @@ What is true today about running Light Party outside a developer's machine. Wher
 
 ### Production
 
-No production deployment exists yet, and no host or platform is named. Not decided yet: where production runs. The repo has no production compose file, Kubernetes manifests, Terraform, `fly.toml` or Procfile. Photos are stored on local disk (`PHOTO_STORAGE_DIR`), so a container without a volume loses them on restart.
+No production deployment exists yet, and no host or platform is named. Not decided yet: where production runs. The repo has no production compose file, Kubernetes manifests, Terraform, `fly.toml` or Procfile. Photos are stored on local disk (`PHOTO_STORAGE_DIR`), so photos need persistent storage (a mounted volume) whenever the container is removed or replaced, for example when deploying a new image. Restarting the same container keeps its writable layer, so a plain restart does not lose them.
 
 ### Logs
 
@@ -263,4 +263,4 @@ There is no image rollback process, because nothing is published. The schema can
 
 ### Specs
 
-Proposed, not yet confirmed: feature specs live in `docs/specs/` (see [docs/specs/README.md](specs/README.md)). Nothing else in the repo holds specs today.
+For feature specs, see [docs/specs/README.md](specs/README.md); it is the only place that states their location's status and contents.
