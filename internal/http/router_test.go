@@ -670,8 +670,8 @@ func TestForgotPasswordDocsAgree(t *testing.T) {
 			t.Fatalf("good fixture rejected: %v", v)
 		}
 		bad := map[string]string{
-			"ownership reversed": head + "The per-address cap on forgot-password (3 per hour per normalized email) is not counted in the service: it is a middleware limiter, from the database " + link + "\n",
-			"ownership negated": head + "The per-address cap on forgot-password (3 per hour per normalized email) is not a middleware limiter: it is not counted once, in the service, from the database " + link + "\n",
+			"ownership reversed":                    head + "The per-address cap on forgot-password (3 per hour per normalized email) is not counted in the service: it is a middleware limiter, from the database " + link + "\n",
+			"ownership negated":                     head + "The per-address cap on forgot-password (3 per hour per normalized email) is not a middleware limiter: it is not counted once, in the service, from the database " + link + "\n",
 			"link to a heading that does not exist": head + "The per-address cap on forgot-password (3 per hour per normalized email) is not a middleware limiter: it is counted once, in the service, from the database (see [Password Reset](#request-reset-gone)).\n",
 			"statement outside the rate limit section": "## Password Reset Flow\n\n### Request Reset (`POST /auth/forgot-password`)\n\nThe per-address cap on forgot-password (3 per hour per normalized email) is not a middleware limiter: it is counted once, in the service, from the database " + link + "\n\n## Rate Limiting\n\n" +
 				"| Endpoint | Limit | Window | Key |\n|---|---|---|---|\n| `POST /auth/forgot-password` | 10 requests | 1 hour | IP address |\n",
