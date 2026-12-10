@@ -70,7 +70,14 @@ Protected routes (auth middleware applied):
   GET  /auth/sessions             → list active sessions for current user
   DELETE /auth/sessions/{id}      → revoke a specific session
 
-  GET  /dashboard                 → main authenticated view (placeholder)
+Verified account required:
+  GET  /dashboard                 → house photo gallery
+  POST /photos                    → upload a photo
+  GET  /photos/{id}               → serve an owned photo
+  DELETE /photos/{id}             → delete an owned photo and its designs
+  GET  /photos/{id}/designs       → list designs for an owned photo
+  POST /photos/{id}/designs       → create a named design; 303 to its editor
+  GET  /designs/{id}              → reopen an owned design on its photo
 ```
 
 ---
@@ -115,6 +122,25 @@ Handlers are intentionally thin. Each handler:
 | `HandleListSessions` | GET | `/auth/sessions` | Render session list for current user |
 | `HandleRevokeSession` | DELETE | `/auth/sessions/{id}` | Revoke session; return updated list fragment |
 
+### `handlers/photos.go`
+
+| Handler | Method | Path | Description |
+|---|---|---|---|
+| `Dashboard` | GET | `/dashboard` | Render the current user's photo gallery |
+| `Upload` | POST | `/photos` | Upload a photo and update the gallery |
+| `Serve` | GET | `/photos/{id}` | Stream one of the current user's photos |
+| `Delete` | DELETE | `/photos/{id}` | Delete the photo and cascade to its designs |
+
+### `handlers/designs.go`
+
+| Handler | Method | Path | Description |
+|---|---|---|---|
+| `List` | GET | `/photos/{id}/designs` | List this photo's designs and render a create form |
+| `Create` | POST | `/photos/{id}/designs` | Accept URL-encoded `name` and `submission_key`; redirect with 303 to the new or replayed design |
+| `Editor` | GET | `/designs/{id}` | Render the saved design name and its photo |
+
+Malformed route UUIDs and missing or foreign resources return 404. A rejected create form returns an explicit 400 (invalid input) or 413 (body exceeds 1 MiB).
+
 ### `handlers/health.go`
 
 | Handler | Method | Path | Description |
@@ -150,6 +176,10 @@ UserService
   ├── ListSessions(ctx, userID) → ([]Session, error)
   └── RevokeSession(ctx, userID, tokenID) → error
 ```
+
+### `DesignService`
+
+`List(ctx, userID, photoID)`, `Create(ctx, userID, photoID, submissionKey, name)`, and `Get(ctx, userID, designID)` scope each operation to the current user. Create trims and validates the name (at most 100 Unicode code points) and returns the original design on a form replay.
 
 Services receive a `*db.Queries` instance (or a DB transaction factory) via constructor injection. They never accept raw `http.Request` objects — they work only with typed Go values.
 
@@ -212,6 +242,9 @@ web/templates/
     forgot-password.html      — forgot-password form
     reset-password.html       — reset form + token hidden field
     verify-email.html         — "check your email" / verification status page
+  designs/
+    list.html                 — designs for one photo and the create form
+    editor.html               — saved design name and its photo
   partials/
     error.html                — inline error message fragment (for HTMX swaps)
     flash.html                — success/info flash message fragment

@@ -87,6 +87,7 @@ func main() {
 		MaxBytes:   cfg.PhotoMaxBytes,
 		MaxPerUser: cfg.PhotoMaxPerUser,
 	})
+	designSvc := app.NewDesignService(queries)
 
 	// ── Templates ─────────────────────────────────────────────────────────────
 	// Build a base template containing only the layout and shared partials.
@@ -116,7 +117,7 @@ func main() {
 		AuthSvc:           authSvc,
 		UserSvc:           userSvc,
 		PhotoSvc:          photoSvc,
-		DesignSvc:         app.NewDesignService(queries),
+		DesignSvc:         designSvc,
 		Renderer:          renderer,
 		JWTSecret:         cfg.JWTSecret,
 		Secure:            cfg.AppEnv == "production",

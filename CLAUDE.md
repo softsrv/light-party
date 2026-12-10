@@ -73,7 +73,7 @@ Middleware (internal/http/middleware/)  ← auth, rate limiting, security header
 
 | Package | Purpose |
 |---|---|
-| `internal/app/` | `AuthService`, `UserService`, `PhotoService` — auth flows, password reset, email verification, photo uploads |
+| `internal/app/` | `AuthService`, `UserService`, `PhotoService`, `DesignService` — account flows, photos and owner-scoped designs |
 | `internal/auth/` | JWT issue/validate, token hashing (SHA-256), refresh/reset/verification token generation |
 | `internal/db/` | sqlc-generated repository code; never edit by hand — regenerate with `make sqlc-generate` |
 | `internal/email/` | `Mailer` interface + `SMTPMailer` impl + `NoopMailer` for tests; email templates |
@@ -114,6 +114,10 @@ Users upload house photos on the dashboard (`POST /photos`, multipart field `pho
 - **Uploads stream** via `r.MultipartReader()` (no memory/temp-file buffering). `POST /photos` gets a larger body limit through `BodyLimitWithOverrides`, and the handler extends its read deadline past the server's 10s `ReadTimeout`.
 - **Account deletion** removes blobs after the cascade deletes rows; blob delete failures are logged, not fatal (orphaned blobs are harmless).
 - **CSP**: `hx-on` attributes need eval and are blocked; put JS behaviour in `web/static/js/app.js` (e.g. `data-reset-on-success`).
+
+### Designs
+
+From the gallery, a verified owner can list and create named designs at `GET` and `POST /photos/{id}/designs`, and reopen one on its photo at `GET /designs/{id}`. Foreign IDs return 404. Replaying the same create form opens the original design; a fresh form can create another. Deleting the photo or account cascades to its designs.
 
 ### Rate limiting
 

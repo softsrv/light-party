@@ -132,6 +132,18 @@ CREATE INDEX idx_evc_expires_at ON email_verification_codes (expires_at);
 
 ---
 
+### `photos`
+
+`photos` stores the UUID, owner (`user_id`), unique blob `storage_key`, sniffed `content_type`, `size_bytes`, and `created_at`. Photo bytes stay in blob storage. Deleting a user cascades to the photo rows. A unique index on `(user_id, id)` supports the design ownership constraint.
+
+### `designs`
+
+Each design stores a UUID, `user_id`, `photo_id`, `name`, `submission_key`, non-null `placements` (JSONB, initialized to `[]`), and `created_at` / `updated_at` timestamps. The owner and photo are required; the composite foreign key `(user_id, photo_id)` references `photos(user_id, id)`, so a design cannot refer to a different user's photo. Deleting a photo or account cascades to its designs.
+
+The unique key `(user_id, photo_id, submission_key)` makes repeated create submissions return the original design without replacing its name or placements. A fresh form can create a different design for the same photo.
+
+---
+
 ## Migration Strategy
 
 Migrations are managed entirely by `golang-migrate` and run via Makefile targets — never automatically on application startup. This keeps schema changes deliberate and auditable.
@@ -146,6 +158,11 @@ db/migrations/
   000003_create_password_reset_tokens.down.sql
   000004_create_email_verification_codes.up.sql
   000004_create_email_verification_codes.down.sql
+  …
+  000008_create_photos.up.sql
+  000008_create_photos.down.sql
+  000009_create_designs.up.sql
+  000009_create_designs.down.sql
 ```
 
 Each migration pair is atomic. `up` must be reversible by its corresponding `down`. Destructive migrations (column drops, table drops) require a matching `down` that re-creates the structure.

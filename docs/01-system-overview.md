@@ -49,7 +49,9 @@ Cross-cutting concerns (auth, logging, security headers, body-size limit, rate l
 ├── internal/
 │   ├── app/                     # Service layer — business logic and orchestration
 │   │   ├── auth_service.go      # Login, logout, token issue/refresh, password reset
-│   │   └── user_service.go      # User registration, profile, verification
+│   │   ├── user_service.go      # User registration, profile, verification
+│   │   ├── photo_service.go     # Photo upload, serving and deletion
+│   │   └── design_service.go    # Owner-scoped named design creation and lookup
 │   │
 │   ├── auth/                    # Auth primitives — JWT, token hashing
 │   │   ├── jwt.go               # Issue and validate access tokens
@@ -80,6 +82,8 @@ Cross-cutting concerns (auth, logging, security headers, body-size limit, rate l
 │       ├── handlers/
 │       │   ├── auth.go          # Login, register, logout, refresh, reset handlers
 │       │   ├── sessions.go      # Session list and revocation handlers
+│       │   ├── photos.go        # Photo gallery, upload, serving and deletion
+│       │   ├── designs.go       # List, create and reopen named designs
 │       │   └── health.go        # /health (liveness), /ready (readiness) endpoints
 │       │
 │       └── router.go            # Route registration, middleware composition
@@ -87,6 +91,10 @@ Cross-cutting concerns (auth, logging, security headers, body-size limit, rate l
 ├── web/
 │   ├── templates/               # html/template files
 │   │   ├── base.html            # Root layout (nav, theme, JS includes)
+│   │   ├── dashboard.html       # House photo gallery
+│   │   ├── designs/
+│   │   │   ├── list.html        # Designs for a photo and the create form
+│   │   │   └── editor.html      # Saved design name and its photo
 │   │   ├── auth/
 │   │   │   ├── login.html
 │   │   │   ├── register.html

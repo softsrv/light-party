@@ -21,6 +21,18 @@ type designServicer interface {
 	Get(ctx context.Context, userID, designID uuid.UUID) (db.Design, error)
 }
 
+type designListPage struct {
+	User          db.User
+	PhotoID       uuid.UUID
+	Designs       []db.Design
+	SubmissionKey uuid.UUID
+}
+
+type designEditorPage struct {
+	User   db.User
+	Design db.Design
+}
+
 // DesignHandler serves the owner-only design pages and create form.
 type DesignHandler struct {
 	designs  designServicer
@@ -41,8 +53,8 @@ func (h *DesignHandler) List(w http.ResponseWriter, r *http.Request) {
 		writeDesignError(w, r, err)
 		return
 	}
-	h.renderer.Page(w, http.StatusOK, "designs/list.html", map[string]any{
-		"User": user, "PhotoID": id, "Designs": designs, "SubmissionKey": uuid.New(),
+	h.renderer.Page(w, http.StatusOK, "designs/list.html", designListPage{
+		User: user, PhotoID: id, Designs: designs, SubmissionKey: uuid.New(),
 	})
 }
 
@@ -88,7 +100,7 @@ func (h *DesignHandler) Editor(w http.ResponseWriter, r *http.Request) {
 		writeDesignError(w, r, err)
 		return
 	}
-	h.renderer.Page(w, http.StatusOK, "designs/editor.html", map[string]any{"User": user, "Design": design})
+	h.renderer.Page(w, http.StatusOK, "designs/editor.html", designEditorPage{User: user, Design: design})
 }
 
 func designRequest(w http.ResponseWriter, r *http.Request) (db.User, uuid.UUID, bool) {
