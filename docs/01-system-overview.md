@@ -40,7 +40,6 @@ HTTP Handlers  →  Service Layer (internal/app/)  →  Repository (internal/db/
 - `cmd/app` imports `internal/storage`.
 - `internal/app` imports `internal/storage`.
 - No package under `internal/http` imports `internal/db`; `internal/http/layering_test.go` fails if one does.
-- No exported func or method in `internal/app` returns a type from `internal/db`.
 - `internal/http` uses the types `app.User`, `app.Photo` and `app.Session` that `internal/app/models.go` defines.
 
 Cross-cutting concerns live in middleware and are composed on the router.

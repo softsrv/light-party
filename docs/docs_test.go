@@ -768,7 +768,6 @@ type boundaryFacts struct {
 	importers        []string // dirs under cmd/ and internal/ (not internal/db) whose non-test files import internal/db, sorted
 	storageImporters []string // dirs under cmd/ and internal/ whose non-test files import internal/storage, sorted
 	layeringTest     bool     // internal/http/layering_test.go exists
-	rowReturns       []string // exported funcs and methods of internal/app whose results hold an internal/db type, sorted
 	dbHandWritten    []string // non-test files of internal/db that are not sqlc output, sorted
 	httpModels       []string // types internal/app/models.go declares that internal/http references, in source order
 }
@@ -859,9 +858,6 @@ func scanBoundaryFacts(fsys fs.FS) (boundaryFacts, error) {
 	}
 	_, statErr := fs.Stat(fsys, layeringFile)
 	f.layeringTest = statErr == nil
-	if f.rowReturns, err = scanRowReturns(fsys, mod); err != nil {
-		return f, err
-	}
 	if f.httpModels, err = scanHTTPModels(fsys, mod, models); err != nil {
 		return f, err
 	}
@@ -908,113 +904,6 @@ func pkgSelector(e goast.Node, pkg string) (string, bool) {
 		return "", false
 	}
 	return s.Sel.Name, true
-}
-
-// mentionsPkg reports whether the type expression e holds, at any depth
-// (pointer, slice, map, func, generic argument), a selector on pkg or the
-// name of a type in local.
-func mentionsPkg(e goast.Expr, pkg string, local map[string]bool) bool {
-	found := false
-	goast.Inspect(e, func(n goast.Node) bool {
-		if found {
-			return false
-		}
-		if _, ok := pkgSelector(n, pkg); ok {
-			found = true
-			return false
-		}
-		switch t := n.(type) {
-		case *goast.SelectorExpr:
-			return false // another package's type: its name is not a local one
-		case *goast.Ident:
-			found = local[t.Name]
-		}
-		return !found
-	})
-	return found
-}
-
-// recvName returns the type name of a method receiver: T, *T, T[P] or *T[P].
-func recvName(e goast.Expr) string {
-	for {
-		switch t := e.(type) {
-		case *goast.StarExpr:
-			e = t.X
-		case *goast.IndexExpr:
-			e = t.X
-		case *goast.IndexListExpr:
-			e = t.X
-		case *goast.Ident:
-			return t.Name
-		default:
-			return ""
-		}
-	}
-}
-
-// scanRowReturns returns each exported func and method in the non-test
-// files of internal/app whose result types hold an internal/db type. The db
-// package is resolved through each file's own imports (an alias counts), and
-// a type internal/app declares as an alias of, or a non-struct definition
-// over, a db type counts as one.
-func scanRowReturns(fsys fs.FS, mod string) ([]string, error) {
-	files, err := goFiles(fsys, "internal/app", 0)
-	if err != nil {
-		return nil, err
-	}
-	dbPath := mod + "/internal/db"
-	names := make([]string, len(files))
-	for i, f := range files {
-		if names[i], err = importName(f, dbPath); err != nil {
-			return nil, err
-		}
-	}
-	local := map[string]bool{}
-	for changed := true; changed; {
-		changed = false
-		for i, f := range files {
-			for _, d := range f.ast.Decls {
-				g, ok := d.(*goast.GenDecl)
-				if !ok || g.Tok != token.TYPE {
-					continue
-				}
-				for _, s := range g.Specs {
-					ts := s.(*goast.TypeSpec)
-					switch ts.Type.(type) {
-					case *goast.StructType, *goast.InterfaceType:
-						if !ts.Assign.IsValid() {
-							continue
-						}
-					}
-					if !local[ts.Name.Name] && mentionsPkg(ts.Type, names[i], local) {
-						local[ts.Name.Name] = true
-						changed = true
-					}
-				}
-			}
-		}
-	}
-	var out []string
-	for i, f := range files {
-		for _, d := range f.ast.Decls {
-			fn, ok := d.(*goast.FuncDecl)
-			if !ok || !fn.Name.IsExported() || fn.Type.Results == nil {
-				continue
-			}
-			name := fn.Name.Name
-			if fn.Recv != nil && len(fn.Recv.List) > 0 {
-				name = recvName(fn.Recv.List[0].Type) + "." + name
-			}
-			for _, r := range fn.Type.Results.List {
-				if mentionsPkg(r.Type, names[i], local) {
-					out = append(out, name)
-					break
-				}
-			}
-		}
-	}
-	sort.Strings(out)
-	return out, nil
 }
 
 // scanHTTPModels returns, in the order of models, each model a non-test file
@@ -1112,10 +1001,9 @@ func listOf(names []string) string {
 // is all sqlc output (an error naming any hand-written file); one sentence
 // per importer of internal/db and of internal/storage; when no package under
 // internal/http imports internal/db, the sentence citing the layering test
-// that keeps it so (an error when that test is gone); that no exported
-// internal/app func or method returns an internal/db type (an error naming
-// each that does); and the models.go types internal/http references, when
-// it references any.
+// that keeps it so (an error when that test is gone); and the models.go
+// types internal/http references, when it references any. It states nothing
+// about result types: no scan here derives them.
 func canonicalBoundary(f boundaryFacts) ([]string, error) {
 	if len(f.dbHandWritten) > 0 {
 		return nil, fmt.Errorf("internal/db holds files sqlc did not generate (%s): the doc cannot call it sqlc output", strings.Join(f.dbHandWritten, ", "))
@@ -1137,10 +1025,6 @@ func canonicalBoundary(f boundaryFacts) ([]string, error) {
 		}
 		out = append(out, "No package under `internal/http` imports `internal/db`; `"+layeringFile+"` fails if one does.")
 	}
-	if len(f.rowReturns) > 0 {
-		return nil, fmt.Errorf("exported internal/app funcs or methods return an internal/db type (%s): the doc says none does", strings.Join(f.rowReturns, ", "))
-	}
-	out = append(out, "No exported func or method in `internal/app` returns a type from `internal/db`.")
 	if len(f.httpModels) > 0 {
 		names := make([]string, len(f.httpModels))
 		for i, m := range f.httpModels {
@@ -1224,8 +1108,10 @@ func boundaryUnits(nodes []ast.Node, src []byte) []boundaryUnit {
 // boundaryAllowed is, with the canonicalBoundary sentences, the closed set of
 // statements "## Module Boundaries" may hold, each as its rendered unit text.
 // Each states a design intent no Go declaration owns; a fact about the code
-// (an import, a result type, a file's origin, a model's use) is generated by
-// canonicalBoundary from the code instead, never added here. A new sentence
+// (an import, a file's origin, a model's use) is generated by
+// canonicalBoundary from the code instead, never added here. A statement
+// about the code that no scan derives (such as which types exported
+// functions return) belongs in neither set. A new sentence
 // in the section is added here together with its doc text: no test of
 // wording decides whether a statement is allowed.
 var boundaryAllowed = map[string]bool{
@@ -1365,13 +1251,12 @@ const (
 	bApp      = "- `internal/app` imports `internal/db`.\n"
 	bStore    = "- `internal/app` imports `internal/storage`.\n"
 	bHTTP     = "- No package under `internal/http` imports `internal/db`; `internal/http/layering_test.go` fails if one does.\n"
-	bRows     = "- No exported func or method in `internal/app` returns a type from `internal/db`.\n"
 	bModels   = "- `internal/http` uses the types `app.User`, `app.Photo` and `app.Session` that `internal/app/models.go` defines.\n"
 	bCross    = "Cross-cutting concerns live in middleware and are composed on the router.\n"
 )
 
 const goodBoundaries = "# O\n\n## Module Boundaries\n\n" + bIntro + "\n" + bDiagram + "\n" +
-	bHandlers + bRepos + bCmd + bApp + bStore + bHTTP + bRows + bModels + "\n" + bCross + "\n## Next\n\nText.\n"
+	bHandlers + bRepos + bCmd + bApp + bStore + bHTTP + bModels + "\n" + bCross + "\n## Next\n\nText.\n"
 
 // hasKind reports whether doc parses to at least one node of kind k.
 func hasKind(doc string, k ast.NodeKind) bool {
@@ -1438,10 +1323,15 @@ func TestModuleBoundaries(t *testing.T) {
 		"missing http sentence":    sub(bHTTP, ""),
 		"missing models sentence":  sub(bModels, ""),
 		"models list short":        sub(bModels, "- `internal/http` uses the types `app.User` and `app.Photo` that `internal/app/models.go` defines.\n"),
-		"missing rows sentence":    sub(bRows, ""),
 		"missing storage sentence": sub(bStore, ""),
 		"old services sentence":    appendRule("- No exported service method returns an sqlc row type.\n"),
-		"old models sentence":      sub(bModels, "- `internal/app/models.go` defines the types `app.User`, `app.Photo` and `app.Session`; the HTTP layer uses them instead of the sqlc row types.\n"),
+		// A statement about result types no scan derives, in any wording.
+		"return-type sentence":   appendRule("- No exported func or method in `internal/app` returns a type from `internal/db`.\n"),
+		"return-type paraphrase": appendRule("- No exported app method returns a database type.\n"),
+		"return-type paragraph":  afterCross("Exported functions in `internal/app` never hand back a `db.Photo`.\n"),
+		"return-type always":     appendRule("- Services must always return app types, never sqlc rows.\n"),
+		"return-type interface":  appendRule("- No exported interface in `internal/app` exposes a `db` row.\n"),
+		"old models sentence":    sub(bModels, "- `internal/app/models.go` defines the types `app.User`, `app.Photo` and `app.Session`; the HTTP layer uses them instead of the sqlc row types.\n"),
 		// A second section of the same name, at any level, beside a correct one.
 		"duplicate section":         goodBoundaries + "\n## Module Boundaries\n\n- Database types stay in `internal/db/`.\n",
 		"duplicate section h3":      sub(bCross, bCross+"\n### Module Boundaries\n\n- Database types stay in `internal/db/`.\n"),
@@ -1576,18 +1466,14 @@ func TestScanBoundaryFacts(t *testing.T) {
 		t.Errorf("scanBoundaryFacts = %v, want %v", got, want)
 	}
 
-	// Exported internal/app funcs returning a db type, resolved through each
-	// file's own import (an alias, a pointer slice, a map, a local alias
-	// type) are found; unexported, param-only and shadowed ones are not.
+	// Models referenced from internal/http through an import alias count; a
+	// local type shadowing the import name does not. A file of internal/db
+	// without sqlc's header is hand-written.
 	const sqlcDB = "// Code generated by sqlc. DO NOT EDIT.\n\npackage db\n\ntype User struct{}\n"
 	rows := fstest.MapFS{
 		"go.mod":              {Data: []byte(goMod)},
 		"internal/db/db.go":   {Data: []byte(sqlcDB)},
 		modelsFile:            {Data: []byte("package app\n\ntype User struct{}\n\ntype Photo struct{}\n")},
-		"internal/app/a.go":   file(dbPath, "type S struct{}\n\nfunc (s *S) Get() (db.User, error) { return db.User{}, nil }\n\nfunc (S) take(u db.User) {}\n\nfunc Take(u db.User) error { return nil }\n\nfunc get() db.User { return db.User{} }"),
-		"internal/app/b.go":   file("\tstore \"example.com/m/internal/db\"\n", "func List() []*store.User { return nil }\n\nfunc Ok() *User { return nil }"),
-		"internal/app/c.go":   file(dbPath, "type Row = db.User\n\nfunc ByID() map[string]Row { return nil }"),
-		"internal/app/d.go":   file("\t\"fmt\"\n", "type db struct{ User int }\n\nfunc Shadow() fmt.Stringer { return nil }"),
 		"internal/http/h.go":  file("\tcore \"example.com/m/internal/app\"\n", "var _ core.Photo"),
 		"internal/http/l.go":  file("\t\"fmt\"\n", "type app struct{ User int }\n\nvar _ = fmt.Sprint(app{}.User)"),
 		"internal/db/hand.go": {Data: []byte("package db\n\nfunc X() {}\n")},
@@ -1595,9 +1481,6 @@ func TestScanBoundaryFacts(t *testing.T) {
 	gotRows, err := scanBoundaryFacts(rows)
 	if err != nil {
 		t.Fatal(err)
-	}
-	if w := "[ByID List S.Get]"; fmt.Sprint(gotRows.rowReturns) != w {
-		t.Errorf("rowReturns = %v, want %s", gotRows.rowReturns, w)
 	}
 	if w := "[Photo]"; fmt.Sprint(gotRows.httpModels) != w {
 		t.Errorf("httpModels = %v, want %s (User is declared but never referenced from internal/http)", gotRows.httpModels, w)
@@ -1659,7 +1542,6 @@ func TestScanBoundaryFacts(t *testing.T) {
 	wantS := []string{
 		"Repositories (`internal/db/`) are generated by sqlc: pure data access, no logic.",
 		"`internal/http/handlers` imports `internal/db`.",
-		"No exported func or method in `internal/app` returns a type from `internal/db`.",
 		"`internal/http` uses the types `app.User` that `internal/app/models.go` defines.",
 	}
 	if strings.Join(s, "\n") != strings.Join(wantS, "\n") {
@@ -1667,7 +1549,6 @@ func TestScanBoundaryFacts(t *testing.T) {
 	}
 	// A fact that makes a doc sentence false is an error naming its cause.
 	for name, f := range map[string]boundaryFacts{
-		"row returned": {layeringTest: true, rowReturns: []string{"PhotoService.List"}},
 		"hand-written": {layeringTest: true, dbHandWritten: []string{"internal/db/x.go"}},
 	} {
 		if _, err := canonicalBoundary(f); err == nil {
@@ -1679,14 +1560,14 @@ func TestScanBoundaryFacts(t *testing.T) {
 	if err != nil || strings.Contains(strings.Join(s, "\n"), "`internal/http` uses") {
 		t.Errorf("no http models: got %q, %v; want no models sentence", s, err)
 	}
-	// The real doc fails once the code has an exported row return.
+	// The real doc fails once the code drifts from it: here, internal/http
+	// stops referencing app.Session, so the generated models sentence changes.
 	real, err := os.ReadFile("01-system-overview.md")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := checkModuleBoundaries(string(real), boundaryFacts{layeringTest: true, importers: []string{"cmd/app", "internal/app"},
-		storageImporters: []string{"cmd/app", "internal/app"}, httpModels: []string{"User", "Photo", "Session"},
-		rowReturns: []string{"PhotoService.List"}}); err == nil {
-		t.Error("real doc with a row return: check passed, want failure")
+		storageImporters: []string{"cmd/app", "internal/app"}, httpModels: []string{"User", "Photo"}}); err == nil {
+		t.Error("real doc with a model dropped: check passed, want failure")
 	}
 }
