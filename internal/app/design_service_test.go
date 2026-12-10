@@ -49,7 +49,7 @@ func TestSavePlacementsValidation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			// A nil update func panics if a refused layout reaches the database.
 			svc := NewDesignService(layoutQuerier{})
-			if err := svc.SavePlacements(t.Context(), uuid.New(), uuid.New(), tc.layout); !errors.Is(err, ErrDesignPlacementsInvalid) {
+			if err := svc.SavePlacements(t.Context(), uuid.New(), uuid.New(), DesignDraft{Layout: tc.layout}); !errors.Is(err, ErrDesignPlacementsInvalid) {
 				t.Fatalf("got %v, want invalid placements", err)
 			}
 		})
@@ -63,7 +63,7 @@ func captureSave(t *testing.T, layout []Placement) (string, error) {
 		stored = string(p.Placements)
 		return 1, nil
 	}})
-	err := svc.SavePlacements(t.Context(), uuid.New(), uuid.New(), layout)
+	err := svc.SavePlacements(t.Context(), uuid.New(), uuid.New(), DesignDraft{Layout: layout})
 	return stored, err
 }
 
@@ -170,7 +170,7 @@ func TestSavePlacementsEmptyArray(t *testing.T) {
 		}
 		return 1, nil
 	}})
-	if err := svc.SavePlacements(t.Context(), user, design, []Placement{}); err != nil {
+	if err := svc.SavePlacements(t.Context(), user, design, DesignDraft{Layout: []Placement{}}); err != nil {
 		t.Fatal(err)
 	}
 }

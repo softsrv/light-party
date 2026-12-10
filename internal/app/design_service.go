@@ -13,9 +13,11 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/softsrv/light-party/internal/catalog"
 	"github.com/softsrv/light-party/internal/db"
+	"github.com/softsrv/light-party/internal/design"
 )
 
 // MaxDesignNameLength is the maximum number of Unicode code points in a trimmed name.
@@ -25,8 +27,8 @@ const (
 	MaxDesignPlacements = 256
 	MaxLightIDBytes     = 128
 	// coordinateScale rounds saved coordinates to four decimal places.
-	coordinateScale   = 1e4
-	designSaveTimeout = 3 * time.Second
+	coordinateScale    = 1e4
+	designQueryTimeout = 3 * time.Second
 )
 
 // Placement describes a light segment on the full photo, in fractions of its width and height.
@@ -51,10 +53,20 @@ func designFromDB(row db.Design) Design {
 	return Design{ID: row.ID, UserID: row.UserID, PhotoID: row.PhotoID, Name: row.Name}
 }
 
-// EditorDesign pairs an owned design with its decoded layout.
+// DesignDraft is a full layout with an optional calibration change.
+// ReplaceReference with a nil Reference explicitly clears calibration.
+type DesignDraft struct {
+	Layout           []Placement
+	ReplaceReference bool
+	Reference        *design.Reference
+}
+
+// EditorDesign holds the saved layout, calibration and ordered estimates.
 type EditorDesign struct {
 	Design
-	Layout []Placement
+	Layout    []Placement
+	Reference *design.Reference
+	Estimates []design.Measurement
 }
 
 // DesignQuerier is the database API required by DesignService.
@@ -124,7 +136,7 @@ func checkReplay(design db.Design, name string) error {
 
 // Get returns an owned design, or ErrDesignNotFound if it is missing or foreign.
 func (s *DesignService) Get(ctx context.Context, userID, designID uuid.UUID) (EditorDesign, error) {
-	design, err := s.queries.GetDesignForUser(ctx, db.GetDesignForUserParams{ID: designID, UserID: userID})
+	row, err := s.queries.GetDesignForUser(ctx, db.GetDesignForUserParams{ID: designID, UserID: userID})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return EditorDesign{}, ErrDesignNotFound
 	}
@@ -132,27 +144,96 @@ func (s *DesignService) Get(ctx context.Context, userID, designID uuid.UUID) (Ed
 		return EditorDesign{}, fmt.Errorf("get design: %w", err)
 	}
 	var layout []Placement
-	if err := json.Unmarshal(design.Placements, &layout); err != nil {
+	if err := json.Unmarshal(row.Placements, &layout); err != nil {
 		return EditorDesign{}, fmt.Errorf("decode stored placements: %w", err)
 	}
-	return EditorDesign{Design: designFromDB(design), Layout: layout}, nil
+	ref := referenceFromDB(row)
+	estimates, err := measureLayout(ref, layout)
+	if err != nil {
+		// A corrupt stored reference is a server failure, not a bad GET request.
+		return EditorDesign{}, fmt.Errorf("measure stored design: %v", err)
+	}
+	return EditorDesign{Design: designFromDB(row), Layout: layout, Reference: ref, Estimates: estimates}, nil
 }
 
-// SavePlacements replaces the complete layout of an owned design in one update.
-func (s *DesignService) SavePlacements(ctx context.Context, userID, designID uuid.UUID, layout []Placement) error {
-	if err := validatePlacements(layout); err != nil {
+func referenceFromDB(row db.Design) *design.Reference {
+	if !row.RefUnit.Valid {
+		return nil // the database requires all fields to be present or all absent
+	}
+	return &design.Reference{
+		Segment: design.Segment{X1: row.RefX1.Float64, Y1: row.RefY1.Float64, X2: row.RefX2.Float64, Y2: row.RefY2.Float64},
+		Length:  row.RefLength.Float64, Unit: row.RefUnit.String, PhotoW: int(row.PhotoW.Int32), PhotoH: int(row.PhotoH.Int32),
+	}
+}
+
+func measureLayout(ref *design.Reference, layout []Placement) ([]design.Measurement, error) {
+	if ref == nil {
+		return []design.Measurement{}, nil
+	}
+	results := make([]design.Measurement, 0, len(layout))
+	for _, p := range layout {
+		light, _ := catalog.Get(p.LightID)
+		m, err := design.MeasureRun(ref, design.Segment{X1: p.X1, Y1: p.Y1, X2: p.X2, Y2: p.Y2}, light)
+		if err != nil {
+			return nil, err
+		}
+		results = append(results, *m)
+	}
+	return results, nil
+}
+
+// Preview measures a draft without writing it. An omitted reference uses the saved one.
+func (s *DesignService) Preview(ctx context.Context, userID, designID uuid.UUID, draft DesignDraft) ([]design.Measurement, error) {
+	ctx, cancel := context.WithTimeout(ctx, designQueryTimeout)
+	defer cancel()
+	row, err := s.queries.GetDesignForUser(ctx, db.GetDesignForUserParams{ID: designID, UserID: userID})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrDesignNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get design for preview: %w", err)
+	}
+	if err := validatePlacements(draft.Layout); err != nil {
+		return nil, err
+	}
+	ref := referenceFromDB(row)
+	if draft.ReplaceReference {
+		ref = draft.Reference
+	}
+	if err := design.ValidateReference(ref); err != nil {
+		return nil, err
+	}
+	return measureLayout(ref, normalizePlacements(draft.Layout))
+}
+
+// SavePlacements replaces the complete layout and optionally calibration in one update.
+func (s *DesignService) SavePlacements(ctx context.Context, userID, designID uuid.UUID, draft DesignDraft) error {
+	if err := validatePlacements(draft.Layout); err != nil {
 		return err
 	}
-	encoded, err := json.Marshal(normalizePlacements(layout))
+	params := db.UpdateDesignPlacementsForUserParams{ID: designID, UserID: userID, ReplaceReference: draft.ReplaceReference}
+	if ref := draft.Reference; draft.ReplaceReference && ref != nil {
+		if err := design.ValidateReference(ref); err != nil {
+			return err
+		}
+		params.RefX1 = pgtype.Float8{Float64: ref.X1, Valid: true}
+		params.RefY1 = pgtype.Float8{Float64: ref.Y1, Valid: true}
+		params.RefX2 = pgtype.Float8{Float64: ref.X2, Valid: true}
+		params.RefY2 = pgtype.Float8{Float64: ref.Y2, Valid: true}
+		params.RefLength = pgtype.Float8{Float64: ref.Length, Valid: true}
+		params.RefUnit = pgtype.Text{String: ref.Unit, Valid: true}
+		params.PhotoW = pgtype.Int4{Int32: int32(ref.PhotoW), Valid: true}
+		params.PhotoH = pgtype.Int4{Int32: int32(ref.PhotoH), Valid: true}
+	}
+	encoded, err := json.Marshal(normalizePlacements(draft.Layout))
 	if err != nil {
 		return fmt.Errorf("encode placements: %w", err)
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, designSaveTimeout)
+	ctx, cancel := context.WithTimeout(ctx, designQueryTimeout)
 	defer cancel()
-	rows, err := s.queries.UpdateDesignPlacementsForUser(ctx, db.UpdateDesignPlacementsForUserParams{
-		ID: designID, UserID: userID, Placements: encoded,
-	})
+	params.Placements = encoded
+	rows, err := s.queries.UpdateDesignPlacementsForUser(ctx, params)
 	if err != nil {
 		return fmt.Errorf("update design placements: %w", err)
 	}

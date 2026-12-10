@@ -239,8 +239,7 @@ func TestIntegration_DesignPlacements(t *testing.T) {
 		lock, pid := lockDesign(t, e, id)
 		a, b := layout, []wirePlacement{{lights[4].ID, 1, 0, 1, 1}, {lights[5].ID, 0, 0, 0, 1}}
 		responses := make(chan *httptest.ResponseRecorder, 2)
-		for _, payload := range [][]wirePlacement{a, b} {
-			body := placementBody(t, payload)
+		for _, body := range []string{referenceBody(t, a, refFeet), referenceBody(t, b, refMetres)} {
 			go func() { responses <- putLayout(router, path, token, mediaType, body) }()
 		}
 		awaitDesignWaiters(t, e, pid, 2)
@@ -250,7 +249,14 @@ func TestIntegration_DesignPlacements(t *testing.T) {
 		for range 2 {
 			requireDesignResponse(t, awaitSaveResponse(t, responses), http.StatusNoContent)
 		}
-		if got := stored(t, id); !reflect.DeepEqual(got, a) && !reflect.DeepEqual(got, b) {
+		page := requireDesignResponse(t, designRequest(router, http.MethodGet, path, token, ""), http.StatusOK)
+		got := stored(t, id)
+		switch {
+		case reflect.DeepEqual(got, a):
+			requireJSONValue(t, editorValue(t, page, "reference"), refFeet)
+		case reflect.DeepEqual(got, b):
+			requireJSONValue(t, editorValue(t, page, "reference"), refMetres)
+		default:
 			t.Fatalf("concurrent saves left neither submitted layout: %+v", got)
 		}
 	})

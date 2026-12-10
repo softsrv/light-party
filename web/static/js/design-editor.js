@@ -1,10 +1,9 @@
 // Design editor: place catalog lights on the photo, move, stretch and delete
-// them, and save the whole layout.
+// them, draw a reference line, and preview and save the draft.
 //
-// The server owns every rule (catalog ids, the 0..1 range, rounding, the cap);
-// this script only turns pointer positions into fractions of the photo and
-// sends the layout. The page is served with CSP script-src 'self', so this
-// file is loaded with <script src defer> and nothing here is inline.
+// The server owns validation, placement rounding and all estimates. This
+// script turns pointer positions into fractions of the photo and sends the draft.
+// CSP script-src 'self' requires this external script.
 (function () {
   'use strict';
 
@@ -19,6 +18,18 @@
   var saveButton = root.querySelector('[data-save]');
   var status = root.querySelector('[data-save-status]');
   var saveUrl = root.getAttribute('data-save-url');
+  var previewUrl = root.getAttribute('data-preview-url');
+  var image = photo.querySelector('img');
+  var referenceLine = root.querySelector('[data-reference-line]');
+  var drawButton = root.querySelector('[data-draw-reference]');
+  var clearButton = root.querySelector('[data-clear-reference]');
+  var lengthInput = root.querySelector('[data-reference-length]');
+  var unitInput = root.querySelector('[data-reference-unit]');
+  var referenceStatus = root.querySelector('[data-reference-status]');
+  var estimatesStatus = root.querySelector('[data-estimates-status]');
+  var estimatesList = root.querySelector('[data-run-estimates]');
+  var previewTimer, activePreview;
+  var drawing = false, referenceGesture = null;
   var pickerItems = Array.prototype.slice.call(root.querySelectorAll('[data-picker-item]'));
 
   // The cap is the server's (data-max-placements); there is no copy of it
@@ -38,6 +49,8 @@
   var state = { placements: [], selected: '', revision: 0 };
   try {
     state.placements = JSON.parse(root.getAttribute('data-layout') || '[]');
+    state.reference = JSON.parse(root.getAttribute('data-reference'));
+    state.referenceChanged = false;
   } catch (_) {
     // Never start from an empty layout we invented: a Save would wipe the
     // stored one. Leave Save off and say so.
@@ -101,7 +114,70 @@
   function markChanged() {
     state.revision++;
     showStatus('Unsaved changes.', true);
+    queuePreview();
   }
+
+  function paintReference(line) {
+    referenceLine.style.display = line ? '' : 'none';
+    if (!line) return;
+    ['x1', 'y1', 'x2', 'y2'].forEach(function (key) {
+      referenceLine.setAttribute(key, (line[key] * 100) + '%');
+    });
+  }
+
+  function setDrawing(on) {
+    drawing = on;
+    drawButton.setAttribute('aria-pressed', String(on));
+    drawButton.textContent = on ? 'Cancel drawing' : state.reference ? 'Replace reference line' : 'Draw reference line';
+    photo.style.touchAction = on ? 'none' : '';
+    photo.style.cursor = on ? 'crosshair' : '';
+  }
+
+  function cancelDrawing() {
+    referenceGesture = null;
+    setDrawing(false);
+    paintReference(state.reference);
+    referenceStatus.textContent = '';
+  }
+
+  function referencePoint(evt) {
+    var rect = photo.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    return { x: clamp01((evt.clientX - rect.left) / rect.width), y: clamp01((evt.clientY - rect.top) / rect.height) };
+  }
+
+  function referenceSegment(start, end) {
+    return { x1: start.x, y1: start.y, x2: end.x, y2: end.y, photo_w: image.naturalWidth, photo_h: image.naturalHeight };
+  }
+
+  drawButton.addEventListener('click', function () {
+    if (drawing) { cancelDrawing(); return; }
+    if (!image.naturalWidth || !image.naturalHeight) {
+      referenceStatus.textContent = 'The photo is not available to draw on.';
+      return;
+    }
+    if (gesture) return;
+    setDrawing(true);
+    referenceStatus.textContent = 'Drag across a known measurement on the photo.';
+  });
+  clearButton.addEventListener('click', function () {
+    state.reference = null;
+    state.referenceChanged = true;
+    lengthInput.value = '';
+    clearButton.disabled = true;
+    cancelDrawing();
+    markChanged();
+  });
+  [lengthInput, unitInput].forEach(function (input) {
+    input.addEventListener('input', function () {
+      if (!state.reference) return;
+      state.referenceChanged = true;
+      markChanged();
+    });
+  });
+  root.addEventListener('keydown', function (evt) {
+    if (evt.key === 'Escape' && drawing) cancelDrawing();
+  });
 
   // place sends the raw fractions of the photo: no rounding or clamping here.
   // The server alone checks the 0..1 range and rounds what it stores.
@@ -148,7 +224,7 @@
     evt.preventDefault();
     var id = dragging;
     dragging = '';
-    place(id, evt.clientX, evt.clientY);
+    if (!drawing) place(id, evt.clientX, evt.clientY);
   });
 
   // Editing a placed light. A press is resolved by hitAt from the pointer's
@@ -220,7 +296,17 @@
 
   photo.addEventListener('pointerdown', function (evt) {
     gestureOnMark = false;
-    if (evt.button !== 0 || gesture) return;
+    if (evt.button !== 0 || gesture || referenceGesture) return;
+    if (drawing) {
+      var start = referencePoint(evt);
+      if (!start || !image.naturalWidth || !image.naturalHeight) return;
+      gestureOnMark = true; // the click following pointerup must not place a light
+      evt.preventDefault();
+      try { photo.setPointerCapture(evt.pointerId); } catch (_) { cancelDrawing(); return; }
+      referenceGesture = { id: evt.pointerId, start: start };
+      paintReference(referenceSegment(start, start));
+      return;
+    }
     var rect = photo.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
     var hit = hitAt(evt.clientX - rect.left, evt.clientY - rect.top, rect.width, rect.height);
@@ -259,6 +345,11 @@
   }
 
   photo.addEventListener('pointermove', function (evt) {
+    if (referenceGesture && evt.pointerId === referenceGesture.id) {
+      var end = referencePoint(evt);
+      if (end) paintReference(referenceSegment(referenceGesture.start, end));
+      return;
+    }
     var rect = photo.getBoundingClientRect();
     if (!gesture || evt.pointerId !== gesture.id || rect.width <= 0 || rect.height <= 0) return;
     if (!gesture.kind) {
@@ -280,6 +371,24 @@
   });
 
   photo.addEventListener('pointerup', function (evt) {
+    if (referenceGesture && evt.pointerId === referenceGesture.id) {
+      var end = referencePoint(evt);
+      var start = referenceGesture.start;
+      referenceGesture = null;
+      gestureOnMark = true;
+      if (!end || !image.naturalWidth || !image.naturalHeight || (start.x === end.x && start.y === end.y)) {
+        paintReference(state.reference);
+        referenceStatus.textContent = 'Drag to draw a reference line.';
+        return;
+      }
+      state.reference = referenceSegment(start, end);
+      state.referenceChanged = true;
+      clearButton.disabled = false;
+      cancelDrawing();
+      lengthInput.focus();
+      markChanged();
+      return;
+    }
     if (!gesture || evt.pointerId !== gesture.id) return;
     var del = gesture.del;
     gesture = null;
@@ -291,7 +400,11 @@
   photo.addEventListener('pointercancel', function (evt) {
     // No click follows a cancelled press, and a cancelled press deletes nothing.
     if (gesture && evt.pointerId === gesture.id) gesture = null;
+    if (referenceGesture && evt.pointerId === referenceGesture.id) cancelDrawing();
     gestureOnMark = false;
+  });
+  photo.addEventListener('lostpointercapture', function (evt) {
+    if (referenceGesture && evt.pointerId === referenceGesture.id) cancelDrawing();
   });
 
   // deletePlacement removes exactly the placement p, found by identity; marks
@@ -309,7 +422,7 @@
   photo.addEventListener('click', function (evt) {
     // A click that ends a press on a mark, a handle or a delete control never
     // places a light; the press itself already did its edit.
-    if (gestureOnMark) {
+    if (drawing || gestureOnMark) {
       gestureOnMark = false;
       return;
     }
@@ -326,19 +439,80 @@
     }
   });
 
-  // The body carries exactly the five keys the route accepts per placement.
+  // Omit an untouched calibration; null is sent only for an explicit clear.
   function saveBody() {
-    return JSON.stringify({
-      placements: state.placements.map(function (p) {
-        return { light_id: p.light_id, x1: p.x1, y1: p.y1, x2: p.x2, y2: p.y2 };
-      })
+    var draft = { placements: state.placements.map(function (p) {
+      return { light_id: p.light_id, x1: p.x1, y1: p.y1, x2: p.x2, y2: p.y2 };
+    }) };
+    if (state.referenceChanged) {
+      draft.reference = state.reference && Object.assign({}, state.reference, { length: lengthInput.valueAsNumber, unit: unitInput.value });
+    }
+    return JSON.stringify(draft);
+  }
+
+  function showEstimates(estimates, message) {
+    estimatesList.replaceChildren();
+    estimatesStatus.textContent = message;
+    estimates.forEach(function (m) {
+      var item = document.createElement('li');
+      item.className = 'list-decimal list-inside';
+      var length = Number(m.length.toPrecision(6));
+      item.textContent = length + ' ' + m.unit + ' · ' + m.strands + (m.strands === 1 ? ' strand' : ' strands');
+      estimatesList.appendChild(item);
     });
+  }
+
+  function queuePreview() {
+    clearTimeout(previewTimer);
+    if (activePreview) activePreview.abort();
+    if (!state.reference) {
+      showEstimates([], 'Set one reference measurement to see lengths and strand counts.');
+    } else if (!Number.isFinite(lengthInput.valueAsNumber)) {
+      showEstimates([], 'Enter the real length of the reference line.');
+    } else {
+      showEstimates([], 'Updating estimates…');
+      previewTimer = setTimeout(preview, 250);
+    }
+  }
+
+  async function preview() {
+    var controller = new AbortController();
+    activePreview = controller;
+    var revision = state.revision;
+    var timer = setTimeout(function () { controller.abort(); }, SAVE_TIMEOUT_MS);
+    var results = [], message = '';
+    try {
+      var res = await fetch(previewUrl, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: saveBody(),
+        redirect: 'manual', credentials: 'same-origin', signal: controller.signal
+      });
+      if (res.type === 'opaqueredirect') {
+        message = 'Your session ended. Sign in again to preview estimates.';
+      } else if (res.ok) {
+        results = await res.json();
+        if (!results.length) message = 'Place lights to see run estimates.';
+      } else {
+        message = (await res.text()).trim() || 'Could not preview estimates.';
+      }
+    } catch (_) {
+      message = 'Could not preview estimates. Check your connection and try again.';
+    } finally {
+      clearTimeout(timer);
+      if (activePreview === controller) activePreview = null;
+    }
+    // A slow reply must never replace the estimate for a newer draft.
+    if (revision === state.revision) showEstimates(results, message);
   }
 
   // save counts as saved only on 204. A redirect (an ended sign-in answers
   // 303 to /login or /verify-email) is not followed, and every other outcome
   // keeps the layout on screen and shows a failure message.
   async function save() {
+    if (state.referenceChanged && state.reference && !Number.isFinite(lengthInput.valueAsNumber)) {
+      showStatus('Enter the real length of the reference line before saving.', false);
+      lengthInput.focus();
+      return;
+    }
     var controller = new AbortController();
     var timer = setTimeout(function () { controller.abort(); }, SAVE_TIMEOUT_MS);
     // The revision this request carries: a 204 counts as saved only if the
@@ -359,6 +533,7 @@
         showStatus('Your session ended. Sign in again, then press Save.', false);
       } else if (res.status === 204) {
         if (state.revision === sentRevision) {
+          state.referenceChanged = false;
           showStatus('Saved.', true);
         } else {
           showStatus('Changes made while saving are not saved yet. Press Save again.', false);

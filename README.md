@@ -12,10 +12,10 @@ This README is the single source for what Light Party is for. [CLAUDE.md](CLAUDE
 - Upload a photo of your house (JPEG, PNG or WebP; the size and per-user count limits are set by `PHOTO_MAX_MB` and `PHOTO_MAX_PER_USER`, read in `cmd/app/main.go`), view it and delete it. Routes: `POST /photos`, `GET /photos/{id}`, `DELETE /photos/{id}` (`internal/http/router.go`).
 - Browse the built-in light catalog: every style (C9, mini, icicle, net), colour, bulb size and strand length, with a colour swatch. Route: `GET /catalog` (verified users only). The data lives in the `internal/catalog` package, compiled into the app.
 - Create and reopen several named designs per exterior photo from the gallery. In the editor you drag a catalog light onto the photo (or select it and click the photo), then move it, drag its end rings to stretch it, or delete it with its × control, and press Save. Routes: `GET /photos/{id}/designs`, `POST /photos/{id}/designs`, `GET /designs/{id}`, `PUT /designs/{id}` (replace the layout with JSON; the server refuses a light that is not in the catalog or a point outside the photo, and keeps coordinates to four decimals). Only the photo owner can access its designs; deleting the photo deletes its designs.
+- Draw a reference line on the photo and enter its real length in feet or metres. The editor previews each run’s estimated length and whole-strand count (`POST /designs/{id}/preview`); saving the design keeps its reference for reopening.
 
 **Planned (light design tools):**
 
-- Work out the dimensions from one measurement you give.
 - Get links to matching Amazon products.
 
 ## Non-goals

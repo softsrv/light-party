@@ -19,6 +19,7 @@ import (
 
 	"github.com/softsrv/light-party/internal/app"
 	"github.com/softsrv/light-party/internal/catalog"
+	"github.com/softsrv/light-party/internal/design"
 	"github.com/softsrv/light-party/internal/http/handlers"
 	"github.com/softsrv/light-party/internal/http/middleware"
 	"github.com/softsrv/light-party/web"
@@ -34,10 +35,11 @@ type unusedDesignMethods interface {
 	List(context.Context, uuid.UUID, uuid.UUID) ([]app.Design, error)
 	Create(context.Context, uuid.UUID, uuid.UUID, uuid.UUID, string) (app.Design, error)
 	Get(context.Context, uuid.UUID, uuid.UUID) (app.EditorDesign, error)
+	Preview(context.Context, uuid.UUID, uuid.UUID, app.DesignDraft) ([]design.Measurement, error)
 }
 
-func (s placementSaveStub) SavePlacements(ctx context.Context, userID, designID uuid.UUID, layout []app.Placement) error {
-	return s.save(ctx, userID, designID, layout)
+func (s placementSaveStub) SavePlacements(ctx context.Context, userID, designID uuid.UUID, draft app.DesignDraft) error {
+	return s.save(ctx, userID, designID, draft.Layout)
 }
 
 type createListStub struct {
@@ -53,7 +55,7 @@ func (s createListStub) Create(context.Context, uuid.UUID, uuid.UUID, uuid.UUID,
 	return app.Design{}, s.createErr
 }
 
-func (s createListStub) SavePlacements(context.Context, uuid.UUID, uuid.UUID, []app.Placement) error {
+func (s createListStub) SavePlacements(context.Context, uuid.UUID, uuid.UUID, app.DesignDraft) error {
 	return nil
 }
 
@@ -175,7 +177,7 @@ func (s editorStub) Get(context.Context, uuid.UUID, uuid.UUID) (app.EditorDesign
 	return s.design, nil
 }
 
-func (s editorStub) SavePlacements(context.Context, uuid.UUID, uuid.UUID, []app.Placement) error {
+func (s editorStub) SavePlacements(context.Context, uuid.UUID, uuid.UUID, app.DesignDraft) error {
 	return nil
 }
 

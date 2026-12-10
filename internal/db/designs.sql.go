@@ -9,6 +9,7 @@ import (
 	"context"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 const createDesign = `-- name: CreateDesign :one
@@ -141,18 +142,53 @@ func (q *Queries) ListDesignsByPhoto(ctx context.Context, arg ListDesignsByPhoto
 const updateDesignPlacementsForUser = `-- name: UpdateDesignPlacementsForUser :execrows
 UPDATE designs
 SET placements = $1,
-    updated_at = CASE WHEN placements IS DISTINCT FROM $1 THEN now() ELSE updated_at END
-WHERE id = $2 AND user_id = $3
+    ref_x1 = CASE WHEN $2::boolean THEN $3 ELSE ref_x1 END,
+    ref_y1 = CASE WHEN $2::boolean THEN $4 ELSE ref_y1 END,
+    ref_x2 = CASE WHEN $2::boolean THEN $5 ELSE ref_x2 END,
+    ref_y2 = CASE WHEN $2::boolean THEN $6 ELSE ref_y2 END,
+    ref_length = CASE WHEN $2::boolean THEN $7 ELSE ref_length END,
+    ref_unit = CASE WHEN $2::boolean THEN $8 ELSE ref_unit END,
+    photo_w = CASE WHEN $2::boolean THEN $9 ELSE photo_w END,
+    photo_h = CASE WHEN $2::boolean THEN $10 ELSE photo_h END,
+    updated_at = CASE WHEN placements IS DISTINCT FROM $1
+      OR ($2::boolean AND
+        ROW(ref_x1, ref_y1, ref_x2, ref_y2, ref_length, ref_unit, photo_w, photo_h) IS DISTINCT FROM
+        ROW($3::float8, $4::float8, $5::float8, $6::float8,
+            $7::float8, $8::text, $9::int, $10::int))
+      THEN now() ELSE updated_at END
+WHERE id = $11 AND user_id = $12
 `
 
 type UpdateDesignPlacementsForUserParams struct {
-	Placements []byte    `json:"placements"`
-	ID         uuid.UUID `json:"id"`
-	UserID     uuid.UUID `json:"user_id"`
+	Placements       []byte        `json:"placements"`
+	ReplaceReference bool          `json:"replace_reference"`
+	RefX1            pgtype.Float8 `json:"ref_x1"`
+	RefY1            pgtype.Float8 `json:"ref_y1"`
+	RefX2            pgtype.Float8 `json:"ref_x2"`
+	RefY2            pgtype.Float8 `json:"ref_y2"`
+	RefLength        pgtype.Float8 `json:"ref_length"`
+	RefUnit          pgtype.Text   `json:"ref_unit"`
+	PhotoW           pgtype.Int4   `json:"photo_w"`
+	PhotoH           pgtype.Int4   `json:"photo_h"`
+	ID               uuid.UUID     `json:"id"`
+	UserID           uuid.UUID     `json:"user_id"`
 }
 
 func (q *Queries) UpdateDesignPlacementsForUser(ctx context.Context, arg UpdateDesignPlacementsForUserParams) (int64, error) {
-	result, err := q.db.Exec(ctx, updateDesignPlacementsForUser, arg.Placements, arg.ID, arg.UserID)
+	result, err := q.db.Exec(ctx, updateDesignPlacementsForUser,
+		arg.Placements,
+		arg.ReplaceReference,
+		arg.RefX1,
+		arg.RefY1,
+		arg.RefX2,
+		arg.RefY2,
+		arg.RefLength,
+		arg.RefUnit,
+		arg.PhotoW,
+		arg.PhotoH,
+		arg.ID,
+		arg.UserID,
+	)
 	if err != nil {
 		return 0, err
 	}
