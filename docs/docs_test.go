@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"regexp"
 	"slices"
 	"strings"
@@ -416,6 +417,8 @@ var (
 	makeRuleRe  = regexp.MustCompile(`^([^\s.:=#][^:=]*?)\s*:(?:[^=]|$)`)
 	makeRefRe   = regexp.MustCompile(`\$\(([A-Za-z_][A-Za-z0-9_]*)\)`)
 	appTagInRun = regexp.MustCompile(`(?:^|[^\w./-])([a-z][\w./-]*[\w]:(?:dev|prod))\b`)
+	absPathRe   = regexp.MustCompile(`(?:^|[^\w./-])(/[\w-][\w.-]*(?:/[\w.-]+)*)`)
+	workdirRe   = regexp.MustCompile(`\bWORKDIR\s+(\S+)`)
 )
 
 // collector gathers what a reader sees in a document as entries: a run of
@@ -494,13 +497,26 @@ type dockerFacts struct {
 	uid, gid   string
 	entrypoint []string
 	buildOut   []string // every `go build -o` output path
+	// The runtime (last) stage: its WORKDIR, the binary ENTRYPOINT runs
+	// (resolved against that WORKDIR) and every path it copies into.
+	workdir      string
+	workdirs     []string // every stage's WORKDIR
+	binary       string
+	runtimePaths []string
 }
 
 // joinContinuations folds backslash-continued lines into one.
 func joinContinuations(s string) string { return strings.ReplaceAll(s, "\\\n", " ") }
 
 func parseDockerfile(src string) (dockerFacts, error) {
-	d := dockerFacts{images: map[string]string{}}
+	d := dockerFacts{images: map[string]string{}, workdir: "/"}
+	var copies []string
+	resolve := func(p string) string {
+		if strings.HasPrefix(p, "/") {
+			return path.Clean(p)
+		}
+		return path.Join(d.workdir, p)
+	}
 	for _, line := range strings.Split(joinContinuations(src), "\n") {
 		f := strings.Fields(line)
 		if len(f) < 2 || strings.HasPrefix(f[0], "#") {
@@ -508,6 +524,7 @@ func parseDockerfile(src string) (dockerFacts, error) {
 		}
 		switch strings.ToUpper(f[0]) {
 		case "FROM":
+			d.workdir, copies = "/", nil
 			for _, a := range f[1:] {
 				if strings.HasPrefix(a, "--") {
 					continue
@@ -521,6 +538,11 @@ func parseDockerfile(src string) (dockerFacts, error) {
 			}
 		case "USER":
 			d.uid, d.gid, _ = strings.Cut(f[1], ":")
+		case "WORKDIR":
+			d.workdir = resolve(f[1])
+			d.workdirs = append(d.workdirs, d.workdir)
+		case "COPY", "ADD":
+			copies = append(copies, resolve(f[len(f)-1]))
 		case "ENTRYPOINT":
 			if err := json.Unmarshal([]byte(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), f[0]))), &d.entrypoint); err != nil {
 				return d, fmt.Errorf("Dockerfile ENTRYPOINT is not exec form: %w", err)
@@ -539,6 +561,8 @@ func parseDockerfile(src string) (dockerFacts, error) {
 	case len(d.entrypoint) == 0:
 		return d, errors.New("Dockerfile has no ENTRYPOINT")
 	}
+	d.binary = resolve(d.entrypoint[0])
+	d.runtimePaths = append([]string{d.workdir, d.binary}, copies...)
 	return d, nil
 }
 
@@ -818,6 +842,38 @@ func checkInfraCode(doc, dockerfile, makefile string) error {
 	}
 	checkBuildOut(dockerBody, d.buildOut, "Dockerfile")
 	checkBuildOut(hostNodes, makeBuildOut, "Makefile")
+
+	// The runtime image's layout is owned by the Dockerfile's last stage:
+	// every path under its WORKDIR the Docker section shows is that WORKDIR,
+	// the binary ENTRYPOINT runs, or a COPY destination (or inside one that
+	// is a directory), and the section states where the binary is.
+	showsBinary := false
+	for _, e := range visible(dockerBody, p.src) {
+		for _, w := range workdirRe.FindAllStringSubmatch(e, -1) {
+			if !slices.Contains(d.workdirs, path.Clean(w[1])) {
+				bad("doc says WORKDIR %s, the Dockerfile's WORKDIRs are %q", w[1], d.workdirs)
+			}
+		}
+		for _, a := range absPathRe.FindAllStringSubmatch(e, -1) {
+			got := path.Clean(a[1])
+			if got == d.binary {
+				showsBinary = true
+			}
+			if got != d.workdir && !strings.HasPrefix(got, d.workdir+"/") {
+				continue
+			}
+			ok := slices.Contains(d.runtimePaths, got)
+			for _, c := range d.runtimePaths[2:] {
+				ok = ok || (c != d.binary && strings.HasPrefix(got, c+"/"))
+			}
+			if !ok {
+				bad("doc says runtime path %s, the Dockerfile's runtime stage has only %q (binary %s)", got, d.runtimePaths, d.binary)
+			}
+		}
+	}
+	if foundDocker && !showsBinary {
+		bad("## Docker does not state the runtime binary path %s (WORKDIR %s + ENTRYPOINT %q)", d.binary, d.workdir, d.entrypoint)
+	}
 	fromRes := map[string]*regexp.Regexp{}
 	for repo := range d.images {
 		fromRes[repo] = regexp.MustCompile(`(?:^|[^\w./-])` + regexp.QuoteMeta(repo) + `:(\w(?:[\w.-]*\w)?)`)
@@ -980,6 +1036,8 @@ Stage 2: runtime
   Base:    gcr.io/distroless/static:latest
   Run as UID 4242, GID 4243
   USER 4242:4243
+  WORKDIR /app
+  binary at /app/demo
   ENTRYPOINT ["./demo"]
 ~~~
 
@@ -1085,6 +1143,13 @@ func TestInfraMatchesCode(t *testing.T) {
 		"Docker build -o is the host output":   doc("-o /build/bin/demo", "-o ./out/demo"),
 		"host build -o is the Docker output":   doc("^go build -o ./out/demo ./cmd/app^", "^go build -o ./out/demo ./cmd/app^, or go build -o /build/bin/demo ./cmd/app"),
 		"no Docker section":                    doc("## Docker\n", "## Container\n"),
+		"runtime binary path moved":            doc("binary at /app/demo", "binary at /app/bin/demo"),
+		"runtime binary path in prose":         doc("The container runs", "The binary is /app/bin/demo. The container runs"),
+		"runtime binary path in span":          doc("The container runs", "The binary is ^/app/other^. The container runs"),
+		"runtime binary path only in comment":  {swap(swap(goodInfraDoc, "  binary at /app/demo\n", ""), "The container runs", "<!-- binary at /app/demo --> The container runs"), goodDockerfile, goodMakefile},
+		"runtime binary path not stated":       doc("  binary at /app/demo\n", ""),
+		"runtime WORKDIR stale":                doc("  WORKDIR /app\n", "  WORKDIR /srv\n"),
+		"code runtime WORKDIR changed":         docker("WORKDIR /app\n", "WORKDIR /srv\n"),
 		"build -o in table cell":               doc("^go build -o ./out/demo ./cmd/app^", "^go build -o ./out/demo ./cmd/app^ or go build -o bin/app"),
 		"make target in prose":                 doc("The container runs", "Run make deploy. The container runs"),
 		"make target in fence":                 doc("  USER 4242:4243\n", "  USER 4242:4243\n  make deploy\n"),
