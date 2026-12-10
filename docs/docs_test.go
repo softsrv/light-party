@@ -4273,17 +4273,10 @@ var (
 	// with no UID, GID or USER keyword (`65532:65532`, `--user 1000:1000`)
 	// is checked too; idPairs drops a pair that is part of a larger token.
 	idPairRe = regexp.MustCompile(`\d+:\d+`)
-	// dockerUserFlagRe matches Docker's user flag by its own (pflag)
-	// grammar: --user X, --user=X, -u X, -u=X or -uX, X being UID or
-	// UID:GID, so a UID-only flag is a user value too.
-	dockerUserFlagRe = regexp.MustCompile(`(?:^|[\s"'(\[])(?:--user(?:=|\s+)|-u(?:=|\s+)?)(\d+)(?::(\d+))?\b`)
-	// dockerPublishFlagRe matches Docker's publish flag and its argument
-	// (-p X, -p=X, -pX, --publish X, --publish=X), X starting as a port
-	// spec does (8080:8080, 127.0.0.1:8080:80, [::1]:8080:80): a port
-	// mapping, never a uid:gid pair.
-	dockerPublishFlagRe = regexp.MustCompile(`(?:^|[\s"'(\[])(?:--publish(?:=|\s+)|-p(?:=|\s+)?)[\d\[][^\s"'` + "`" + `]*`)
-	entryRe             = regexp.MustCompile(`\bENTRYPOINT\s*(\[[^\]]*\])`)
-	buildOutRe          = regexp.MustCompile(`\bgo build\b.*?\s-o\s+(\S+)`)
+	// userValueRe is a Docker user flag's numeric argument once the
+	// shell has removed its quotes: UID or UID:GID.
+	userValueRe = regexp.MustCompile(`^(\d+)(?::(\d+))?$`)
+	entryRe     = regexp.MustCompile(`\bENTRYPOINT\s*(\[[^\]]*\])`)
 	// imageRefRe matches an image reference repo:tag as a whole word: a
 	// lowercase repository path not preceded by a path, URL or option
 	// character, and the full tag up to its last word character, so
@@ -4304,10 +4297,12 @@ var (
 // block (a paragraph, a list item's text, a table cell), its code spans,
 // emphasis and link text joined in reading order and a soft line break read
 // as a space, or one line of a code block. spans holds the byte ranges of
-// the code spans inside text.
+// the code spans inside text. cont is true for a code line ending in an
+// unescaped backslash that the next line of its block continues.
 type entry struct {
 	text  string
 	spans [][2]int
+	cont  bool
 }
 
 // htmlCommentRe matches one HTML comment; an unclosed one runs to the end.
@@ -4460,10 +4455,13 @@ func (c *collector) node(n ast.Node) {
 			c.out = append(c.out, e)
 		}
 	case *ast.CodeBlock, *ast.FencedCodeBlock:
+		// A code line ending in a backslash continues on the next line
+		// of the same block, as the shell reads it; logicalLines joins it.
 		lines := t.Lines()
 		for i := 0; i < lines.Len(); i++ {
 			seg := lines.At(i)
-			c.out = append(c.out, entry{text: strings.TrimRight(string(seg.Value(c.src)), "\r\n")})
+			text := strings.TrimRight(string(seg.Value(c.src)), "\r\n")
+			c.out = append(c.out, entry{text: text, cont: i+1 < lines.Len() && continues(text)})
 		}
 	default:
 		for ch := n.FirstChild(); ch != nil; ch = ch.NextSibling() {
@@ -4509,28 +4507,187 @@ func idPairs(s string) []string {
 }
 
 // dockerUserValues returns the UID and GID ("" when absent) of each Docker
-// user flag in s, and s with every user flag and publish flag (and its
-// argument) blanked, so the keyword and bare-pair rules neither read a
-// user flag twice nor read a published port mapping as a uid:gid pair.
+// user flag in the command line s, and s with every user flag and publish
+// flag (and its argument) blanked, so the keyword and bare-pair rules
+// neither read a user flag twice nor read a published port mapping as a
+// uid:gid pair. Flags are read from s's shell words (quotes removed), by
+// Docker's flag grammar: --user X, --user=X, -u X, -u=X, -uX, and the same
+// forms of --publish and -p. A user value that is not UID or UID:GID once
+// trailing prose punctuation is trimmed (a name, $(id -u)) is not compared.
 func dockerUserValues(s string) (users [][2]string, rest string) {
 	b := []byte(s)
-	blank := func(r []int) {
-		for i := r[0]; i < r[1]; i++ {
+	blank := func(w shellWord) {
+		for i := w.start; i < w.end; i++ {
 			b[i] = ' '
 		}
 	}
-	for _, m := range dockerUserFlagRe.FindAllStringSubmatchIndex(s, -1) {
-		u := [2]string{s[m[2]:m[3]], ""}
-		if m[4] >= 0 {
-			u[1] = s[m[4]:m[5]]
+	words := shellWords(s)
+	for i := 0; i < len(words); i++ {
+		w := words[i]
+		v, attached, isUser := flagArg(w.text, "--user", "-u")
+		_, pubAttached, isPublish := flagArg(w.text, "--publish", "-p")
+		if !isUser && !isPublish {
+			continue
 		}
-		users = append(users, u)
-		blank(m[:2])
-	}
-	for _, m := range dockerPublishFlagRe.FindAllStringIndex(s, -1) {
-		blank(m)
+		blank(w)
+		if !attached && !pubAttached && i+1 < len(words) {
+			i++
+			v = words[i].text
+			blank(words[i])
+		}
+		if !isUser {
+			continue
+		}
+		if m := userValueRe.FindStringSubmatch(strings.TrimRight(v, ".,")); m != nil {
+			users = append(users, [2]string{m[1], m[2]})
+		}
 	}
 	return users, string(b)
+}
+
+// goBuildOutputs returns the -o output of each `go build` in the command
+// line s, read from its shell words (quotes removed): -o X, -o=X, --o X or
+// --o=X, as Go's flag package accepts them.
+func goBuildOutputs(s string) []string {
+	var out []string
+	words := shellWords(s)
+	for i := 0; i+1 < len(words); i++ {
+		if words[i].text != "go" || words[i+1].text != "build" {
+			continue
+		}
+		for j := i + 2; j < len(words); j++ {
+			w := words[j].text
+			if strings.HasPrefix(w, "--") {
+				w = w[1:]
+			}
+			switch {
+			case w == "-o" && j+1 < len(words):
+				out = append(out, words[j+1].text)
+			case strings.HasPrefix(w, "-o="):
+				out = append(out, w[len("-o="):])
+			default:
+				continue
+			}
+			break
+		}
+	}
+	return out
+}
+
+// flagArg reports whether word is the flag long or short, and returns the
+// value attached to it (--user=X, -u=X, -uX); attached is false when the
+// value is the next word.
+func flagArg(word, long, short string) (value string, attached, ok bool) {
+	switch {
+	case word == long || word == short:
+		return "", false, true
+	case strings.HasPrefix(word, long+"="):
+		return word[len(long)+1:], true, true
+	case strings.HasPrefix(word, short):
+		return strings.TrimPrefix(word[len(short):], "="), true, true
+	}
+	return "", false, false
+}
+
+// shellWord is one word of a command line after quote removal, and the
+// byte range [start, end) of its source.
+type shellWord struct {
+	text       string
+	start, end int
+}
+
+// shellWords splits s into words as a POSIX shell does: unquoted blanks and
+// the operators ;&|()<> end a word; single quotes keep their contents
+// literally; double quotes keep theirs but for a backslash before $ ` " \
+// or a newline; an unquoted backslash keeps the next byte; and the quotes
+// are removed. Docs prose is read the same way with two allowances, so
+// English text does not swallow the words after it: an apostrophe between
+// two letters (doesn't) is a letter, and a quote never closed is literal.
+func shellWords(s string) []shellWord {
+	var out []shellWord
+	var b strings.Builder
+	start := -1
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || strings.IndexByte(";&|()<>", c) >= 0 {
+			if start >= 0 {
+				out = append(out, shellWord{b.String(), start, i})
+				b.Reset()
+				start = -1
+			}
+			continue
+		}
+		if start < 0 {
+			start = i
+		}
+		switch c {
+		case '\\':
+			if i+1 < len(s) {
+				i++
+			}
+			b.WriteByte(s[i])
+		case '\'':
+			j := strings.IndexByte(s[i+1:], '\'')
+			if j < 0 || i > 0 && i+1 < len(s) && isLetterByte(s[i-1]) && isLetterByte(s[i+1]) {
+				b.WriteByte(c)
+				continue
+			}
+			b.WriteString(s[i+1 : i+1+j])
+			i += 1 + j
+		case '"':
+			var q strings.Builder
+			k := i + 1
+			for ; k < len(s) && s[k] != '"'; k++ {
+				if s[k] == '\\' && k+1 < len(s) && strings.IndexByte("$`\"\\\n", s[k+1]) >= 0 {
+					k++
+					if s[k] == '\n' {
+						continue
+					}
+				}
+				q.WriteByte(s[k])
+			}
+			if k >= len(s) {
+				b.WriteByte(c)
+				continue
+			}
+			b.WriteString(q.String())
+			i = k
+		default:
+			b.WriteByte(c)
+		}
+	}
+	if start >= 0 {
+		out = append(out, shellWord{b.String(), start, len(s)})
+	}
+	return out
+}
+
+// logicalLines returns the text of each entry, a code line that ends in an
+// unescaped backslash joined with the line after it (the backslash and
+// newline removed), as the shell reads a continued command.
+func logicalLines(entries []entry) []string {
+	var out []string
+	var b strings.Builder
+	for _, e := range entries {
+		if e.cont {
+			b.WriteString(e.text[:len(e.text)-1])
+			continue
+		}
+		b.WriteString(e.text)
+		out = append(out, b.String())
+		b.Reset()
+	}
+	return out
+}
+
+// continues reports whether a code line ends in an unescaped backslash.
+func continues(line string) bool {
+	n := len(line) - len(strings.TrimRight(line, `\`))
+	return n%2 == 1
+}
+
+func isLetterByte(b byte) bool {
+	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z'
 }
 
 func isWordByte(b byte) bool {
@@ -4625,9 +4782,7 @@ func parseInfraDockerfile(src string) (infraDockerFacts, error) {
 				return d, fmt.Errorf("Dockerfile ENTRYPOINT is not exec form: %w", err)
 			}
 		case "RUN":
-			if m := buildOutRe.FindStringSubmatch(line); m != nil {
-				d.buildOut = append(d.buildOut, m[1])
-			}
+			d.buildOut = append(d.buildOut, goBuildOutputs(line)...)
 		}
 	}
 	switch {
@@ -4915,9 +5070,7 @@ func checkInfraCode(doc, dockerfile, makefile string, checklist []checklistItem)
 		for _, a := range imageRefRe.FindAllStringSubmatch(l, -1) {
 			makeImages[a[1]+":"+a[2]] = true
 		}
-		if o := buildOutRe.FindStringSubmatch(l); o != nil {
-			makeBuildOut = append(makeBuildOut, o[1])
-		}
+		makeBuildOut = append(makeBuildOut, goBuildOutputs(l)...)
 	}
 	// A `go build -o` the doc shows is owned by the file that runs it: under
 	// ## Docker the Dockerfile builds, anywhere else a reader builds on the
@@ -4934,10 +5087,10 @@ func checkInfraCode(doc, dockerfile, makefile string, checklist []checklistItem)
 		}
 	}
 	checkBuildOut := func(nodes []ast.Node, want []string, owner string) {
-		for _, e := range visible(nodes, p.src) {
-			for _, r := range buildOutRe.FindAllStringSubmatch(e, -1) {
-				if !slices.Contains(want, r[1]) {
-					bad("doc says go build -o %s, the %s builds to %q", r[1], owner, want)
+		for _, e := range logicalLines(visibleEntries(nodes, p.src)) {
+			for _, o := range goBuildOutputs(e) {
+				if !slices.Contains(want, o) {
+					bad("doc says go build -o %s, the %s builds to %q", o, owner, want)
 				}
 			}
 		}
@@ -4976,8 +5129,10 @@ func checkInfraCode(doc, dockerfile, makefile string, checklist []checklistItem)
 	if foundDocker && !showsBinary {
 		bad("## Docker does not state the runtime binary path %s (WORKDIR %s + ENTRYPOINT %q)", d.binary, d.workdir, d.entrypoint)
 	}
-	for _, en := range entries {
-		e := en.text
+	// User values are read per logical line: a code line ending in a
+	// backslash continues on the next, as the shell joins them, so a flag
+	// and its argument on two lines are read as one command.
+	for _, e := range logicalLines(entries) {
 		for _, u := range uidRe.FindAllStringSubmatch(e, -1) {
 			want := d.uid
 			if strings.EqualFold(u[1], "GID") {
@@ -5003,6 +5158,9 @@ func checkInfraCode(doc, dockerfile, makefile string, checklist []checklistItem)
 				bad("doc says user %s, the Dockerfile USER is %s:%s", pr, d.uid, d.gid)
 			}
 		}
+	}
+	for _, en := range entries {
+		e := en.text
 		// Every image reference is owned by one file: a repository the
 		// Dockerfile builds FROM takes its tag from there; any other image
 		// must be one a Makefile recipe names. An image neither defines
@@ -5328,6 +5486,15 @@ func TestInfraMatchesCode(t *testing.T) {
 			"~~~bash\ndocker run --rm -d \\\n  --env-file .env \\\n  -p 8080:8080 \\\n  --publish 9090:9090 --publish=7070:7070 -p=6060:6060 -p5050:5050 \\\n  -p 127.0.0.1:8081:8081 \\\n  demo:prod\n~~~\n\n## Production Deployment Checklist\n"),
 		"docker user flag with the Dockerfile user": doc("The container runs",
 			"Use ^--user 4242^, ^--user=4242:4243^, ^-u 4242:4243^ or ^-u=4242^. The container runs"),
+		// The shell removes quotes and joins a continued line before
+		// Docker reads its flags, so a quoted or continued port mapping is
+		// still a published port, never a uid:gid pair.
+		"publish flag double-quoted":             doc("The container runs", `Use ^docker run -p "8080:8080" demo:prod^. The container runs`),
+		"publish flag single-quoted with equals": doc("The container runs", `Use ^docker run --publish='8080:8080' demo:prod^. The container runs`),
+		"publish flag across a continuation line": doc("## Production Deployment Checklist\n",
+			"~~~bash\ndocker run --rm \\\n  --user 4242:4243 \\\n  -p \\\n  8080:8080 \\\n  demo:prod\n~~~\n\n## Production Deployment Checklist\n"),
+		"quoted docker user flag with the Dockerfile user": doc("The container runs",
+			`Use ^--user="4242"^, ^-u '4242:4243'^ or ^--user "4242:4243"^. The container runs`),
 		"checklist names a host-only target":    approving(doc(app, app+"\n- Run ^clean^ and ^make build^"), "Run clean and make build"),
 		"checklist item emphasis and wrapping":  doc("how this is done is not decided yet", "how this is done\n  is **not decided yet**"),
 		"checklist item hidden comment":         doc("(see [Release](#release))", "(see [Release](#release))<!-- run migrate on the host -->"),
@@ -5370,10 +5537,17 @@ func TestInfraMatchesCode(t *testing.T) {
 		"user flag --user=uid in fence": doc("## Production Deployment Checklist\n", "~~~\ndocker run --rm --user=1000 -p 8080:8080 demo:prod\n~~~\n\n## Production Deployment Checklist\n"),
 		"user flag -u uid in prose":     doc("The container runs", "Run it with -u 1000 if needed. The container runs"),
 		"user flag in a table cell":     doc("run inside the dev app container", "run inside the dev app container with ^--user=1000^"),
-		"lowercase uid in prose":        doc("The container runs", "It runs as uid 1000. The container runs"),
-		"code USER changed, bare pair":  {swap(goodInfraDoc, "  USER 4242:4243\n", "  Run as 4242:4243\n"), swap(goodDockerfile, "USER 4242:4243", "USER 4242:5000"), goodMakefile, nil},
-		"UID in code span":              doc("The container runs", "The container (^UID 1000^) runs"),
-		"UID in table cell":             doc("run inside the dev app container", "run as UID 1000"),
+		// Quotes and line continuations are shell spelling: Docker gets
+		// the same user value, so the guard reads the same value.
+		"user flag --user=\"uid\"": doc("The container runs", `Use ^docker run --user="1000" demo:prod^. The container runs`),
+		"user flag --user 'uid'":   doc("The container runs", `Use ^docker run --user '1000' demo:prod^. The container runs`),
+		"user flag -u \"uid:gid\"": doc("The container runs", `Use ^docker run -u "1000:1000" demo:prod^. The container runs`),
+		"user flag across a continuation line": doc("## Production Deployment Checklist\n",
+			"~~~bash\ndocker run --rm \\\n  --user \\\n  1000 \\\n  -p 8080:8080 \\\n  demo:prod\n~~~\n\n## Production Deployment Checklist\n"),
+		"lowercase uid in prose":       doc("The container runs", "It runs as uid 1000. The container runs"),
+		"code USER changed, bare pair": {swap(goodInfraDoc, "  USER 4242:4243\n", "  Run as 4242:4243\n"), swap(goodDockerfile, "USER 4242:4243", "USER 4242:5000"), goodMakefile, nil},
+		"UID in code span":             doc("The container runs", "The container (^UID 1000^) runs"),
+		"UID in table cell":            doc("run inside the dev app container", "run as UID 1000"),
 		"UID in checklist": {swap(goodInfraDoc, "Container runs as UID 4242", "Container runs as UID 1000"), goodDockerfile, goodMakefile,
 			[]checklistItem{fixtureChecklist[0], fixtureChecklist[1], {text: "Container runs as UID 1000"}}},
 		"UID in indented code":                doc("The container runs", "    UID 1000\n\nThe container runs"),
@@ -5409,6 +5583,8 @@ func TestInfraMatchesCode(t *testing.T) {
 		"build -o in fence":                   doc("-o /build/bin/demo", "-o /app/bin/demo"),
 		"build -o in span":                    doc("The container runs", "The ^go build -o bin/app ./cmd/app^ runs"),
 		"build -o in prose":                   doc("The container runs", "go build -o bin/app ./cmd/app runs"),
+		"build -o quoted":                     doc("The container runs", `The ^go build -o "bin/app" ./cmd/app^ runs`),
+		"build -o across a continuation line": doc("The container runs", "~~~\ngo build \\\n  -o \\\n  bin/app ./cmd/app\n~~~\n\nThe container runs"),
 		"Docker build -o is the host output":  doc("-o /build/bin/demo", "-o ./out/demo"),
 		"host build -o is the Docker output":  doc("^go build -o ./out/demo ./cmd/app^", "^go build -o ./out/demo ./cmd/app^, or go build -o /build/bin/demo ./cmd/app"),
 		"no Docker section":                   doc("## Docker\n", "## Container\n"),
@@ -5589,6 +5765,10 @@ func TestInfraMatchesCode(t *testing.T) {
 			{bad["user flag --user=uid"], []string{"doc says docker user flag 1000:", "UID 4242"}, []string{"approvedChecklist"}},
 			{bad["user flag -u uid"], []string{"doc says docker user flag 1000:", "UID 4242"}, []string{"approvedChecklist"}},
 			{bad["user flag --user=gid stale"], []string{"doc says docker user flag 4242:1000", "4242:4243"}, nil},
+			{bad["user flag --user=\"uid\""], []string{"doc says docker user flag 1000:", "UID 4242"}, []string{"approvedChecklist"}},
+			{bad["user flag --user 'uid'"], []string{"doc says docker user flag 1000:", "UID 4242"}, []string{"approvedChecklist"}},
+			{bad["user flag -u \"uid:gid\""], []string{"doc says docker user flag 1000:1000", "4242:4243"}, []string{"approvedChecklist"}},
+			{bad["user flag across a continuation line"], []string{"doc says docker user flag 1000:", "UID 4242"}, []string{"approvedChecklist"}},
 			// A comment hides the binary path; the fixture fails on the
 			// missing path, not on raw HTML.
 			{bad["runtime binary path only in comment"], []string{"does not state the runtime binary path /app/demo"}, []string{"raw HTML"}},
