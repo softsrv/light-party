@@ -6,21 +6,22 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/softsrv/light-party/internal/app"
-	"github.com/softsrv/light-party/internal/auth"
 	"github.com/softsrv/light-party/internal/catalog"
-	"github.com/softsrv/light-party/internal/db"
 	"github.com/softsrv/light-party/internal/http/handlers"
 	"github.com/softsrv/light-party/web"
 )
 
 const catalogTestSecret = "router-catalog-test-secret-at-least-32-bytes!!"
 
-// catalogRouter builds the real router over the real embedded templates and
-// the given queries, the way main.go wires it.
-func catalogRouter(t *testing.T, queries *db.Queries) http.Handler {
+// catalogRouter builds the real router over the real embedded templates, the
+// way main.go wires it, with a UserService that has no database: it serves
+// only requests that carry no session, which Authenticate rejects before any
+// user lookup. The routes that need a persisted user are proven on the real
+// database in internal/app/router_catalog_integration_test.go, because
+// internal/http may not import internal/db (layering_test.go).
+func catalogRouter(t *testing.T) http.Handler {
 	t.Helper()
 	base, err := template.ParseFS(web.FS, "templates/base.html")
 	if err != nil {
@@ -30,23 +31,16 @@ func catalogRouter(t *testing.T, queries *db.Queries) http.Handler {
 		t.Fatalf("parse partials: %v", err)
 	}
 	return NewRouter(t.Context(), RouterConfig{
-		UserSvc:   app.NewUserService(queries, nil),
+		UserSvc:   app.NewUserService(nil, nil),
 		PhotoSvc:  app.NewPhotoService(nil, nil, app.PhotoServiceConfig{MaxBytes: 1 << 20, MaxPerUser: 1}),
 		Renderer:  handlers.NewTemplateRenderer(base, web.FS, "templates"),
 		JWTSecret: catalogTestSecret,
 	})
 }
 
-func getCatalog(t *testing.T, h http.Handler, user *db.User, hx bool) *httptest.ResponseRecorder {
+func getCatalog(t *testing.T, h http.Handler, hx bool) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodGet, "/catalog", nil)
-	if user != nil {
-		tp, err := auth.IssueAccessToken(user.ID, user.Email, catalogTestSecret, 15*time.Minute)
-		if err != nil {
-			t.Fatalf("issue token: %v", err)
-		}
-		req.AddCookie(&http.Cookie{Name: "access_token", Value: tp.AccessToken})
-	}
 	if hx {
 		req.Header.Set("HX-Request", "true")
 	}
@@ -85,7 +79,8 @@ func assertNoCatalog(t *testing.T, body string) {
 // 1.6 (DB-free half): a visitor with no session is redirected to /login and
 // sees nothing. Authenticate returns before any user lookup when no token is
 // presented, so the router needs no database here. The unverified-user half
-// runs on the real database in router_catalog_integration_test.go.
+// runs on the real database in
+// internal/app/router_catalog_integration_test.go.
 func TestCatalogRoute_RedirectsWithoutSession(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -99,7 +94,7 @@ func TestCatalogRoute_RedirectsWithoutSession(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			rr := getCatalog(t, catalogRouter(t, db.New(nil)), nil, tc.hx)
+			rr := getCatalog(t, catalogRouter(t), tc.hx)
 			assertRedirect(t, rr, tc.wantCode, tc.wantLoc, tc.wantHX)
 			assertNoCatalog(t, rr.Body.String())
 		})
