@@ -12,9 +12,10 @@
       </figure>
       <div class="card-body flex-row items-center justify-between">
         <span class="text-sm text-base-content/70">{{.CreatedAt.Format "Jan 2, 2006"}}</span>
+        <a href="/photos/{{.ID}}/designs" class="btn btn-ghost btn-sm">Manage designs</a>
         <button type="button" class="btn btn-ghost btn-sm text-error"
                 hx-delete="/photos/{{.ID}}" hx-target="#photo-gallery" hx-swap="outerHTML"
-                hx-confirm="Delete this photo?">
+                hx-confirm="Delete this photo? Its designs will be deleted too.">
           Delete
         </button>
       </div>

@@ -15,6 +15,8 @@ type Querier interface {
 	CountPhotosByUserID(ctx context.Context, userID uuid.UUID) (int64, error)
 	CountRecentPasswordResetsByEmail(ctx context.Context, email string) (int64, error)
 	CountRecentVerificationCodesByUserID(ctx context.Context, userID uuid.UUID) (int64, error)
+	// Return the original row even when a concurrent submission won the insert.
+	CreateDesign(ctx context.Context, arg CreateDesignParams) (Design, error)
 	CreatePhoto(ctx context.Context, arg CreatePhotoParams) (Photo, error)
 	CreateUser(ctx context.Context, arg CreateUserParams) (User, error)
 	DeleteExpiredRefreshTokens(ctx context.Context) (int64, error)
@@ -22,6 +24,7 @@ type Querier interface {
 	DeleteStalePasswordResetTokens(ctx context.Context) (int64, error)
 	DeleteStaleVerificationCodes(ctx context.Context) (int64, error)
 	DeleteUserByID(ctx context.Context, id uuid.UUID) error
+	GetDesignForUser(ctx context.Context, arg GetDesignForUserParams) (Design, error)
 	GetOldestRecentVerificationCode(ctx context.Context, userID uuid.UUID) (pgtype.Timestamptz, error)
 	GetPasswordResetTokenByHash(ctx context.Context, tokenHash string) (PasswordResetToken, error)
 	GetPhotoForUser(ctx context.Context, arg GetPhotoForUserParams) (Photo, error)
@@ -35,6 +38,7 @@ type Querier interface {
 	InsertPasswordResetToken(ctx context.Context, arg InsertPasswordResetTokenParams) (PasswordResetToken, error)
 	InsertRefreshToken(ctx context.Context, arg InsertRefreshTokenParams) (RefreshToken, error)
 	ListActiveRefreshTokensByUserID(ctx context.Context, userID uuid.UUID) ([]RefreshToken, error)
+	ListDesignsByPhoto(ctx context.Context, arg ListDesignsByPhotoParams) ([]Design, error)
 	ListPhotosByUserID(ctx context.Context, userID uuid.UUID) ([]Photo, error)
 	LockAccount(ctx context.Context, arg LockAccountParams) error
 	// Serializes the per-address reset cap: held until the transaction ends, so
@@ -46,6 +50,7 @@ type Querier interface {
 	RevokeAllUserRefreshTokens(ctx context.Context, userID uuid.UUID) error
 	RevokeRefreshToken(ctx context.Context, id uuid.UUID) error
 	SetEmailVerified(ctx context.Context, id uuid.UUID) error
+	UpdateDesignPlacementsForUser(ctx context.Context, arg UpdateDesignPlacementsForUserParams) (int64, error)
 	UpdatePasswordHash(ctx context.Context, arg UpdatePasswordHashParams) error
 	UpdateRefreshTokenLastUsed(ctx context.Context, arg UpdateRefreshTokenLastUsedParams) error
 }

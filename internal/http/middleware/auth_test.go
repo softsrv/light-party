@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -154,4 +155,63 @@ func TestAuthMiddleware(t *testing.T) {
 			t.Errorf("expected HX-Trigger: token-expired, got %q", rr.Header().Get("HX-Trigger"))
 		}
 	})
+}
+
+// The editor's Save is a fetch PUT that does not follow redirects: an ended or
+// unverified session must answer 303 (never a 2xx) so Save can tell the coach
+// to sign in, and the HTMX variants must answer 401 and 403 with HX-Redirect.
+func TestProtectedPutAuthFailures(t *testing.T) {
+	t.Parallel()
+
+	userID := uuid.New()
+	verified := &stubFetcher{user: app.User{ID: userID, Email: "test@example.com", EmailVerified: true}}
+	unverified := &stubFetcher{user: app.User{ID: userID, Email: "test@example.com"}}
+	validToken := makeTestToken(t, userID, 15*time.Minute)
+	expiredToken := makeTestToken(t, userID, -time.Second)
+
+	for _, tc := range []struct {
+		name     string
+		users    *stubFetcher
+		token    string
+		htmx     bool
+		status   int
+		location string // Location for a plain request, HX-Redirect for HTMX
+	}{
+		{"no token", verified, "", false, http.StatusSeeOther, "/login"},
+		{"no token, HTMX", verified, "", true, http.StatusUnauthorized, "/login"},
+		{"expired token", verified, expiredToken, false, http.StatusSeeOther, "/login"},
+		{"expired token, HTMX", verified, expiredToken, true, http.StatusUnauthorized, "/login"},
+		{"unverified user", unverified, validToken, false, http.StatusSeeOther, "/verify-email"},
+		{"unverified user, HTMX", unverified, validToken, true, http.StatusForbidden, "/verify-email"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			reached := false
+			chain := middleware.Authenticate(tc.users, authTestSecret)(middleware.RequireEmailVerified(
+				http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					reached = true
+					w.WriteHeader(http.StatusNoContent)
+				})))
+			req := httptest.NewRequest(http.MethodPut, "/designs/"+uuid.NewString(), strings.NewReader(`{"placements":[]}`))
+			req.Header.Set("Content-Type", "application/json")
+			if tc.token != "" {
+				req.AddCookie(&http.Cookie{Name: "access_token", Value: tc.token})
+			}
+			if tc.htmx {
+				req.Header.Set("HX-Request", "true")
+			}
+			rr := httptest.NewRecorder()
+			chain.ServeHTTP(rr, req)
+			header := "Location"
+			if tc.htmx {
+				header = "HX-Redirect"
+			}
+			if reached || rr.Code != tc.status || rr.Header().Get(header) != tc.location {
+				t.Errorf("reached=%v status=%d %s=%q, want %d with %q and no handler call", reached, rr.Code, header, rr.Header().Get(header), tc.status, tc.location)
+			}
+			if rr.Code >= 200 && rr.Code < 300 {
+				t.Errorf("status %d is a success: Save would read it as saved", rr.Code)
+			}
+		})
+	}
 }

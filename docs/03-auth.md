@@ -164,6 +164,8 @@ Applied to protected routes (per-route, not globally). Order of evaluation:
 
 **On expiry (401):** the middleware sets `HX-Trigger: token-expired` for HTMX requests. A listener in `web/static/js/app.js` catches the event, calls `/auth/refresh`, and retries on success or redirects to `/login` on failure. On a missing token the middleware sets `HX-Redirect: /login`. An authenticated-but-unverified user is redirected to `/verify-email`.
 
+**Design editor (plain `fetch`, not HTMX):** once the access cookie has expired the browser drops it, so the middleware sees no token and answers `303 /login`. `web/static/js/design-editor.js` sends every request through one helper, `sessionFetch`, with `redirect: 'manual'`: on that redirect it calls `POST /auth/refresh` once (requests in flight together share one call) and retries the request once. Only if the refresh fails does the editor say the session ended. The unsaved layout stays on screen, and leaving the page with unsaved edits asks first.
+
 ---
 
 ## Logout

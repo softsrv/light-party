@@ -1,0 +1,18 @@
+{{define "title"}}Light catalog{{end}}
+
+{{define "width"}}max-w-5xl{{end}}
+
+{{define "content"}}
+<div class="card bg-base-100 shadow-xl">
+  <div class="card-body space-y-4">
+    <div>
+      <h2 class="card-title">Light catalog</h2>
+      <p class="text-sm text-base-content/70">
+        Every built-in light you can use in a design: style, colour, bulb size and strand length.
+      </p>
+    </div>
+
+    {{template "partials/light-catalog.html" .}}
+  </div>
+</div>
+{{end}}

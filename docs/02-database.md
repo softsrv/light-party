@@ -132,6 +132,22 @@ CREATE INDEX idx_evc_expires_at ON email_verification_codes (expires_at);
 
 ---
 
+### `photos`
+
+`photos` stores the UUID, owner (`user_id`), unique blob `storage_key`, sniffed `content_type`, `size_bytes`, and `created_at`. Photo bytes stay in blob storage. Deleting a user cascades to the photo rows. A unique index on `(user_id, id)` supports the design ownership constraint.
+
+### `designs`
+
+Each design stores a UUID, `user_id`, `photo_id`, `name`, `submission_key`, non-null `placements` (JSONB, initialized to `[]`), and `created_at` / `updated_at` timestamps. The owner and photo are required; the composite foreign key `(user_id, photo_id)` references `photos(user_id, id)`, so a design cannot refer to a different user's photo. Deleting a photo or account cascades to its designs.
+
+The unique key `(user_id, photo_id, submission_key)` makes repeated create submissions return the original design without replacing its name or placements. A fresh form can create a different design for the same photo.
+
+`placements` is an ordered array of segments, each containing `light_id` (the ID of a catalog light) and `x1`, `y1`, `x2`, `y2` as fractions of the uncropped photo, rounded to four decimals when saved. A save replaces the entire array (`[]` clears it) and any submitted calibration in one update scoped by `(id, user_id)`. Omission keeps calibration; explicit null clears it. Concurrent full saves use last-writer-wins replacement for the pair, not a merge. `updated_at` changes when the normalized layout or calibration changes; an identical replay leaves it unchanged.
+
+A design can store one calibration. `ref_x1`, `ref_y1`, `ref_x2`, and `ref_y2` are fractions of the uncropped photo in `[0, 1]`; `ref_length` is a finite measurement from `0.000001` to `1e9` inclusive in `ref_unit` (`ft` or `m`). `photo_w` and `photo_h` are integer pixel dimensions from 1 to 1,000,000 inclusive. The `designs_reference_check` constraint requires either all eight fields to be NULL or all eight to have valid values. Migration `000010` starts existing designs with no calibration and leaves their existing columns unchanged.
+
+---
+
 ## Migration Strategy
 
 Migrations are managed entirely by `golang-migrate` and run via Makefile targets — never automatically on application startup. This keeps schema changes deliberate and auditable.
@@ -154,6 +170,10 @@ db/migrations/
   000007_drop_refresh_token_sweep_trigger.down.sql
   000008_create_photos.up.sql
   000008_create_photos.down.sql
+  000009_create_designs.up.sql
+  000009_create_designs.down.sql
+  000010_add_design_reference.up.sql
+  000010_add_design_reference.down.sql
 ```
 
 Each migration pair is atomic. `up` must be reversible by its corresponding `down`. Destructive migrations (column drops, table drops) require a matching `down` that re-creates the structure.

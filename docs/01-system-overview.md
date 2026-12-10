@@ -58,6 +58,8 @@ Cross-cutting concerns live in middleware and are composed on the router.
 │   │   ├── user_service.go      # User lookup, sessions (list, revoke), account deletion
 │   │   ├── photo_service.go     # Photo upload (limit, type sniff, size cap), list, open, delete
 │   │   ├── cleanup.go           # Daily expired-token cleanup job
+│   │   ├── design_service.go    # Owner-scoped named design creation, lookup and layout save
+│   │   ├── shopping_list.go     # Groups a design's per-run estimates into one shopping row per light
 │   │   ├── errors.go            # Shared service errors
 │   │   └── models.go            # Application-owned types (User, Photo, Session) and converters from sqlc rows
 │   │
@@ -73,7 +75,16 @@ Cross-cutting concerns live in middleware and are composed on the router.
 │   │   ├── refresh_tokens.sql.go
 │   │   ├── password_reset_tokens.sql.go
 │   │   ├── email_verification_codes.sql.go
-│   │   └── photos.sql.go
+│   │   ├── photos.sql.go
+│   │   └── designs.sql.go
+│   │
+│   ├── catalog/                 # Built-in light catalog: compiled-in seed data, read directly by handlers
+│   │   ├── catalog.go           # Styles, colours, bulb sizes, lengths; All/Get/Filter
+│   │   ├── amazon.go            # SearchURL: Amazon search link for a light, with the optional associate tag
+│   │   └── catalog_test.go
+│   │
+│   ├── design/                  # Pure design maths, no I/O
+│   │   └── scale.go             # Reference-line scale: run length and whole-strand count
 │   │
 │   ├── users/                   # User domain helpers (not the service layer)
 │   │   └── validate.go          # Email normalization, password validation
@@ -99,6 +110,8 @@ Cross-cutting concerns live in middleware and are composed on the router.
 │       ├── handlers/
 │       │   ├── auth.go          # Login, register, logout, refresh, reset handlers
 │       │   ├── cookies.go       # Auth cookie helpers
+│       │   ├── designs.go       # List, create, edit and save named designs
+│       │   ├── catalog.go       # /catalog page: lists internal/catalog
 │       │   ├── health.go        # /health (liveness), /ready (readiness) endpoints
 │       │   ├── photos.go        # Dashboard, photo upload, view and delete handlers
 │       │   ├── profile.go       # Profile page, change password, delete account
@@ -112,6 +125,10 @@ Cross-cutting concerns live in middleware and are composed on the router.
 │   ├── templates/               # html/template files
 │   │   ├── base.html            # Root layout (nav, theme, JS includes)
 │   │   ├── dashboard.html       # Photo dashboard
+│   │   ├── designs/
+│   │   │   ├── list.html        # Designs for a photo and the create form
+│   │   │   └── editor.html      # Design name, photo with editable placement overlay, light picker and Save
+│   │   ├── catalog.html         # /catalog page
 │   │   ├── profile.html         # Profile, password change, sessions, account deletion
 │   │   ├── auth/
 │   │   │   ├── login.html
@@ -122,6 +139,9 @@ Cross-cutting concerns live in middleware and are composed on the router.
 │   │   └── partials/            # HTMX swap targets (form errors, flash messages, lists)
 │   │       ├── error.html
 │   │       ├── flash.html
+│   │       ├── light-catalog.html # Catalog table; reusable, no scripts
+│   │       ├── light-picker.html  # Catalog lights the design editor places
+│   │       ├── shopping-list.html # Per-light strands, length and Amazon link for a design
 │   │       ├── photo-gallery.html
 │   │       └── session-list.html
 │   │
@@ -129,7 +149,9 @@ Cross-cutting concerns live in middleware and are composed on the router.
 │       ├── css/
 │       │   └── app.css          # Tailwind input file (source); output goes to dist/
 │       └── js/
-│           └── app.js           # Minimal JS: HTMX config, token-refresh listener
+│           ├── app.js           # Minimal JS: HTMX config, token-refresh listener
+│           ├── design-marks.js  # Design editor mark builder (runs, rings, delete controls); a Go test compares it with the server's markup
+│           └── design-editor.js # Design editor: place, move, stretch and delete lights on the photo, Save
 │
 ├── db/
 │   ├── migrations/              # golang-migrate numbered SQL files
@@ -141,7 +163,8 @@ Cross-cutting concerns live in middleware and are composed on the router.
 │   │   ├── refresh_tokens.sql
 │   │   ├── password_reset_tokens.sql
 │   │   ├── email_verification_codes.sql
-│   │   └── photos.sql
+│   │   ├── photos.sql
+│   │   └── designs.sql
 │   └── sqlc.yaml                # sqlc configuration
 │
 ├── Dockerfile                   # Production image (multi-stage)

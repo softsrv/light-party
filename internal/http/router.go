@@ -19,10 +19,13 @@ type RouterConfig struct {
 	AuthSvc           *app.AuthService
 	UserSvc           *app.UserService
 	PhotoSvc          *app.PhotoService
+	DesignSvc         *app.DesignService
 	Renderer          *handlers.TemplateRenderer
 	JWTSecret         string
 	Secure            bool // true in production
 	TrustedProxyCount int
+	// AmazonAssociateTag is optional; blank adds no tag to product links.
+	AmazonAssociateTag string
 }
 
 // NewRouter builds and returns the main http.Handler with all routes and middleware.
@@ -36,6 +39,8 @@ func NewRouter(ctx context.Context, cfg RouterConfig) http.Handler {
 	sessH := handlers.NewSessionHandler(cfg.UserSvc, cfg.Renderer, cfg.Secure)
 	profileH := handlers.NewProfileHandler(cfg.AuthSvc, cfg.UserSvc, cfg.Renderer, cfg.Secure)
 	photoH := handlers.NewPhotoHandler(cfg.PhotoSvc, cfg.Renderer)
+	designH := handlers.NewDesignHandler(cfg.DesignSvc, cfg.Renderer).WithAmazonTag(cfg.AmazonAssociateTag)
+	catalogH := handlers.NewCatalogHandler(cfg.Renderer)
 
 	// ── Rate limiters ─────────────────────────────────────────────────────────
 	// Each limiter spawns a sweep goroutine that exits when ctx is cancelled.
@@ -99,9 +104,18 @@ func NewRouter(ctx context.Context, cfg RouterConfig) http.Handler {
 
 	mux.Handle("GET /dashboard", verifiedMW(http.HandlerFunc(photoH.Dashboard)))
 
+	mux.Handle("GET /catalog", verifiedMW(http.HandlerFunc(catalogH.Page)))
+
 	mux.Handle("POST /photos", uploadRL.Middleware(verifiedMW(http.HandlerFunc(photoH.Upload))))
 	mux.Handle("GET /photos/{id}", verifiedMW(http.HandlerFunc(photoH.Serve)))
 	mux.Handle("DELETE /photos/{id}", verifiedMW(http.HandlerFunc(photoH.Delete)))
+
+	mux.Handle("GET /photos/{id}/designs", verifiedMW(http.HandlerFunc(designH.List)))
+	mux.Handle("POST /photos/{id}/designs", verifiedMW(http.HandlerFunc(designH.Create)))
+	mux.Handle("GET /designs/{id}", verifiedMW(http.HandlerFunc(designH.Editor)))
+	mux.Handle("PUT /designs/{id}", verifiedMW(http.HandlerFunc(designH.SavePlacements)))
+	mux.Handle("POST /designs/{id}/preview", verifiedMW(http.HandlerFunc(designH.Preview)))
+	mux.Handle("POST /designs/{id}/shopping-list", verifiedMW(http.HandlerFunc(designH.ShoppingList)))
 
 	// ── Global middleware chain ───────────────────────────────────────────────
 	// BodyLimit is innermost so it wraps r.Body before any handler reads it.

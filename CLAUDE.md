@@ -72,8 +72,9 @@ The HTTP layer depends on app-owned domain types; database row types stay in the
 
 | Package | Purpose |
 |---|---|
-| `internal/app/` | `AuthService`, `UserService`, `PhotoService` — auth flows, password reset, email verification, photo uploads |
+| `internal/app/` | `AuthService`, `UserService`, `PhotoService`, `DesignService` — account flows, photos and owner-scoped designs |
 | `internal/auth/` | JWT issue/validate, token hashing (SHA-256), refresh/reset/verification token generation |
+| `internal/catalog/` | Built-in light catalog: styles, colours, bulb sizes and strand lengths compiled into the app; read directly by the `/catalog` handler (no service, no DB) |
 | `internal/db/` | sqlc-generated repository code; never edit by hand — regenerate with `make sqlc-generate` |
 | `internal/email/` | `Mailer` interface + `SMTPMailer` impl + `NoopMailer` for tests; email templates |
 | `internal/http/` | Router wiring in `router.go`; handlers and middleware in sub-packages |
@@ -112,7 +113,13 @@ Users upload house photos on the dashboard (`POST /photos`, multipart field `pho
 - **Ownership**: every query is scoped by `user_id`; another user's photo returns 404, not 403. Responses are `Cache-Control: private`.
 - **Uploads stream** via `r.MultipartReader()` (no memory/temp-file buffering). `POST /photos` gets a larger body limit through `BodyLimitWithOverrides`, and the handler extends its read deadline past the server's 10s `ReadTimeout`.
 - **Account deletion** removes blobs after the cascade deletes rows; blob delete failures are logged, not fatal (orphaned blobs are harmless).
-- **CSP**: `hx-on` attributes need eval and are blocked; put JS behaviour in `web/static/js/app.js` (e.g. `data-reset-on-success`).
+- **CSP**: `hx-on` attributes and inline scripts are blocked; put JS behaviour in `web/static/js/app.js` (e.g. `data-reset-on-success`), or, for one page, in its own static file loaded with `<script src defer>` (the design editor's `design-editor.js`).
+
+### Designs
+
+From the gallery, a verified owner can list and create named designs at `GET` and `POST /photos/{id}/designs`, and open one on its photo at `GET /designs/{id}`, where `web/static/js/design-editor.js` lets them drag or click catalog lights onto the photo, move, stretch (by the end rings) and delete them, and Save (`PUT /designs/{id}`, 204). The server refuses an unknown catalog light or a coordinate outside 0..1 and stores coordinates rounded to four decimals. Foreign IDs return 404. Replaying the same create form opens the original design; a fresh form can create another. Deleting the photo or account cascades to its designs.
+
+Owners can draw one reference line and specify its real length in feet or metres. `POST /designs/{id}/preview` uses the same draft JSON as Save but writes nothing. Go calculates the run estimates. PUT saves calibration and placements atomically, with omitted calibration kept and explicit `null` clearing it.
 
 ### Rate limiting
 
@@ -127,6 +134,8 @@ pgxpool config: max 25 conns (`DB_MAX_CONNS`), min 5, max lifetime 1h, idle time
 ## Environment
 
 `make dev` needs no `.env` (see Dev stack above). For `make run`, prod, or host tooling, copy `.env.example` to `.env`. Required vars: `DATABASE_URL`, `JWT_SECRET` (≥32 bytes), `APP_BASE_URL`, and all `SMTP_*` vars. `APP_ENV=production` gates JSON logging, secure cookies, and suppresses debug error detail.
+
+Optional: `AMAZON_ASSOCIATE_TAG` (an Amazon Associates tag) is added as `tag=` to every "Find on Amazon" link in the design shopping list; unset, the links carry no tag. It is read with `os.Getenv`, so startup never fails on it.
 
 ## Tech constraints
 

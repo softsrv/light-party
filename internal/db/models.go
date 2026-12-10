@@ -11,6 +11,25 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+type Design struct {
+	ID            uuid.UUID          `json:"id"`
+	UserID        uuid.UUID          `json:"user_id"`
+	PhotoID       uuid.UUID          `json:"photo_id"`
+	Name          string             `json:"name"`
+	SubmissionKey uuid.UUID          `json:"submission_key"`
+	Placements    []byte             `json:"placements"`
+	CreatedAt     pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt     pgtype.Timestamptz `json:"updated_at"`
+	RefX1         pgtype.Float8      `json:"ref_x1"`
+	RefY1         pgtype.Float8      `json:"ref_y1"`
+	RefX2         pgtype.Float8      `json:"ref_x2"`
+	RefY2         pgtype.Float8      `json:"ref_y2"`
+	RefLength     pgtype.Float8      `json:"ref_length"`
+	RefUnit       pgtype.Text        `json:"ref_unit"`
+	PhotoW        pgtype.Int4        `json:"photo_w"`
+	PhotoH        pgtype.Int4        `json:"photo_h"`
+}
+
 type EmailVerificationCode struct {
 	ID        uuid.UUID          `json:"id"`
 	UserID    uuid.UUID          `json:"user_id"`
