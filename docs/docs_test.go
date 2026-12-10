@@ -3304,3 +3304,268 @@ func TestRoutes(t *testing.T) {
 		}
 	}
 }
+
+// ── Claims 3.6, 3.7: handler rows and the expired-token error row ───────────
+
+const handlersHeading = "Handler Responsibilities (internal/http/handlers/)"
+
+// tableCells splits one table row line into trimmed cells; ok is false for a
+// line that is not a row (no leading and trailing pipe) or is the separator.
+func tableCells(line string) ([]string, bool) {
+	l := strings.TrimSpace(line)
+	if len(l) < 2 || l[0] != '|' || l[len(l)-1] != '|' {
+		return nil, false
+	}
+	parts := strings.Split(l[1:len(l)-1], "|")
+	cells := make([]string, len(parts))
+	sep := true
+	for i, c := range parts {
+		cells[i] = strings.TrimSpace(c)
+		if strings.Trim(cells[i], "-: ") != "" {
+			sep = false
+		}
+	}
+	return cells, !sep
+}
+
+// tableRows returns, for each paragraph under nodes, its table rows tagged
+// with the nearest preceding heading of any level in nodes ("" before the
+// first). Only rendered paragraph text counts: comments, fences and headings
+// hold no rows.
+type tableRow struct {
+	cells   []string
+	heading string
+}
+
+func tableRows(nodes []ast.Node, src []byte) []tableRow {
+	var out []tableRow
+	heading := ""
+	for _, n := range nodes {
+		switch t := n.(type) {
+		case *ast.Heading:
+			heading = strings.TrimSpace(textOf(t, src))
+		case *ast.Paragraph:
+			for _, l := range paragraphLines(t, src) {
+				if cells, ok := tableCells(l); ok {
+					out = append(out, tableRow{cells: cells, heading: heading})
+				}
+			}
+		}
+	}
+	return out
+}
+
+func hasCell(cells []string, want string) bool {
+	for _, c := range cells {
+		if c == want {
+			return true
+		}
+	}
+	return false
+}
+
+// handlerDecls maps each handler name declared in a non-test file directly in
+// internal/http/handlers to the file it is declared in, by parsing the Go
+// source: methods by name, plain functions by name.
+func handlerDecls(fsys fs.FS) (map[string]string, error) {
+	files, err := goFiles(fsys, "internal/http/handlers", 0)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]string{}
+	for _, f := range files {
+		for _, d := range f.ast.Decls {
+			if fd, ok := d.(*goast.FuncDecl); ok && fd.Name.IsExported() {
+				out[fd.Name.Name] = path.Base(f.path)
+			}
+		}
+	}
+	return out, nil
+}
+
+// checkHandlerRows requires "## Handler Responsibilities" to hold, for every
+// route router.go registers with a handler (every route but "GET /" and
+// "GET /static/"), exactly one table row with a cell equal to its method and
+// a cell equal to its path; that row must sit under the "### handlers/<file>"
+// heading of the file declaring the handler, and its first cell must be the
+// handler's name in code, or the documented descriptive form "Handle"+name.
+func checkHandlerRows(doc string, fsys fs.FS) error {
+	facts, err := routerFacts(fsys)
+	if err != nil {
+		return err
+	}
+	decls, err := handlerDecls(fsys)
+	if err != nil {
+		return err
+	}
+	p := parse(doc)
+	body, err := section(blocks(p), p.src, 2, handlersHeading)
+	if err != nil {
+		return err
+	}
+	rows := tableRows(body, p.src)
+	for _, r := range facts {
+		if r.handler == "" {
+			if r.pattern == "GET /" || r.pattern == "GET /static/" {
+				continue
+			}
+			return fmt.Errorf("route %q has no handler the check can name", r.pattern)
+		}
+		var hit []tableRow
+		for _, row := range rows {
+			if hasCell(row.cells, r.method) && hasCell(row.cells, r.path) {
+				hit = append(hit, row)
+			}
+		}
+		if len(hit) != 1 {
+			return fmt.Errorf("route %q has %d Handler Responsibilities rows; want exactly one", r.pattern, len(hit))
+		}
+		file, ok := decls[r.handler]
+		if !ok {
+			return fmt.Errorf("route %q: handler %s is not declared in internal/http/handlers", r.pattern, r.handler)
+		}
+		if want := "handlers/" + file; hit[0].heading != want {
+			return fmt.Errorf("route %q is under %q; its handler %s is declared in %s", r.pattern, hit[0].heading, r.handler, want)
+		}
+		first := strings.Trim(hit[0].cells[0], "` ")
+		if first != r.handler && first != "Handle"+r.handler {
+			return fmt.Errorf("route %q: row names handler %q; code names %q", r.pattern, first, r.handler)
+		}
+	}
+	return nil
+}
+
+var (
+	expiredTriggerRe  = regexp.MustCompile(`(^|[^A-Za-z0-9-])HX-Trigger: token-expired($|[^A-Za-z0-9-])`)
+	expiredRedirectRe = regexp.MustCompile(`(^|[^A-Za-z0-9-])HX-Redirect: /login($|[^A-Za-z0-9/_-])`)
+)
+
+// checkErrorRow requires the "### Error Responses" table to have exactly one
+// row whose first cell is "Auth failure (expired token)", with status 401,
+// and that row's own text to state both HX-Trigger: token-expired and
+// HX-Redirect: /login.
+func checkErrorRow(doc string) error {
+	p := parse(doc)
+	body, err := section(blocks(p), p.src, 3, "Error Responses")
+	if err != nil {
+		return err
+	}
+	var hit []tableRow
+	for _, row := range tableRows(body, p.src) {
+		if row.cells[0] == "Auth failure (expired token)" {
+			hit = append(hit, row)
+		}
+	}
+	if len(hit) != 1 {
+		return fmt.Errorf("Error Responses has %d expired-token rows; want exactly one", len(hit))
+	}
+	cells := hit[0].cells
+	if len(cells) < 3 || cells[1] != "401" {
+		return fmt.Errorf("expired-token row does not have status 401: %q", strings.Join(cells, " | "))
+	}
+	text := strings.Join(cells[2:], " | ")
+	if !expiredTriggerRe.MatchString(text) {
+		return fmt.Errorf("expired-token row does not state HX-Trigger: token-expired: %q", text)
+	}
+	if !expiredRedirectRe.MatchString(text) {
+		return fmt.Errorf("expired-token row does not state HX-Redirect: /login: %q", text)
+	}
+	return nil
+}
+
+func TestHandlerRows(t *testing.T) {
+	t.Parallel()
+
+	root := os.DirFS("..")
+	real := readRepo(t, "docs/04-http-layer.md")
+	if err := checkHandlerRows(real, root); err != nil {
+		t.Fatalf("docs/04-http-layer.md: %v", err)
+	}
+	for name, doc := range map[string]string{
+		"profile row removed":                    revert(t, real, "| `ProfilePage` | GET | `/profile` | Render the profile page |\n", ""),
+		"upload row removed":                     revert(t, real, "| `Upload` | POST | `/photos` |", "| `Upload` | POST | `/photoz` |"),
+		"delete photo method wrong":              revert(t, real, "| `Delete` | DELETE | `/photos/{id}` |", "| `Delete` | GET | `/photos/{id}` |"),
+		"verify page path only as a longer path": revert(t, real, "| `HandleVerifyEmailPage` | GET | `/verify-email` |", "| `HandleVerifyEmailPage` | GET | `/verify-email/x` |"),
+		"verify link row loses its path":         revert(t, real, "| `HandleVerifyEmail` | GET | `/auth/verify-email` |", "| `HandleVerifyEmail` | GET | `/verify-email` |"),
+		"row under the wrong file heading":       revert(t, real, "### `handlers/photos.go`", "### `handlers/other.go`"),
+		"handler name wrong":                     revert(t, real, "| `ChangePassword` | POST |", "| `ChangePw` | POST |"),
+		"handlers section in a comment":          "# H\n\n## Handler Responsibilities (`internal/http/handlers/`)\n\n<!--\n" + real + "-->\n",
+		"heading missing":                        "# H\n\nText.\n",
+	} {
+		if err := checkHandlerRows(doc, root); err == nil {
+			t.Errorf("%s: check passed, want failure", name)
+		}
+	}
+	// Rows that sit in a fence, a comment or a heading do not count.
+	row := "| `ProfilePage` | GET | `/profile` | Render the profile page |\n"
+	removed := revert(t, real, row, "")
+	for name, doc := range map[string]string{
+		"row only in a fence":      revert(t, removed, "### `handlers/photos.go`", "```\n"+row+"```\n\n### `handlers/photos.go`"),
+		"row only in a comment":    revert(t, removed, "### `handlers/photos.go`", "<!--\n"+row+"-->\n\n### `handlers/photos.go`"),
+		"row only in a heading":    revert(t, removed, "### `handlers/photos.go`", "### GET /profile\n\n### `handlers/photos.go`"),
+		"row in the wrong section": removed + "\n## Elsewhere\n\n" + row,
+	} {
+		if err := checkHandlerRows(doc, root); err == nil {
+			t.Errorf("%s: check passed, want failure", name)
+		}
+	}
+	// A handler added to router.go without a row fails.
+	src, err := os.ReadFile("../internal/http/router.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gomod, _ := os.ReadFile("../go.mod")
+	files := fstest.MapFS{"go.mod": {Data: gomod}}
+	s := strings.Replace(string(src), `mux.HandleFunc("GET /health", handlers.HandleLiveness)`, `mux.HandleFunc("GET /health", handlers.HandleLiveness); mux.Handle("GET /new", verifiedMW(http.HandlerFunc(photoH.Dashboard)))`, 1)
+	files["internal/http/router.go"] = &fstest.MapFile{Data: []byte(s)}
+	for _, rel := range []string{"internal/http/handlers/photos.go", "internal/http/handlers/profile.go", "internal/http/handlers/auth.go", "internal/http/handlers/sessions.go", "internal/http/handlers/health.go"} {
+		b, err := os.ReadFile(filepath.Join("..", rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		files[rel] = &fstest.MapFile{Data: b}
+	}
+	if err := checkHandlerRows(real, files); err == nil {
+		t.Error("new route without a handler row: check passed, want failure")
+	}
+}
+
+func TestErrorRow(t *testing.T) {
+	t.Parallel()
+
+	real := readRepo(t, "docs/04-http-layer.md")
+	if err := checkErrorRow(real); err != nil {
+		t.Fatalf("docs/04-http-layer.md: %v", err)
+	}
+	const row = "| Auth failure (expired token) | 401 | `HX-Trigger: token-expired` and `HX-Redirect: /login` (HTMX request); `303` to `/login` otherwise |"
+	if strings.Count(real, row) != 1 {
+		t.Fatalf("expired-token row not found verbatim")
+	}
+	doc := func(r string) string {
+		return strings.Replace(real, row, r, 1)
+	}
+	for name, d := range map[string]string{
+		"redirect dropped from the row": doc("| Auth failure (expired token) | 401 | `HX-Trigger: token-expired` (HTMX request) |"),
+		"redirect only in the next row": doc("| Auth failure (expired token) | 401 | `HX-Trigger: token-expired` |"),
+		"trigger dropped from the row":  doc("| Auth failure (expired token) | 401 | `HX-Redirect: /login` |"),
+		"redirect to another path":      doc("| Auth failure (expired token) | 401 | `HX-Trigger: token-expired` and `HX-Redirect: /logins` |"),
+		"trigger of another event":      doc("| Auth failure (expired token) | 401 | `HX-Trigger: token-expired-x` and `HX-Redirect: /login` |"),
+		"wrong status":                  doc("| Auth failure (expired token) | 403 | `HX-Trigger: token-expired` and `HX-Redirect: /login` |"),
+		"row removed":                   doc(""),
+		"row twice":                     doc(row + "\n" + row),
+		"row only in a comment":         doc("<!-- " + row + " -->"),
+		"row in a fence":                doc("\n```\n" + row + "\n```\n"),
+	} {
+		if err := checkErrorRow(d); err == nil {
+			t.Errorf("%s: check passed, want failure", name)
+		}
+	}
+	// Both headers in another row, not the expired-token one.
+	if err := checkErrorRow(doc("| Auth failure (expired token) | 401 | `HX-Trigger: token-expired` |\n| Other | 401 | `HX-Redirect: /login` |")); err == nil {
+		t.Error("redirect in another row: check passed, want failure")
+	}
+	// A heading naming the row does not count.
+	if err := checkErrorRow(doc("### Auth failure (expired token) 401 HX-Trigger: token-expired HX-Redirect: /login")); err == nil {
+		t.Error("row only in a heading: check passed, want failure")
+	}
+}
