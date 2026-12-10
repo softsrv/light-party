@@ -328,8 +328,11 @@ func TestIntegration_DesignFlow(t *testing.T) {
 	}
 	photoPath := "/photos/" + photo.ID.String()
 	listPath := photoPath + "/designs"
-	requireDesignResponse(t, designRequest(router, http.MethodGet, "/dashboard", token, ""), http.StatusOK,
-		`href="`+listPath+`"`, "Manage designs")
+	dashboard := requireDesignResponse(t, designRequest(router, http.MethodGet, "/dashboard", token, ""), http.StatusOK,
+		`href="`+listPath+`"`, "Manage designs", "Upload a photo of the outside of your house to plan your holiday lights.")
+	if strings.Contains(dashboard, "inside or out") {
+		t.Fatal("dashboard still suggests decorating inside")
+	}
 
 	getList := func(text ...string) string {
 		t.Helper()
