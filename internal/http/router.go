@@ -19,6 +19,7 @@ type RouterConfig struct {
 	AuthSvc           *app.AuthService
 	UserSvc           *app.UserService
 	PhotoSvc          *app.PhotoService
+	DesignSvc         *app.DesignService
 	Renderer          *handlers.TemplateRenderer
 	JWTSecret         string
 	Secure            bool // true in production
@@ -36,6 +37,7 @@ func NewRouter(ctx context.Context, cfg RouterConfig) http.Handler {
 	sessH := handlers.NewSessionHandler(cfg.UserSvc, cfg.Renderer, cfg.Secure)
 	profileH := handlers.NewProfileHandler(cfg.AuthSvc, cfg.UserSvc, cfg.Renderer, cfg.Secure)
 	photoH := handlers.NewPhotoHandler(cfg.PhotoSvc, cfg.Renderer)
+	designH := handlers.NewDesignHandler(cfg.DesignSvc, cfg.Renderer)
 	catalogH := handlers.NewCatalogHandler(cfg.Renderer)
 
 	// ── Rate limiters ─────────────────────────────────────────────────────────
@@ -105,6 +107,11 @@ func NewRouter(ctx context.Context, cfg RouterConfig) http.Handler {
 	mux.Handle("POST /photos", uploadRL.Middleware(verifiedMW(http.HandlerFunc(photoH.Upload))))
 	mux.Handle("GET /photos/{id}", verifiedMW(http.HandlerFunc(photoH.Serve)))
 	mux.Handle("DELETE /photos/{id}", verifiedMW(http.HandlerFunc(photoH.Delete)))
+
+	mux.Handle("GET /photos/{id}/designs", verifiedMW(http.HandlerFunc(designH.List)))
+	mux.Handle("POST /photos/{id}/designs", verifiedMW(http.HandlerFunc(designH.Create)))
+	mux.Handle("GET /designs/{id}", verifiedMW(http.HandlerFunc(designH.Editor)))
+	mux.Handle("PUT /designs/{id}", verifiedMW(http.HandlerFunc(designH.SavePlacements)))
 
 	// ── Global middleware chain ───────────────────────────────────────────────
 	// BodyLimit is innermost so it wraps r.Body before any handler reads it.

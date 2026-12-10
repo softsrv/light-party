@@ -49,7 +49,9 @@ Cross-cutting concerns (auth, logging, security headers, body-size limit, rate l
 ├── internal/
 │   ├── app/                     # Service layer — business logic and orchestration
 │   │   ├── auth_service.go      # Login, logout, token issue/refresh, password reset
-│   │   └── user_service.go      # User registration, profile, verification
+│   │   ├── user_service.go      # User registration, profile, verification
+│   │   ├── photo_service.go     # Photo upload, serving and deletion
+│   │   └── design_service.go    # Owner-scoped named design creation and lookup
 │   │
 │   ├── auth/                    # Auth primitives — JWT, token hashing
 │   │   ├── jwt.go               # Issue and validate access tokens
@@ -84,6 +86,8 @@ Cross-cutting concerns (auth, logging, security headers, body-size limit, rate l
 │       ├── handlers/
 │       │   ├── auth.go          # Login, register, logout, refresh, reset handlers
 │       │   ├── sessions.go      # Session list and revocation handlers
+│       │   ├── photos.go        # Photo gallery, upload, serving and deletion
+│       │   ├── designs.go       # List, create, reopen and save named designs
 │       │   ├── catalog.go       # /catalog page: lists internal/catalog
 │       │   └── health.go        # /health (liveness), /ready (readiness) endpoints
 │       │
@@ -92,6 +96,10 @@ Cross-cutting concerns (auth, logging, security headers, body-size limit, rate l
 ├── web/
 │   ├── templates/               # html/template files
 │   │   ├── base.html            # Root layout (nav, theme, JS includes)
+│   │   ├── dashboard.html       # House photo gallery
+│   │   ├── designs/
+│   │   │   ├── list.html        # Designs for a photo and the create form
+│   │   │   └── editor.html      # Saved design name and its photo
 │   │   ├── auth/
 │   │   │   ├── login.html
 │   │   │   ├── register.html
@@ -118,7 +126,9 @@ Cross-cutting concerns (auth, logging, security headers, body-size limit, rate l
 │   │   ├── users.sql
 │   │   ├── refresh_tokens.sql
 │   │   ├── password_reset_tokens.sql
-│   │   └── email_verification_codes.sql
+│   │   ├── email_verification_codes.sql
+│   │   ├── photos.sql
+│   │   └── designs.sql
 │   └── sqlc.yaml                # sqlc configuration
 │
 ├── Dockerfile

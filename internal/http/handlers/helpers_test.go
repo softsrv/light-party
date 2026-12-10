@@ -39,6 +39,12 @@ var testTemplateFS = fstest.MapFS{
 	"templates/auth/verify-email.html": &fstest.MapFile{Data: []byte(
 		`{{define "content"}}verify{{end}}`,
 	)},
+	"templates/designs/list.html": &fstest.MapFile{Data: []byte(
+		`{{define "content"}}designs:{{len .Designs}} key:{{.SubmissionKey}} error:{{.Error}}{{end}}`,
+	)},
+	"templates/designs/editor.html": &fstest.MapFile{Data: []byte(
+		`{{define "content"}}design:{{.Design.Name}}{{end}}`,
+	)},
 }
 
 // newTestRenderer builds a TemplateRenderer over testTemplateFS the same way

@@ -70,8 +70,16 @@ Protected routes (auth middleware applied):
   GET  /auth/sessions             → list active sessions for current user
   DELETE /auth/sessions/{id}      → revoke a specific session
 
-  GET  /dashboard                 → main authenticated view (placeholder)
-  GET  /catalog                   → built-in light catalog page (verified users only; reads internal/catalog)
+Verified account required:
+  GET  /dashboard                 → house photo gallery
+  GET  /catalog                   → built-in light catalog page (reads internal/catalog)
+  POST /photos                    → upload a photo
+  GET  /photos/{id}               → serve an owned photo
+  DELETE /photos/{id}             → delete an owned photo and its designs
+  GET  /photos/{id}/designs       → list designs for an owned photo
+  POST /photos/{id}/designs       → create a named design; 303 to its editor
+  GET  /designs/{id}              → reopen an owned design and its saved layout
+  PUT  /designs/{id}              → replace an owned design's light placements
 ```
 
 ---
@@ -115,6 +123,36 @@ Handlers are intentionally thin. Each handler:
 |---|---|---|---|
 | `HandleListSessions` | GET | `/auth/sessions` | Render session list for current user |
 | `HandleRevokeSession` | DELETE | `/auth/sessions/{id}` | Revoke session; return updated list fragment |
+
+### `handlers/photos.go`
+
+| Handler | Method | Path | Description |
+|---|---|---|---|
+| `Dashboard` | GET | `/dashboard` | Render the current user's photo gallery |
+| `Upload` | POST | `/photos` | Upload a photo and update the gallery |
+| `Serve` | GET | `/photos/{id}` | Stream one of the current user's photos |
+| `Delete` | DELETE | `/photos/{id}` | Delete the photo and cascade to its designs |
+
+### `handlers/designs.go`
+
+| Handler | Method | Path | Description |
+|---|---|---|---|
+| `List` | GET | `/photos/{id}/designs` | List this photo's designs and render a create form with a fresh submission key; sent with `Cache-Control: no-store` so Back reloads a fresh form |
+| `Create` | POST | `/photos/{id}/designs` | Accept URL-encoded `name` and `submission_key`; redirect with 303 to the new design, or to the original on a replay of the same key and name. A spent key with a different name gets 409 and the list re-rendered with an "already used" message and a fresh form |
+| `Editor` | GET | `/designs/{id}` | Render the design name and a read-only overlay of saved placements on the uncropped photo |
+| `SavePlacements` | PUT | `/designs/{id}` | Replace the full layout; return 204 on success |
+
+Malformed route UUIDs and missing or foreign resources return 404. A rejected create form returns an explicit 400 (invalid input) or 413 (body exceeds 1 MiB).
+
+For the layout PUT, send `Content-Type: application/json` and a single JSON object:
+
+```json
+{"placements":[{"light_id":"roofline","x1":0,"y1":0.25,"x2":1,"y2":0.25}]}
+```
+
+All fields are required. `light_id` is an opaque, nonblank UTF-8 string of at most 128 bytes with no NUL. Coordinates are finite numbers between 0 and 1 inclusive, measured from the top-left of the full photo. Coincident endpoints render as a dot. The array is ordered and may contain up to 256 placements; `{"placements":[]}` clears it. The request cap is 1 MiB inclusive.
+
+This JSON route returns explanatory plain-text errors, not HTMX fragments: 400 for malformed JSON or invalid placements, 413 for an oversized JSON body, 415 for a non-JSON media type, and a generic 500 for an unexpected update error. Non-HTMX requests without a signed-in, verified account receive the usual 303 redirects to `/login` or `/verify-email`.
 
 ### `handlers/health.go`
 
@@ -170,7 +208,11 @@ PhotoService
   Open(ctx, userID, photoID) → (Photo, reader, error)
 ```
 
-Services receive repository dependencies via constructor injection and map database rows to `app.User`, `app.Session`, and `app.Photo` before returning them to the HTTP layer. Middleware uses `UserService.GetByID` for authenticated requests. The `RevokeSession` boolean tells the handler whether to clear the auth cookies; the token hash stays inside the service. Services never accept raw `http.Request` objects.
+### `DesignService`
+
+`List(ctx, userID, photoID)`, `Create(ctx, userID, photoID, submissionKey, name)`, `Get(ctx, userID, designID)`, and `SavePlacements(ctx, userID, designID, layout)` scope each operation to the current user. Create trims and validates the name (at most 100 Unicode code points) and returns the original design on a replay of the same form (same key and name); a spent key with a different name returns `ErrDesignSubmissionReused` and creates nothing. Save validates the complete layout before issuing a single owner-scoped update with a database deadline; it does not retry on failure.
+
+Services receive repository dependencies via constructor injection. They map database rows to app-owned types such as `app.User`, `app.Session`, `app.Photo`, and `app.Design` before returning them to the HTTP layer. Middleware uses `UserService.GetByID` for authenticated requests. The `RevokeSession` boolean tells the handler whether to clear the auth cookies; the token hash stays inside the service. Services never accept raw `http.Request` objects.
 
 ---
 
@@ -191,7 +233,7 @@ The app is server-rendered first. HTMX is used for partial swaps and form submis
 
 | Scenario | Status | Response |
 |---|---|---|
-| Validation failure | 422 | HTML fragment with error messages; swapped into form |
+| HTMX form validation failure | 422 | HTML fragment with error messages; swapped into form (the JSON layout PUT is not an HTMX form) |
 | Auth failure (expired token) | 401 | `HX-Trigger: token-expired` header |
 | Auth failure (no token) | 401 | `HX-Redirect: /login` |
 | Rate limited | 429 | `Retry-After` header + error fragment |
@@ -231,6 +273,9 @@ web/templates/
     forgot-password.html      — forgot-password form
     reset-password.html       — reset form + token hidden field
     verify-email.html         — "check your email" / verification status page
+  designs/
+    list.html                 — designs for one photo and the create form
+    editor.html               — saved design name and its photo
   partials/
     error.html                — inline error message fragment (for HTMX swaps)
     flash.html                — success/info flash message fragment
