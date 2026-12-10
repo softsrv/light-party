@@ -100,6 +100,32 @@ func TestDomainModelTemplates(t *testing.T) {
 				}
 			}
 		})
+		t.Run("sessions and account deletion", func(t *testing.T) {
+			var loaders []string
+			for _, tag := range authTags(main, "div") {
+				if authAttrs(tag)["hx-get"] == "/auth/sessions" {
+					loaders = append(loaders, tag)
+				}
+			}
+			if len(loaders) != 1 {
+				t.Fatalf("got %d sessions loaders, want 1", len(loaders))
+			}
+			assertBrowseAttrs(t, loaders[0], "div", map[string]string{
+				"hx-get": "/auth/sessions", "hx-trigger": "load", "hx-target": "this", "hx-swap": "innerHTML",
+			})
+			forms := regexp.MustCompile(`(?s)<form\b[^>]*>.*?</form>`).FindAllString(main, -1)
+			if len(forms) != 2 {
+				t.Fatalf("got %d profile forms, want 2", len(forms))
+			}
+			assertBrowseAttrs(t, forms[1], "form", map[string]string{
+				"hx-post": "/profile/delete", "hx-target": "#delete-result", "hx-swap": "innerHTML",
+				"hx-confirm": "Are you sure you want to permanently delete your account? This cannot be undone.",
+			})
+			button := shellElement(t, forms[1], "button")
+			assertBrowseAttrs(t, button, "button", map[string]string{"type": "submit"})
+			assertContains(t, button, `>Delete Account</button>`)
+			assertContains(t, main, `<div id="delete-result"`)
+		})
 	})
 	t.Run("dashboard", func(t *testing.T) {
 		output := renderPage(t, renderer, "dashboard.html", map[string]any{"User": user, "MaxMB": int64(17), "Photos": []app.Photo{}})
