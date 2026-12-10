@@ -8,30 +8,50 @@ The Dockerfile uses two stages to produce a minimal, secure runtime image.
 
 ```
 Stage 1: builder
-  Base:    golang:1.27-alpine
-  Purpose: compile the Go binary with all dependencies
+  Base:    golang:1.27.5-alpine (pinned by digest; matches the go.mod toolchain)
+  Purpose: generate the CSS with Tailwind, then compile the Go binary
   Steps:
     - Copy go.mod / go.sum; download modules (layer cache)
+    - Download the Tailwind standalone CLI; build web/static/css/dist/app.css
     - Copy source; run `go build -ldflags="-s -w" -o /build/bin/app ./cmd/app`
     - Strip debug symbols (-s -w) to reduce binary size
 
 Stage 2: runtime
-  Base:    gcr.io/distroless/static:latest  (or alpine:latest)
+  Base:    gcr.io/distroless/static-debian13:nonroot (pinned by digest)
   Purpose: minimal attack surface — no shell, no package manager
   Steps:
-    - Create non-root user (UID 1000, GID 1000)
+    - Run as 65532:65532 (the distroless nonroot user)
     - Copy compiled binary from builder stage (`/build/bin/app` → `/app/app`)
-    - Copy web/templates and web/static (if not embedded in binary)
-    - Set USER 1000
+    - Copy web/templates and web/static
+    - Copy the empty photo storage dir (data/photos)
     - EXPOSE 8080
     - ENTRYPOINT ["./app"]   (WORKDIR /app)
 ```
 
+- **Builder:** `Dockerfile` pins the Alpine Go image by tag and digest. Its
+  Go patch matches the `toolchain` directive in `go.mod`, which CI also uses.
+  The builder generates CSS with Tailwind and then compiles the Go binary.
+- **Runtime:** `Dockerfile` pins a Debian-versioned Distroless nonroot image by
+  digest. It ships the compiled binary and web assets and runs as `65532:65532`.
+
+`make daisyui-install` checks both standalone bundles against the release and
+SHA-256 hashes in the Makefile before replacing either installed bundle.
+`make prod`, `make docker-build`, `make dev` and `make dev-up` first verify both
+local bundles and fetch them again if either is missing or stale, so an image
+built through `make` never copies an unverified bundle. A raw `docker build`
+skips this check; run `make daisyui-install` first.
+These targets require `curl` for downloads and GNU `sha256sum` for verification.
+
+`compose.dev.yaml` owns the Postgres image reference; CI uses the same tag and
+digest. Compose also pins smtp4dev. CI jobs request the Ubuntu 24.04 runner
+family, not a specific revision of GitHub's hosted image. The Alpine base
+digest does not pin packages fetched by `apk add`.
+
 **Security properties:**
 - No secrets baked into layers — all config comes from env vars at runtime
-- Non-root execution (UID 1000)
-- Distroless base has no shell → no exec attacks if container is compromised
-- Build artifacts stay in the builder stage; runtime image contains only the binary
+- Non-root execution (UID 65532)
+- Distroless base has no shell or package manager
+- The Go toolchain and build tools stay in the builder stage
 
 ### `.dockerignore`
 
@@ -44,6 +64,7 @@ bin/
 tmp/
 node_modules/
 web/static/css/dist/    # Tailwind output (rebuilt in Docker build)
+web/static/css/.daisyui.* # Temporary DaisyUI downloads
 ```
 
 ---

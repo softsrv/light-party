@@ -5,7 +5,6 @@ MODULE           := github.com/softsrv/light-party
 # Dev stack (postgres + smtp4dev + hot-reloading app), see compose.dev.yaml
 DEV_COMPOSE      := docker compose -f compose.dev.yaml
 DEV_EXEC         := $(DEV_COMPOSE) exec app
-DAISYUI          := web/static/css/daisyui.mjs
 
 # Load .env if present (for local dev convenience)
 -include .env
@@ -21,11 +20,11 @@ export
 
 # Start everything in containers and follow the logs (Ctrl-C stops the stack):
 # postgres, smtp4dev, and the app (migrate up → Tailwind watch + air hot reload).
-dev: $(DAISYUI)
+dev: daisyui-ensure
 	$(DEV_COMPOSE) up --build
 
 # Same as dev, but detached.
-dev-up: $(DAISYUI)
+dev-up: daisyui-ensure
 	$(DEV_COMPOSE) up --build -d
 	@echo "App: http://localhost:$(or $(PORT),8080)   Mail UI: http://localhost:$(or $(DEV_SMTP_WEB_PORT),5000)"
 
@@ -42,8 +41,10 @@ dev-shell:
 dev-reset:
 	$(DEV_COMPOSE) down -v
 
-$(DAISYUI):
-	$(MAKE) daisyui-install
+.PHONY: daisyui-ensure
+daisyui-ensure:
+	@command -v sha256sum >/dev/null || { echo 'DaisyUI requires sha256sum (GNU coreutils).' >&2; exit 1; }
+	@(cd web/static/css && $(DAISYUI_CHECKSUMS) | sha256sum -c --strict) >/dev/null 2>&1 || $(MAKE) daisyui-install
 
 run:
 	go run ./cmd/app
@@ -71,14 +72,28 @@ lint:
 
 ## ── CSS ──────────────────────────────────────────────────────────────────────
 
-# Download DaisyUI .mjs bundles next to app.css so the @plugin directive
-# can resolve them. Re-run this whenever you upgrade DaisyUI.
+DAISYUI_VERSION      := v5.8.3
+DAISYUI_SHA256       := b1e758e7a719ca213ec51b2ebcc58678dd5b79a845b2853cb8a7426b53680762
+DAISYUI_THEME_SHA256 := e3dc6a029c5e98dadb1eb108aa7559dfc6dbe35b0334677093ce044f93e3197c
+
+# Use the same checksum list for cached and staged bundles.
+DAISYUI_CHECKSUMS = printf '%s  %s\n' '$(DAISYUI_SHA256)' daisyui.mjs '$(DAISYUI_THEME_SHA256)' daisyui-theme.mjs
+
+# Download next to app.css, but publish only after both bundles verify.
 daisyui-install:
-	curl -sLo web/static/css/daisyui.mjs \
-	  https://github.com/saadeghi/daisyui/releases/latest/download/daisyui.mjs
-	curl -sLo web/static/css/daisyui-theme.mjs \
-	  https://github.com/saadeghi/daisyui/releases/latest/download/daisyui-theme.mjs
-	@echo "DaisyUI bundles downloaded to web/static/css/"
+	@set -eu; \
+	  stage=$$(mktemp -d web/static/css/.daisyui.XXXXXXXX); \
+	  trap 'rm -rf "$$stage"' EXIT; \
+	  trap 'exit 1' HUP INT TERM; \
+	  curl -fsSL --connect-timeout 10 --max-time 120 \
+	    -o "$$stage/daisyui.mjs" \
+	    "https://github.com/saadeghi/daisyui/releases/download/$(DAISYUI_VERSION)/daisyui.mjs"; \
+	  curl -fsSL --connect-timeout 10 --max-time 120 \
+	    -o "$$stage/daisyui-theme.mjs" \
+	    "https://github.com/saadeghi/daisyui/releases/download/$(DAISYUI_VERSION)/daisyui-theme.mjs"; \
+	  (cd "$$stage" && $(DAISYUI_CHECKSUMS) | sha256sum -c --strict); \
+	  mv -f "$$stage/daisyui.mjs" "$$stage/daisyui-theme.mjs" web/static/css/; \
+	  echo "Verified DaisyUI $(DAISYUI_VERSION) bundles installed in web/static/css/"
 
 tailwind:
 	tailwindcss -i ./web/static/css/app.css -o ./web/static/css/dist/app.css --minify
@@ -105,7 +120,8 @@ sqlc-generate:
 
 ## ── Docker ───────────────────────────────────────────────────────────────────
 
-docker-build:
+# Image builds COPY the gitignored DaisyUI bundles, so verify them first.
+docker-build: daisyui-ensure
 	docker build -t $(APP_NAME):dev .
 
 docker-run:
@@ -116,7 +132,7 @@ docker-run:
 	  -v $(APP_NAME)-photos:/app/data/photos \
 	  $(APP_NAME):dev
 
-prod:
+prod: daisyui-ensure
 	docker build -t $(APP_NAME):prod --build-arg APP_ENV=production .
 
 ## ── Clean ────────────────────────────────────────────────────────────────────

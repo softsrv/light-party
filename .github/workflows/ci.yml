@@ -12,9 +12,13 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# setup-go uses the toolchain directive in go.mod. Do not auto-switch after setup.
+env:
+  GOTOOLCHAIN: local
+
 jobs:
   lint:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -25,10 +29,11 @@ jobs:
           version: v2.15.0
 
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     services:
       postgres:
-        image: postgres:17-alpine
+        # Keep this image in sync with compose.dev.yaml.
+        image: postgres:17.10-alpine@sha256:742f40ea20b9ff2ff31db5458d127452988a2164df9e17441e191f3b72252193
         env:
           POSTGRES_USER: lightparty
           POSTGRES_PASSWORD: lightparty
@@ -60,11 +65,41 @@ jobs:
         run: go test -race -count=1 -tags integration ./...
 
   docker:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - name: Fetch DaisyUI bundles
+      - name: Fetch and verify DaisyUI bundles
         run: make daisyui-install
+      - name: Check failed DaisyUI installs preserve both bundles
+        shell: bash
+        env:
+          LC_ALL: C
+        run: |
+          bundles=(web/static/css/daisyui.mjs web/static/css/daisyui-theme.mjs)
+          snapshot() {
+            sha256sum "${bundles[@]}" || return 1
+            # Detect premature publication even when the replacement has identical bytes.
+            stat -c '%i %y %n' "${bundles[@]}"
+          }
+          installed=$(snapshot)
+
+          expect_install_failure() {
+            local expected=$1 output
+            shift
+            if output=$(make --silent daisyui-install "$@" 2>&1); then
+              printf '%s\n' "$output" 'DaisyUI install unexpectedly succeeded' >&2
+              return 1
+            fi
+            printf '%s\n' "$output"
+            grep -Eq "$expected" <<< "$output"
+            if [[ $(snapshot) != "$installed" ]]; then
+              echo 'Failed DaisyUI install changed the installed bundles' >&2
+              return 1
+            fi
+          }
+
+          expect_install_failure '^curl: \(22\) The requested URL returned error: 404$' DAISYUI_VERSION=v0.0.0-no-such-release
+          expect_install_failure '^daisyui-theme\.mjs: FAILED$' DAISYUI_THEME_SHA256="$(printf '%064d' 0)"
       - name: Build production image
         run: docker build -t light-party:ci .
       - name: Build dev image
