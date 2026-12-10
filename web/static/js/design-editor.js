@@ -51,10 +51,41 @@
     hexByLight[item.getAttribute('data-light-id')] = item.getAttribute('data-hex');
   });
 
-  // Mark geometry, mirrored by placementMark and designs/editor.html: a run
-  // (a line, or a dot for a single point), a ring handle at each end and a
-  // delete control DELETE_OFFSET px from end 2, on the side away from end 1.
-  var DELETE_OFFSET = 18;
+  // Mark geometry is the server's (data-mark-geometry, from markGeometry in
+  // designs.go, the same value the template drew its marks with); there is no
+  // copy of it here. Each mark is a run (a line, or a dot for a single point),
+  // a ring handle at each end and a delete control delete_offset px from end
+  // 2, on the side away from end 1. A page without a valid geometry leaves
+  // Save off and says so.
+  var geom = readGeometry(root.getAttribute('data-mark-geometry'));
+  if (!geom) {
+    saveButton.disabled = true;
+    showStatus('Could not read the editor layout sizes. Reload the page.', false);
+    return;
+  }
+
+  function readGeometry(text) {
+    var g;
+    try { g = JSON.parse(text || ''); } catch (_) { return null; }
+    if (!g || typeof g !== 'object') return null;
+    var sizes = ['dot_r', 'run_stroke', 'ring_r', 'ring_stroke', 'control_r', 'delete_offset'];
+    for (var n = 0; n < sizes.length; n++) {
+      if (!(typeof g[sizes[n]] === 'number' && g[sizes[n]] > 0 && isFinite(g[sizes[n]]))) return null;
+    }
+    if (Math.abs(g.delete_tie_x) !== 1 || Math.abs(g.delete_tie_y) !== 1) return null;
+    return g;
+  }
+
+  // awaySide mirrors awaySide in designs.go: +1 when b is past a, -1 when
+  // before, the server's tie side when equal.
+  function awaySide(a, b, tie) { return b > a ? 1 : b < a ? -1 : tie; }
+
+  function deleteOffset(p) {
+    return {
+      dx: awaySide(p.x1, p.x2, geom.delete_tie_x) * geom.delete_offset,
+      dy: awaySide(p.y1, p.y2, geom.delete_tie_y) * geom.delete_offset
+    };
+  }
 
   function svgEl(name, attrs) {
     var el = document.createElementNS(SVG_NS, name);
@@ -64,6 +95,8 @@
 
   function pct(f) { return f * 100 + '%'; }
 
+  function isDot(p) { return p.x1 === p.x2 && p.y1 === p.y2; }
+
   function colourise(el, p) {
     if (hexByLight[p.light_id]) el.style.color = hexByLight[p.light_id];
     return el;
@@ -72,10 +105,10 @@
   // buildRun draws one placement's run. Only runs carry data-placement, which
   // is what the saved-layout readback counts.
   function buildRun(p, i) {
-    var isDot = p.x1 === p.x2 && p.y1 === p.y2;
-    var attrs = isDot
-      ? { 'data-placement': '', cx: pct(p.x1), cy: pct(p.y1), r: '3', fill: 'currentColor', 'pointer-events': 'all' }
-      : { 'data-placement': '', x1: pct(p.x1), y1: pct(p.y1), x2: pct(p.x2), y2: pct(p.y2), stroke: 'currentColor', 'stroke-width': '4', 'stroke-linecap': 'round', 'pointer-events': 'stroke' };
+    var dot = isDot(p);
+    var attrs = dot
+      ? { 'data-placement': '', cx: pct(p.x1), cy: pct(p.y1), r: String(geom.dot_r), fill: 'currentColor', 'pointer-events': 'all' }
+      : { 'data-placement': '', x1: pct(p.x1), y1: pct(p.y1), x2: pct(p.x2), y2: pct(p.y2), stroke: 'currentColor', 'stroke-width': String(geom.run_stroke), 'stroke-linecap': 'round', 'pointer-events': 'stroke' };
     attrs['class'] = 'text-primary cursor-move touch-none';
     attrs['data-light'] = p.light_id;
     attrs['data-index'] = String(i);
@@ -83,26 +116,26 @@
     attrs['data-y1'] = String(p.y1);
     attrs['data-x2'] = String(p.x2);
     attrs['data-y2'] = String(p.y2);
-    return colourise(svgEl(isDot ? 'circle' : 'line', attrs), p);
+    return colourise(svgEl(dot ? 'circle' : 'line', attrs), p);
   }
 
-  // buildHandle draws a ring at one end. It has no fill, so a press in its
-  // centre falls through to the run, and only the ring (radius 3 to 9) is hit.
+  // buildHandle draws a ring at one end. It has no fill and only its stroke
+  // band is drawn as a target; which gesture a press starts is decided by
+  // hitAt, never by which element lies on top.
   function buildHandle(p, i, end) {
     return colourise(svgEl('circle', {
       'data-handle': '', 'data-index': String(i), 'data-end': String(end),
       cx: pct(end === 1 ? p.x1 : p.x2), cy: pct(end === 1 ? p.y1 : p.y2),
-      r: '6', fill: 'none', stroke: 'currentColor', 'stroke-width': '6', 'stroke-opacity': '0.35',
+      r: String(geom.ring_r), fill: 'none', stroke: 'currentColor', 'stroke-width': String(geom.ring_stroke), 'stroke-opacity': '0.35',
       'pointer-events': 'stroke', 'class': 'text-primary cursor-pointer touch-none'
     }), p);
   }
 
   function buildDelete(p, i) {
-    var dx = p.x2 >= p.x1 ? DELETE_OFFSET : -DELETE_OFFSET;
-    var dy = p.y2 > p.y1 ? DELETE_OFFSET : -DELETE_OFFSET;
+    var off = deleteOffset(p);
     var g = svgEl('g', { 'data-delete': '', 'data-index': String(i), role: 'button', tabindex: '0', 'aria-label': 'Delete light', 'class': 'text-error cursor-pointer' });
-    g.style.transform = 'translate(' + dx + 'px, ' + dy + 'px)';
-    g.appendChild(svgEl('circle', { cx: pct(p.x2), cy: pct(p.y2), r: '9', fill: 'currentColor', 'pointer-events': 'all' }));
+    g.style.transform = 'translate(' + off.dx + 'px, ' + off.dy + 'px)';
+    g.appendChild(svgEl('circle', { cx: pct(p.x2), cy: pct(p.y2), r: String(geom.control_r), fill: 'currentColor', 'pointer-events': 'all' }));
     var cross = svgEl('text', { x: pct(p.x2), y: pct(p.y2), 'text-anchor': 'middle', 'dominant-baseline': 'central', 'pointer-events': 'none', 'class': 'fill-base-100 select-none' });
     cross.textContent = '\u00d7';
     g.appendChild(cross);
@@ -189,48 +222,84 @@
     place(id, evt.clientX, evt.clientY);
   });
 
-  // Editing a placed light. A press on a run or a ring handle starts a gesture
-  // (move or stretch); the pointer is captured on the photo, which render never
-  // removes. A press on a delete control starts none: its click deletes.
+  // Editing a placed light. A press is resolved by hitAt from the pointer's
+  // position and every mark's geometry, not by which element lies on top. A
+  // gesture holds the placement object itself, never its array index, so a
+  // delete while it is open cannot redirect it to another run. The pointer is
+  // captured on the photo, which render never removes.
   var gesture = null;
   var gestureOnMark = false;
+  // A press on a delete control that moves less than this is a click (delete);
+  // further, it is a drag of whatever lies under the control.
+  var CLICK_SLOP_PX = 4;
 
   function closest(evt, selector) {
     return evt.target && evt.target.closest ? evt.target.closest(selector) : null;
   }
 
-  // handleUnder returns a ring handle drawn beneath the point, other than the
-  // delete control itself, or null. Delete controls are drawn above every
-  // handle, so without this one light's delete would hide another light's ring.
-  function handleUnder(evt) {
-    var stack = document.elementsFromPoint ? document.elementsFromPoint(evt.clientX, evt.clientY) : [];
-    for (var n = 0; n < stack.length; n++) {
-      if (stack[n].hasAttribute && stack[n].hasAttribute('data-handle')) return stack[n];
-    }
-    return null;
+  function distToSegment(px, py, x1, y1, x2, y2) {
+    var dx = x2 - x1, dy = y2 - y1;
+    var len2 = dx * dx + dy * dy;
+    var t = len2 === 0 ? 0 : Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / len2));
+    return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+  }
+
+  // hitAt resolves a press at (px, py), in pixels from the photo's top-left,
+  // to what it grabs. In order of precedence:
+  //   1. the centre of either end (inside the ring's hole) moves that run,
+  //      even where another ring crosses it;
+  //   2. a ring stretches its end (end 2 before end 1 of the same run);
+  //   3. the run's line or dot moves it.
+  // Within a tier the run drawn last (the highest index) wins. A delete
+  // control under the press is returned beside it as del: a click deletes
+  // that run, a drag starts the gesture beneath.
+  function hitAt(px, py, w, h) {
+    var inner = geom.ring_r - geom.ring_stroke / 2;
+    var outer = geom.ring_r + geom.ring_stroke / 2;
+    var del = null, centre = null, ring = null, body = null;
+    state.placements.forEach(function (p) {
+      var x1 = p.x1 * w, y1 = p.y1 * h, x2 = p.x2 * w, y2 = p.y2 * h;
+      var off = deleteOffset(p);
+      if (Math.hypot(px - x2 - off.dx, py - y2 - off.dy) <= geom.control_r) del = p;
+      var d1 = Math.hypot(px - x1, py - y1);
+      var d2 = Math.hypot(px - x2, py - y2);
+      if (d1 < inner || d2 < inner) centre = p;
+      if (d2 >= inner && d2 <= outer) ring = { p: p, end: 2 };
+      else if (d1 >= inner && d1 <= outer) ring = { p: p, end: 1 };
+      var onRun = isDot(p) ? d1 <= geom.dot_r : distToSegment(px, py, x1, y1, x2, y2) <= geom.run_stroke / 2;
+      if (onRun) body = p;
+    });
+    var grab = centre ? { p: centre, kind: 'move', end: 0 }
+      : ring ? { p: ring.p, kind: 'stretch', end: ring.end }
+      : body ? { p: body, kind: 'move', end: 0 }
+      : null;
+    if (!grab && !del) return null;
+    return { del: del, grab: grab };
+  }
+
+  function startGesture(g) {
+    var p = g.grab.p;
+    g.kind = g.grab.kind;
+    g.end = g.grab.end;
+    g.orig = { x1: p.x1, y1: p.y1, x2: p.x2, y2: p.y2 };
   }
 
   photo.addEventListener('pointerdown', function (evt) {
     gestureOnMark = false;
     if (evt.button !== 0 || gesture) return;
-    var target = closest(evt, '[data-handle], [data-placement]');
-    if (closest(evt, '[data-delete]')) {
-      // A press where a handle ring lies under the delete control grabs the ring.
-      target = handleUnder(evt);
-      if (!target) return;
-    }
-    if (!target) return;
-    var index = parseInt(target.getAttribute('data-index'), 10);
-    var p = state.placements[index];
-    if (!p) return;
+    var rect = photo.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    var hit = hitAt(evt.clientX - rect.left, evt.clientY - rect.top, rect.width, rect.height);
+    if (!hit) return;
     gestureOnMark = true;
     evt.preventDefault();
     gesture = {
-      id: evt.pointerId, index: index, startX: evt.clientX, startY: evt.clientY,
-      kind: target.hasAttribute('data-handle') ? 'stretch' : 'move',
-      end: parseInt(target.getAttribute('data-end') || '0', 10),
-      orig: { x1: p.x1, y1: p.y1, x2: p.x2, y2: p.y2 }
+      id: evt.pointerId, startX: evt.clientX, startY: evt.clientY,
+      del: hit.del, grab: hit.grab, kind: '', end: 0, orig: null
     };
+    // Without a delete control in play the gesture starts at once; with one it
+    // waits until the pointer moves past CLICK_SLOP_PX.
+    if (!gesture.del) startGesture(gesture);
     try { photo.setPointerCapture(evt.pointerId); } catch (_) { /* a synthetic pointer cannot be captured */ }
   });
 
@@ -258,7 +327,17 @@
   photo.addEventListener('pointermove', function (evt) {
     var rect = photo.getBoundingClientRect();
     if (!gesture || evt.pointerId !== gesture.id || rect.width <= 0 || rect.height <= 0) return;
-    var p = state.placements[gesture.index];
+    if (!gesture.kind) {
+      // A press on a delete control: still a click until it moves past the slop.
+      if (Math.hypot(evt.clientX - gesture.startX, evt.clientY - gesture.startY) < CLICK_SLOP_PX) return;
+      gesture.del = null;
+      if (!gesture.grab) return;
+      startGesture(gesture);
+    }
+    if (!gesture.grab) return;
+    var p = gesture.grab.p;
+    // The run was deleted while the gesture was open: drop the gesture.
+    if (state.placements.indexOf(p) < 0) { gesture = null; return; }
     var n = moved(gesture, evt, rect);
     if (n.x1 === p.x1 && n.y1 === p.y1 && n.x2 === p.x2 && n.y2 === p.y2) return;
     p.x1 = n.x1; p.y1 = n.y1; p.x2 = n.x2; p.y2 = n.y2;
@@ -267,31 +346,34 @@
   });
 
   photo.addEventListener('pointerup', function (evt) {
-    if (gesture && evt.pointerId === gesture.id) gesture = null;
+    if (!gesture || evt.pointerId !== gesture.id) return;
+    var del = gesture.del;
+    gesture = null;
+    // A press on a delete control that never became a drag is its click.
+    if (del) deletePlacement(del);
   });
   photo.addEventListener('pointercancel', function (evt) {
-    // No click follows a cancelled press.
+    // No click follows a cancelled press, and a cancelled press deletes nothing.
     if (gesture && evt.pointerId === gesture.id) gesture = null;
     gestureOnMark = false;
   });
 
-  // deletePlacement removes exactly the run at index; marks are redrawn, so
-  // every remaining mark's index is its own run's.
-  function deletePlacement(index) {
-    if (!state.placements[index]) return;
+  // deletePlacement removes exactly the placement p, found by identity; marks
+  // are redrawn, so every remaining mark's index is its own run's. A gesture
+  // open on p ends with it.
+  function deletePlacement(p) {
+    var index = state.placements.indexOf(p);
+    if (index < 0) return;
     state.placements.splice(index, 1);
+    if (gesture && gesture.grab && gesture.grab.p === p) gesture = null;
     markChanged();
     render();
   }
 
   photo.addEventListener('click', function (evt) {
-    var del = closest(evt, '[data-delete]');
-    if (del && !gestureOnMark) {
-      deletePlacement(parseInt(del.getAttribute('data-index'), 10));
-      return;
-    }
-    // A click that ends a gesture, or lands on a mark, never places a light.
-    if (gestureOnMark || closest(evt, '[data-handle], [data-placement]')) {
+    // A click that ends a press on a mark, a handle or a delete control never
+    // places a light; the press itself already did its edit.
+    if (gestureOnMark) {
       gestureOnMark = false;
       return;
     }
@@ -301,7 +383,10 @@
     var del = closest(evt, '[data-delete]');
     if (del && (evt.key === 'Enter' || evt.key === ' ')) {
       evt.preventDefault();
-      deletePlacement(parseInt(del.getAttribute('data-index'), 10));
+      // The control's index is its run's in the latest render; delete by the
+      // placement it names, so an open gesture keeps its own run.
+      var p = state.placements[parseInt(del.getAttribute('data-index'), 10)];
+      if (p) deletePlacement(p);
     }
   });
 

@@ -2,10 +2,12 @@ package handlers_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"html"
 	"html/template"
 	"io"
+	"io/fs"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -361,54 +363,217 @@ func TestDesignEditorDoesNotClipOverlay(t *testing.T) {
 	}
 }
 
-// Claim 2.10: for every mark shape the delete control lies at least 18px, on
-// one axis, from end 1 and clear of both handle rings (outer radius 9) and the
-// run body, on photos of several sizes (the offset is in pixels, the run is not).
-func TestDesignEditorDeleteControlClear(t *testing.T) {
-	const ringOuter, controlR = 9.0, 9.0
+// renderedGeometry is the page's data-mark-geometry: the sizes the script
+// draws and hit-tests with.
+type renderedGeometry struct {
+	DotR         float64 `json:"dot_r"`
+	RunStroke    float64 `json:"run_stroke"`
+	RingR        float64 `json:"ring_r"`
+	RingStroke   float64 `json:"ring_stroke"`
+	ControlR     float64 `json:"control_r"`
+	DeleteOffset float64 `json:"delete_offset"`
+	DeleteTieX   float64 `json:"delete_tie_x"`
+	DeleteTieY   float64 `json:"delete_tie_y"`
+}
+
+var geometryAttr = regexp.MustCompile(` data-mark-geometry="([^"]*)"`)
+
+func pageGeometry(t *testing.T, body string) (renderedGeometry, map[string]any) {
+	t.Helper()
+	m := geometryAttr.FindStringSubmatch(body)
+	if m == nil {
+		t.Fatal("the editor carries no data-mark-geometry for the script")
+	}
+	raw := html.UnescapeString(m[1])
+	var g renderedGeometry
+	var keys map[string]any
+	if err := json.Unmarshal([]byte(raw), &g); err != nil {
+		t.Fatalf("data-mark-geometry %q: %v", raw, err)
+	}
+	if err := json.Unmarshal([]byte(raw), &keys); err != nil {
+		t.Fatalf("data-mark-geometry %q: %v", raw, err)
+	}
+	return g, keys
+}
+
+// attrNum reads a numeric attribute of a tag; a trailing % is reported.
+func attrNum(t *testing.T, tag, name string) (v float64, percent bool) {
+	t.Helper()
+	m := regexp.MustCompile(` ` + name + `="([^"]*)"`).FindStringSubmatch(tag)
+	if m == nil {
+		t.Fatalf("no %s in %s", name, tag)
+	}
+	text := strings.TrimSuffix(m[1], "%")
+	v, err := strconv.ParseFloat(text, 64)
+	if err != nil {
+		t.Fatalf("%s=%q in %s: %v", name, m[1], tag, err)
+	}
+	return v, text != m[1]
+}
+
+// pctPx turns a rendered percent coordinate into pixels on a photo side.
+func pctPx(t *testing.T, tag, name string, side float64) float64 {
+	t.Helper()
+	v, percent := attrNum(t, tag, name)
+	if !percent {
+		t.Fatalf("%s in %s is not a percent of the photo", name, tag)
+	}
+	return v / 100 * side
+}
+
+var deleteGroup = regexp.MustCompile(`(?s)<g[^>]* data-delete[^>]*>.*?</g>`)
+var circleTag = regexp.MustCompile(`<circle[^>]*>`)
+
+// One owner of mark geometry (claim 2.4): the sizes the server drew every
+// mark with are exactly the page's data-mark-geometry, and design-editor.js
+// draws from that attribute, reading every one of its keys and holding no
+// size of its own.
+func TestDesignEditorMarkGeometryOneOwner(t *testing.T) {
 	layout := make([]app.Placement, len(editShapes))
 	for i, s := range editShapes {
 		layout[i] = s.p
 	}
 	body := renderProductionEditor(t, layout)
-	deletes := deleteTag.FindAllString(body, -1)
-	marks := markTag.FindAllString(body, -1)
-	if len(deletes) != len(editShapes) || len(marks) != len(editShapes) {
-		t.Fatalf("deletes=%d marks=%d, want %d", len(deletes), len(marks), len(editShapes))
+	g, keys := pageGeometry(t, body)
+
+	for _, tag := range markTag.FindAllString(body, -1) {
+		if strings.HasPrefix(tag, "<circle") {
+			if r, _ := attrNum(t, tag, "r"); r != g.DotR {
+				t.Errorf("dot r=%v, page geometry dot_r=%v", r, g.DotR)
+			}
+		} else if sw, _ := attrNum(t, tag, "stroke-width"); sw != g.RunStroke {
+			t.Errorf("run stroke-width=%v, page geometry run_stroke=%v", sw, g.RunStroke)
+		}
 	}
-	for i, s := range editShapes {
-		m := translateRe.FindStringSubmatch(deletes[i])
+	for _, tag := range handleTag.FindAllString(body, -1) {
+		r, _ := attrNum(t, tag, "r")
+		sw, _ := attrNum(t, tag, "stroke-width")
+		if r != g.RingR || sw != g.RingStroke {
+			t.Errorf("ring r=%v stroke=%v, page geometry %v/%v", r, sw, g.RingR, g.RingStroke)
+		}
+	}
+	groups := deleteGroup.FindAllString(body, -1)
+	if len(groups) != len(editShapes) {
+		t.Fatalf("delete groups=%d, want %d", len(groups), len(editShapes))
+	}
+	for i, grp := range groups {
+		p := editShapes[i].p
+		m := translateRe.FindStringSubmatch(grp)
 		if m == nil {
-			t.Fatalf("%s: delete control has no translate: %s", s.name, deletes[i])
+			t.Fatalf("%s: no translate", editShapes[i].name)
 		}
 		dx, _ := strconv.ParseFloat(m[1], 64)
 		dy, _ := strconv.ParseFloat(m[2], 64)
-		wantDX, wantDY := 18.0, 18.0
-		if s.p.X2 < s.p.X1 {
-			wantDX = -18
-		}
-		if s.p.Y2 <= s.p.Y1 {
-			wantDY = -18
-		}
+		wantDX, wantDY := g.DeleteOffset*side(p.X1, p.X2, g.DeleteTieX), g.DeleteOffset*side(p.Y1, p.Y2, g.DeleteTieY)
 		if dx != wantDX || dy != wantDY {
-			t.Errorf("%s: translate(%v, %v), want (%v, %v)", s.name, dx, dy, wantDX, wantDY)
+			t.Errorf("%s: server translate (%v,%v), page geometry gives (%v,%v)", editShapes[i].name, dx, dy, wantDX, wantDY)
 		}
+		if r, _ := attrNum(t, circleTag.FindString(grp), "r"); r != g.ControlR {
+			t.Errorf("%s: control r=%v, page geometry control_r=%v", editShapes[i].name, r, g.ControlR)
+		}
+	}
+	// The single point's control sits right and up (claim 2.4).
+	if g.DeleteTieX != 1 || g.DeleteTieY != -1 || g.DeleteOffset != 18 {
+		t.Errorf("delete offset rule = %v px, tie (%v,%v); claim 2.4 says 18px, right and up", g.DeleteOffset, g.DeleteTieX, g.DeleteTieY)
+	}
+
+	script, err := fs.ReadFile(web.FS, "static/js/design-editor.js")
+	if err != nil {
+		t.Fatalf("read design-editor.js: %v", err)
+	}
+	js := string(script)
+	if !strings.Contains(js, "getAttribute('data-mark-geometry')") {
+		t.Error("design-editor.js must read its mark geometry from data-mark-geometry")
+	}
+	for key := range keys {
+		if !strings.Contains(js, "geom."+key) {
+			t.Errorf("design-editor.js never uses geom.%s from the page's geometry", key)
+		}
+	}
+	// No size of its own: every r, stroke-width and translate the script
+	// sets comes from geom.
+	for _, re := range []*regexp.Regexp{
+		regexp.MustCompile(`\b(?:r|'stroke-width')\s*:\s*'\d`),
+		regexp.MustCompile(`translate\(\s*-?\d`),
+		regexp.MustCompile(`(?i)\bvar\s+\w*(?:offset|radius)\w*\s*=\s*\d`),
+	} {
+		if loc := re.FindString(js); loc != "" {
+			t.Errorf("design-editor.js holds its own mark size: %q", loc)
+		}
+	}
+}
+
+func side(a, b, tie float64) float64 {
+	switch {
+	case b > a:
+		return 1
+	case b < a:
+		return -1
+	default:
+		return tie
+	}
+}
+
+// Claim 2.10: for every mark shape the rendered delete control (its circle's
+// own centre and radius, moved by its group's translate) lies at least 18px,
+// on one axis, from end 1 and clear of both rendered handle rings and the
+// rendered run, on photos of several sizes (the offset is in pixels, the run
+// is not).
+func TestDesignEditorDeleteControlClear(t *testing.T) {
+	layout := make([]app.Placement, len(editShapes))
+	for i, s := range editShapes {
+		layout[i] = s.p
+	}
+	body := renderProductionEditor(t, layout)
+	groups := deleteGroup.FindAllString(body, -1)
+	marks := markTag.FindAllString(body, -1)
+	handles := handleTag.FindAllString(body, -1)
+	if len(groups) != len(editShapes) || len(marks) != len(editShapes) || len(handles) != 2*len(editShapes) {
+		t.Fatalf("deletes=%d marks=%d handles=%d, want %d, %d, %d", len(groups), len(marks), len(handles), len(editShapes), len(editShapes), 2*len(editShapes))
+	}
+	for i, s := range editShapes {
+		grp, run := groups[i], marks[i]
+		h1, h2 := handles[2*i], handles[2*i+1]
+		m := translateRe.FindStringSubmatch(grp)
+		if m == nil {
+			t.Fatalf("%s: delete control has no translate: %s", s.name, grp)
+		}
+		dx, _ := strconv.ParseFloat(m[1], 64)
+		dy, _ := strconv.ParseFloat(m[2], 64)
+		circle := circleTag.FindString(grp)
+		controlR, _ := attrNum(t, circle, "r")
+		ringR, _ := attrNum(t, h1, "r")
+		ringStroke, _ := attrNum(t, h1, "stroke-width")
+		ringOuter := ringR + ringStroke/2
 		for _, size := range [][2]float64{{1000, 700}, {320, 240}, {40, 30}} {
 			w, h := size[0], size[1]
-			x1, y1, x2, y2 := s.p.X1*w, s.p.Y1*h, s.p.X2*w, s.p.Y2*h
-			cx, cy := x2+dx, y2+dy
-			if math.Abs(cx-x1) < 18 && math.Abs(cy-y1) < 18 {
+			// Every position is read from the rendered markup.
+			cx, cy := pctPx(t, circle, "cx", w)+dx, pctPx(t, circle, "cy", h)+dy
+			hx1, hy1 := pctPx(t, h1, "cx", w), pctPx(t, h1, "cy", h)
+			hx2, hy2 := pctPx(t, h2, "cx", w), pctPx(t, h2, "cy", h)
+			var rx1, ry1, rx2, ry2, runHalf float64
+			if strings.HasPrefix(run, "<circle") {
+				rx1, ry1 = pctPx(t, run, "cx", w), pctPx(t, run, "cy", h)
+				rx2, ry2 = rx1, ry1
+				runHalf, _ = attrNum(t, run, "r")
+			} else {
+				rx1, ry1, rx2, ry2 = pctPx(t, run, "x1", w), pctPx(t, run, "y1", h), pctPx(t, run, "x2", w), pctPx(t, run, "y2", h)
+				sw, _ := attrNum(t, run, "stroke-width")
+				runHalf = sw / 2
+			}
+			if math.Abs(cx-hx1) < 18 && math.Abs(cy-hy1) < 18 {
 				t.Errorf("%s on %vx%v: delete (%.1f,%.1f) is within 18px of end 1 on both axes", s.name, w, h, cx, cy)
 			}
-			need := ringOuter + controlR
-			if d := math.Hypot(cx-x1, cy-y1); d < need && !(x1 == x2 && y1 == y2) && math.Hypot(x2-x1, y2-y1) >= 18 {
-				t.Errorf("%s on %vx%v: delete overlaps handle 1 (%.1f < %v)", s.name, w, h, d, need)
+			// Handle 1 lies under handle 2 or overlaps it for a run shorter
+			// than 18px; there the claim is reach, not clearance, of handle 1.
+			if d := math.Hypot(cx-hx1, cy-hy1); d < ringOuter+controlR && math.Hypot(hx2-hx1, hy2-hy1) >= 18 {
+				t.Errorf("%s on %vx%v: delete overlaps handle 1 (%.1f < %v)", s.name, w, h, d, ringOuter+controlR)
 			}
-			if d := math.Hypot(cx-x2, cy-y2); d < need {
-				t.Errorf("%s on %vx%v: delete overlaps handle 2 (%.1f < %v)", s.name, w, h, d, need)
+			if d := math.Hypot(cx-hx2, cy-hy2); d < ringOuter+controlR {
+				t.Errorf("%s on %vx%v: delete overlaps handle 2 (%.1f < %v)", s.name, w, h, d, ringOuter+controlR)
 			}
-			if d := distToSegment(cx, cy, x1, y1, x2, y2); d < need {
-				t.Errorf("%s on %vx%v: delete overlaps the run (%.1f < %v)", s.name, w, h, d, need)
+			if d := distToSegment(cx, cy, rx1, ry1, rx2, ry2); d < runHalf+controlR {
+				t.Errorf("%s on %vx%v: delete overlaps the run (%.1f < %v)", s.name, w, h, d, runHalf+controlR)
 			}
 		}
 	}

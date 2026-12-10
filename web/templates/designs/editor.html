@@ -5,27 +5,27 @@
   <div class="card-body space-y-4">
     <a href="/photos/{{.Design.PhotoID}}/designs" class="link link-primary self-start">Back to designs</a>
     <h1 class="card-title break-words">{{.Design.Name}}</h1>
-    <div id="design-editor" class="space-y-4" data-save-url="/designs/{{.Design.ID}}" data-max-placements="{{.MaxPlacements}}" data-layout="{{.LayoutJSON}}">
+    <div id="design-editor" class="space-y-4" data-save-url="/designs/{{.Design.ID}}" data-max-placements="{{.MaxPlacements}}" data-layout="{{.LayoutJSON}}" data-mark-geometry="{{.GeometryJSON}}">
       <figure class="overflow-visible rounded-box bg-base-200">
         <div data-photo class="relative w-full">
           <img src="/photos/{{.Design.PhotoID}}" alt="House photo for {{.Design.Name}}" class="block h-auto w-full" />
           {{/* Without a viewBox, percent positions follow the photo while strokes and radii stay in CSS pixels. */}}
           <svg class="pointer-events-none absolute inset-0 h-full w-full" data-overlay style="overflow: visible" role="group" aria-label="Light layout">
-            {{/* Same marks, order and offsets as design-editor.js builds: every run, then every handle ring, then every delete control. */}}
+            {{/* Same marks, order and offsets as design-editor.js builds from data-mark-geometry: every run, then every handle ring, then every delete control. Every size comes from .Geometry, the one owner. */}}
             {{range $i, $m := .Marks}}
             {{if $m.Dot}}
-            <circle data-placement cx="{{$m.X1}}%" cy="{{$m.Y1}}%" r="3" fill="currentColor" pointer-events="all" class="text-primary cursor-move touch-none" data-light="{{$m.LightID}}" data-index="{{$i}}" data-x1="{{$m.RX1}}" data-y1="{{$m.RY1}}" data-x2="{{$m.RX2}}" data-y2="{{$m.RY2}}"{{if $m.Hex}} style="color: {{$m.Hex}}"{{end}} />
+            <circle data-placement cx="{{$m.X1}}%" cy="{{$m.Y1}}%" r="{{$.Geometry.DotR}}" fill="currentColor" pointer-events="all" class="text-primary cursor-move touch-none" data-light="{{$m.LightID}}" data-index="{{$i}}" data-x1="{{$m.RX1}}" data-y1="{{$m.RY1}}" data-x2="{{$m.RX2}}" data-y2="{{$m.RY2}}"{{if $m.Hex}} style="color: {{$m.Hex}}"{{end}} />
             {{else}}
-            <line data-placement x1="{{$m.X1}}%" y1="{{$m.Y1}}%" x2="{{$m.X2}}%" y2="{{$m.Y2}}%" stroke="currentColor" stroke-width="4" stroke-linecap="round" pointer-events="stroke" class="text-primary cursor-move touch-none" data-light="{{$m.LightID}}" data-index="{{$i}}" data-x1="{{$m.RX1}}" data-y1="{{$m.RY1}}" data-x2="{{$m.RX2}}" data-y2="{{$m.RY2}}"{{if $m.Hex}} style="color: {{$m.Hex}}"{{end}} />
+            <line data-placement x1="{{$m.X1}}%" y1="{{$m.Y1}}%" x2="{{$m.X2}}%" y2="{{$m.Y2}}%" stroke="currentColor" stroke-width="{{$.Geometry.RunStroke}}" stroke-linecap="round" pointer-events="stroke" class="text-primary cursor-move touch-none" data-light="{{$m.LightID}}" data-index="{{$i}}" data-x1="{{$m.RX1}}" data-y1="{{$m.RY1}}" data-x2="{{$m.RX2}}" data-y2="{{$m.RY2}}"{{if $m.Hex}} style="color: {{$m.Hex}}"{{end}} />
             {{end}}
             {{end}}
             {{range $i, $m := .Marks}}
-            <circle data-handle data-index="{{$i}}" data-end="1" cx="{{$m.X1}}%" cy="{{$m.Y1}}%" r="6" fill="none" stroke="currentColor" stroke-width="6" stroke-opacity="0.35" pointer-events="stroke" class="text-primary cursor-pointer touch-none"{{if $m.Hex}} style="color: {{$m.Hex}}"{{end}} />
-            <circle data-handle data-index="{{$i}}" data-end="2" cx="{{$m.X2}}%" cy="{{$m.Y2}}%" r="6" fill="none" stroke="currentColor" stroke-width="6" stroke-opacity="0.35" pointer-events="stroke" class="text-primary cursor-pointer touch-none"{{if $m.Hex}} style="color: {{$m.Hex}}"{{end}} />
+            <circle data-handle data-index="{{$i}}" data-end="1" cx="{{$m.X1}}%" cy="{{$m.Y1}}%" r="{{$.Geometry.RingR}}" fill="none" stroke="currentColor" stroke-width="{{$.Geometry.RingStroke}}" stroke-opacity="0.35" pointer-events="stroke" class="text-primary cursor-pointer touch-none"{{if $m.Hex}} style="color: {{$m.Hex}}"{{end}} />
+            <circle data-handle data-index="{{$i}}" data-end="2" cx="{{$m.X2}}%" cy="{{$m.Y2}}%" r="{{$.Geometry.RingR}}" fill="none" stroke="currentColor" stroke-width="{{$.Geometry.RingStroke}}" stroke-opacity="0.35" pointer-events="stroke" class="text-primary cursor-pointer touch-none"{{if $m.Hex}} style="color: {{$m.Hex}}"{{end}} />
             {{end}}
             {{range $i, $m := .Marks}}
             <g data-delete data-index="{{$i}}" role="button" tabindex="0" aria-label="Delete light" class="text-error cursor-pointer" style="transform: translate({{$m.DX}}px, {{$m.DY}}px)">
-              <circle cx="{{$m.X2}}%" cy="{{$m.Y2}}%" r="9" fill="currentColor" pointer-events="all" />
+              <circle cx="{{$m.X2}}%" cy="{{$m.Y2}}%" r="{{$.Geometry.ControlR}}" fill="currentColor" pointer-events="all" />
               <text x="{{$m.X2}}%" y="{{$m.Y2}}%" text-anchor="middle" dominant-baseline="central" pointer-events="none" class="fill-base-100 select-none">&times;</text>
             </g>
             {{end}}
