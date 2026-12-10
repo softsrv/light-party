@@ -18,7 +18,7 @@ FROM photos AS p
 WHERE p.user_id = $3 AND p.id = $4
 ON CONFLICT ON CONSTRAINT designs_submission_key_unique
 DO UPDATE SET submission_key = EXCLUDED.submission_key
-RETURNING id, user_id, photo_id, name, submission_key, placements, created_at, updated_at
+RETURNING id, user_id, photo_id, name, submission_key, placements, created_at, updated_at, ref_x1, ref_y1, ref_x2, ref_y2, ref_length, ref_unit, photo_w, photo_h
 `
 
 type CreateDesignParams struct {
@@ -46,12 +46,20 @@ func (q *Queries) CreateDesign(ctx context.Context, arg CreateDesignParams) (Des
 		&i.Placements,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.RefX1,
+		&i.RefY1,
+		&i.RefX2,
+		&i.RefY2,
+		&i.RefLength,
+		&i.RefUnit,
+		&i.PhotoW,
+		&i.PhotoH,
 	)
 	return i, err
 }
 
 const getDesignForUser = `-- name: GetDesignForUser :one
-SELECT id, user_id, photo_id, name, submission_key, placements, created_at, updated_at FROM designs WHERE id = $1 AND user_id = $2
+SELECT id, user_id, photo_id, name, submission_key, placements, created_at, updated_at, ref_x1, ref_y1, ref_x2, ref_y2, ref_length, ref_unit, photo_w, photo_h FROM designs WHERE id = $1 AND user_id = $2
 `
 
 type GetDesignForUserParams struct {
@@ -71,12 +79,20 @@ func (q *Queries) GetDesignForUser(ctx context.Context, arg GetDesignForUserPara
 		&i.Placements,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.RefX1,
+		&i.RefY1,
+		&i.RefX2,
+		&i.RefY2,
+		&i.RefLength,
+		&i.RefUnit,
+		&i.PhotoW,
+		&i.PhotoH,
 	)
 	return i, err
 }
 
 const listDesignsByPhoto = `-- name: ListDesignsByPhoto :many
-SELECT id, user_id, photo_id, name, submission_key, placements, created_at, updated_at FROM designs WHERE user_id = $1 AND photo_id = $2
+SELECT id, user_id, photo_id, name, submission_key, placements, created_at, updated_at, ref_x1, ref_y1, ref_x2, ref_y2, ref_length, ref_unit, photo_w, photo_h FROM designs WHERE user_id = $1 AND photo_id = $2
 ORDER BY created_at DESC, id DESC
 `
 
@@ -103,6 +119,14 @@ func (q *Queries) ListDesignsByPhoto(ctx context.Context, arg ListDesignsByPhoto
 			&i.Placements,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.RefX1,
+			&i.RefY1,
+			&i.RefX2,
+			&i.RefY2,
+			&i.RefLength,
+			&i.RefUnit,
+			&i.PhotoW,
+			&i.PhotoH,
 		); err != nil {
 			return nil, err
 		}

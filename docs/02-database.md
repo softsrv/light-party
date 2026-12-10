@@ -144,6 +144,8 @@ The unique key `(user_id, photo_id, submission_key)` makes repeated create submi
 
 `placements` is an ordered array of segments, each containing `light_id` (the ID of a catalog light) and `x1`, `y1`, `x2`, `y2` as fractions of the uncropped photo, rounded to four decimals when saved. A save replaces the entire array in a single update scoped by `(id, user_id)`; `[]` clears it. Concurrent saves use last-writer-wins replacement, not a merge. Replaying the same layout succeeds without changing `updated_at`.
 
+A design can store one calibration. `ref_x1`, `ref_y1`, `ref_x2`, and `ref_y2` are fractions of the uncropped photo in `[0, 1]`; `ref_length` is a finite measurement from `0.000001` to `1e9` inclusive in `ref_unit` (`ft` or `m`). `photo_w` and `photo_h` are integer pixel dimensions from 1 to 1,000,000 inclusive. The `designs_reference_check` constraint requires either all eight fields to be NULL or all eight to have valid values. Migration `000010` starts existing designs with no calibration and leaves their existing columns unchanged.
+
 ---
 
 ## Migration Strategy
@@ -165,6 +167,8 @@ db/migrations/
   000008_create_photos.down.sql
   000009_create_designs.up.sql
   000009_create_designs.down.sql
+  000010_add_design_reference.up.sql
+  000010_add_design_reference.down.sql
 ```
 
 Each migration pair is atomic. `up` must be reversible by its corresponding `down`. Destructive migrations (column drops, table drops) require a matching `down` that re-creates the structure.
