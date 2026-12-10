@@ -1,0 +1,10 @@
+ALTER TABLE designs
+    DROP CONSTRAINT designs_reference_check,
+    DROP COLUMN ref_x1,
+    DROP COLUMN ref_y1,
+    DROP COLUMN ref_x2,
+    DROP COLUMN ref_y2,
+    DROP COLUMN ref_length,
+    DROP COLUMN ref_unit,
+    DROP COLUMN photo_w,
+    DROP COLUMN photo_h;

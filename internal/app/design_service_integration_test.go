@@ -5,6 +5,7 @@ package app_test
 import (
 	"context"
 	"errors"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -87,6 +88,83 @@ func TestIntegration_DesignPhotoOwnerConstraint(t *testing.T) {
 			t.Errorf("insert with null %s: got %v, want not-null violation", tc.column, err)
 		}
 	}
+}
+
+func TestIntegration_DesignReferenceSchema(t *testing.T) {
+	pool := testDB(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	queries := db.New(pool)
+	owner := seedUser(t, ctx, pool)
+	photo := seedDesignPhoto(t, ctx, queries, owner)
+	design := createTestDesign(t, ctx, app.NewDesignService(queries), photo)
+
+	const update = `UPDATE designs SET (ref_x1, ref_y1, ref_x2, ref_y2, ref_length, ref_unit, photo_w, photo_h)
+		= ($3, $4, $5, $6, $7, $8, $9, $10) WHERE id = $1 AND user_id = $2`
+	const fieldCount = 8
+	fields := [fieldCount]string{"ref_x1", "ref_y1", "ref_x2", "ref_y2", "ref_length", "ref_unit", "photo_w", "photo_h"}
+	valid := [fieldCount]any{0.0, 0.25, 1.0, 0.25, 7.62, "m", int32(1200), int32(800)}
+	apply := func(t *testing.T, values [fieldCount]any, wantViolation bool) {
+		t.Helper()
+		args := append([]any{design.ID, owner}, values[:]...)
+		tag, err := pool.Exec(ctx, update, args...)
+		if wantViolation {
+			var pgErr *pgconn.PgError
+			if !errors.As(err, &pgErr) || pgErr.Code != "23514" || pgErr.ConstraintName != "designs_reference_check" {
+				t.Fatalf("update %v: got %v, want designs_reference_check violation", values, err)
+			}
+			return
+		}
+		if err != nil || tag.RowsAffected() != 1 {
+			t.Fatalf("update %v: affected %d rows, err %v; want one updated row", values, tag.RowsAffected(), err)
+		}
+	}
+
+	t.Run("complete metres", func(t *testing.T) { apply(t, valid, false) })
+	t.Run("complete feet at lower bounds", func(t *testing.T) {
+		apply(t, [fieldCount]any{1.0, 0.0, 0.0, 1.0, 0.000001, "ft", int32(1), int32(1)}, false)
+	})
+	t.Run("complete at upper bounds", func(t *testing.T) {
+		apply(t, [fieldCount]any{0.0, 1.0, 1.0, 0.0, 1e9, "m", int32(1000000), int32(1000000)}, false)
+	})
+	for i, field := range fields {
+		t.Run("missing/"+field, func(t *testing.T) {
+			partial := valid
+			partial[i] = nil
+			apply(t, partial, true)
+		})
+	}
+	for i, field := range fields[:4] {
+		t.Run("coordinate_range/"+field, func(t *testing.T) {
+			for _, v := range []float64{-0.01, 1.01, math.Inf(-1), math.Inf(1), math.NaN()} {
+				bad := valid
+				bad[i] = v
+				apply(t, bad, true)
+			}
+		})
+	}
+	t.Run("length_range", func(t *testing.T) {
+		for _, v := range []float64{0, -1, math.Nextafter(0.000001, 0), math.Nextafter(1e9, math.Inf(1)), math.Inf(-1), math.Inf(1), math.NaN()} {
+			bad := valid
+			bad[4] = v
+			apply(t, bad, true)
+		}
+	})
+	t.Run("unsupported_unit", func(t *testing.T) {
+		bad := valid
+		bad[5] = "cm"
+		apply(t, bad, true)
+	})
+	for i := 6; i < fieldCount; i++ {
+		t.Run("pixel_dimension_range/"+fields[i], func(t *testing.T) {
+			for _, v := range []int32{0, -1, 1000001} {
+				bad := valid
+				bad[i] = v
+				apply(t, bad, true)
+			}
+		})
+	}
+	t.Run("all unset", func(t *testing.T) { apply(t, [fieldCount]any{}, false) })
 }
 
 func TestIntegration_DesignAccountDeletion(t *testing.T) {
