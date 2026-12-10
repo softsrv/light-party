@@ -43,7 +43,7 @@ var testTemplateFS = fstest.MapFS{
 		`{{define "content"}}designs:{{len .Designs}} key:{{.SubmissionKey}} error:{{.Error}}{{end}}`,
 	)},
 	"templates/designs/editor.html": &fstest.MapFile{Data: []byte(
-		`{{define "content"}}design:{{.Design.Name}}{{end}}`,
+		`{{define "content"}}design:{{.Design.Name}} lights:{{len .Lights}} layout:{{.LayoutJSON}} marks:{{len .Marks}}{{end}}`,
 	)},
 }
 

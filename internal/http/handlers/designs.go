@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/softsrv/light-party/internal/app"
+	"github.com/softsrv/light-party/internal/catalog"
 	"github.com/softsrv/light-party/internal/http/middleware"
 )
 
@@ -36,9 +37,18 @@ type designEditorPage struct {
 	User   app.User
 	Design app.EditorDesign
 	Marks  []placementMark
+	// Lights is the picker's content: every built-in catalog light.
+	Lights []catalog.Light
+	// MaxPlacements is the most lights a layout may hold; the script stops there.
+	MaxPlacements int
+	// LayoutJSON is the saved layout the editor script starts from, in the
+	// same shape the save route accepts.
+	LayoutJSON string
 }
 
 type placementMark struct {
+	LightID        string
+	Hex            string // the catalog colour; empty for a light the catalog does not know
 	X1, Y1, X2, Y2 float64
 	Dot            bool
 }
@@ -46,7 +56,9 @@ type placementMark struct {
 func placementMarks(layout []app.Placement) []placementMark {
 	marks := make([]placementMark, 0, len(layout))
 	for _, p := range layout {
+		light, _ := catalog.Get(p.LightID)
 		marks = append(marks, placementMark{
+			LightID: p.LightID, Hex: light.Hex,
 			X1: p.X1 * 100, Y1: p.Y1 * 100, X2: p.X2 * 100, Y2: p.Y2 * 100,
 			Dot: p.X1 == p.X2 && p.Y1 == p.Y2,
 		})
@@ -136,7 +148,22 @@ func (h *DesignHandler) Editor(w http.ResponseWriter, r *http.Request) {
 		writeDesignError(w, r, err)
 		return
 	}
-	h.renderer.Page(w, http.StatusOK, "designs/editor.html", designEditorPage{User: user, Design: design, Marks: placementMarks(design.Layout)})
+	layout := design.Layout
+	if layout == nil {
+		layout = []app.Placement{}
+	}
+	// A layout the script cannot read would show an empty editor, and a Save
+	// from it would wipe the stored layout, so fail the page instead.
+	layoutJSON, err := json.Marshal(layout)
+	if err != nil {
+		slog.ErrorContext(r.Context(), "encode design layout", "resource_id", id.String(), "error", err)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
+	h.renderer.Page(w, http.StatusOK, "designs/editor.html", designEditorPage{
+		User: user, Design: design, Marks: placementMarks(layout),
+		Lights: catalog.All(), MaxPlacements: app.MaxDesignPlacements, LayoutJSON: string(layoutJSON),
+	})
 }
 
 func (h *DesignHandler) SavePlacements(w http.ResponseWriter, r *http.Request) {
