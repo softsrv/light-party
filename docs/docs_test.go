@@ -631,25 +631,66 @@ func (m makeFacts) all() []string {
 	return out
 }
 
-// pieceOf reports whether span is a piece of one of the recipe lines: its
-// text appears in the line, and the parts around each "…" appear in order.
+// commandTokens splits a command into its words, each stripped of the shell
+// quotes around it.
+func commandTokens(s string) []string {
+	f := strings.Fields(s)
+	for i, w := range f {
+		f[i] = strings.Trim(w, `'"`)
+	}
+	return f
+}
+
+// tokenMatch reports whether a span word equals a recipe word. A span that
+// is one word alone may also name a path piece of a recipe word, cut at a
+// '/': its trailing file name (daisyui.mjs of web/static/css/daisyui.mjs) or,
+// when it ends in '/', its leading directory. A piece never splits a word
+// elsewhere, so `.` is not `./cmd` and `./cmd/app` is not `./cmd/appx`.
+func tokenMatch(word, span string, alone bool) bool {
+	if word == span {
+		return true
+	}
+	if !alone || span == "" {
+		return false
+	}
+	return strings.HasSuffix(word, "/"+span) || (strings.HasSuffix(span, "/") && strings.HasPrefix(word, span))
+}
+
+// pieceOf reports whether span is a piece of one of the recipe lines, by
+// whole command words: each run of words between "…" appears as consecutive
+// words of the line, the runs in order.
 func pieceOf(lines []string, span string) bool {
-	parts := strings.Split(normalizeSpace(span), "…")
+	var parts [][]string
+	for _, p := range strings.Split(span, "…") {
+		if t := commandTokens(p); len(t) > 0 {
+			parts = append(parts, t)
+		}
+	}
+	alone := len(parts) == 1 && len(parts[0]) == 1
 	for _, l := range lines {
+		words := commandTokens(l)
 		pos, ok := 0, true
 		for _, p := range parts {
-			p = strings.TrimSpace(p)
-			if p == "" {
-				continue
+			at := -1
+			for i := pos; i+len(p) <= len(words) && at < 0; i++ {
+				all := true
+				for j, w := range p {
+					if !tokenMatch(words[i+j], w, alone) {
+						all = false
+						break
+					}
+				}
+				if all {
+					at = i
+				}
 			}
-			i := strings.Index(l[pos:], p)
-			if i < 0 {
+			if at < 0 {
 				ok = false
 				break
 			}
-			pos += i + len(p)
+			pos = at + len(p)
 		}
-		if ok {
+		if ok && len(parts) > 0 {
 			return true
 		}
 	}
@@ -1056,6 +1097,11 @@ func TestInfraMatchesCode(t *testing.T) {
 		"code APP_NAME changed":                mk("APP_NAME := demo", "APP_NAME := other"),
 		"code BIN_DIR changed":                 mk("BIN_DIR  := ./out", "BIN_DIR  := ./dist"),
 		"code recipe changed":                  mk("docker build -t $(APP_NAME):prod", "docker build -t $(APP_NAME):prod --pull"),
+		"code recipe argument narrowed":        mk("\trm -rf $(BIN_DIR)\n", "\trm -rf $(BIN_DIR)/sub\n"),
+		"code recipe argument extended":        mk("\trm -rf $(BIN_DIR)\n", "\trm -rf $(BIN_DIR)x\n"),
+		"code recipe dot narrowed":             mk(":prod \\\n\t  .\n", ":prod \\\n\t  ./cmd\n"),
+		"row span cut inside a word":           doc("^rm -rf ./out^", "^rm -rf ./ou^"),
+		"row span word cut inside a word":      doc("^docker build -t demo:prod .^", "^-t demo^"),
 		"code target added":                    mk("clean:\n", "extra:\n\ttrue\n\nclean:\n"),
 		"code target removed":                  mk("clean:\n\trm -rf $(BIN_DIR)\n\n", ""),
 		"variable-defined target undocumented": doc("| ^make gen.txt^ | ^touch gen.txt^ |\n", ""),
