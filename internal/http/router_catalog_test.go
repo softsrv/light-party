@@ -1,6 +1,7 @@
 package http
 
 import (
+	"fmt"
 	"html/template"
 	"net/http"
 	"net/http/httptest"
@@ -168,6 +169,82 @@ func TestCatalogPage_RendersHeadingAndZebraTable(t *testing.T) {
 		if match == nil || !slices.Contains(strings.Fields(match[1]), "badge") {
 			t.Errorf("row has no colored badge in its first cell: %s", row[0])
 		}
+	}
+}
+
+func TestCatalogPartial_RendersRowsAndEmptyState(t *testing.T) {
+	renderer := loadCatalogRenderer(t)
+	all := catalog.All()
+	if len(all) == 0 {
+		t.Fatal("built-in catalog is empty")
+	}
+	for _, tc := range []struct {
+		name   string
+		lights []catalog.Light
+	}{
+		{name: "built-in lights", lights: all},
+		{name: "empty", lights: []catalog.Light{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rr := httptest.NewRecorder()
+			renderer.Partial(rr, http.StatusOK, "partials/light-catalog.html", map[string]any{"Lights": tc.lights})
+			if rr.Code != http.StatusOK {
+				t.Fatalf("status = %d, want %d", rr.Code, http.StatusOK)
+			}
+			body := rr.Body.String()
+			tbody := regexp.MustCompile(`(?s)<tbody\b[^>]*>(.*?)</tbody>`).FindStringSubmatch(body)
+			if tbody == nil {
+				t.Fatal("missing table body")
+			}
+			rows := regexp.MustCompile(`(?s)<tr\b([^>]*)>(.*?)</tr>`).FindAllStringSubmatch(tbody[1], -1)
+			if len(tc.lights) == 0 {
+				emptyCell := regexp.MustCompile(`^\s*<td colspan="6"[^>]*>No lights in the catalog\.</td>\s*$`)
+				if len(rows) != 1 || strings.Contains(body, "data-light-id=") || !emptyCell.MatchString(rows[0][2]) {
+					t.Errorf("want a single six-column empty row, got %q", tbody[1])
+				}
+				return
+			}
+			if len(rows) != len(tc.lights) {
+				t.Fatalf("table has %d rows, want %d", len(rows), len(tc.lights))
+			}
+			byID := make(map[string]catalog.Light, len(tc.lights))
+			for _, light := range tc.lights {
+				byID[light.ID] = light
+			}
+			idAttr := regexp.MustCompile(`\sdata-light-id="([^"]+)"`)
+			cell := regexp.MustCompile(`(?s)<td\b[^>]*>(.*?)</td>`)
+			swatch := regexp.MustCompile(`^<span\b[^>]* style="background-color: ([^"]+)" title="([^"]+)"></span>$`)
+			for _, row := range rows {
+				id := idAttr.FindStringSubmatch(row[1])
+				if id == nil {
+					t.Errorf("row is missing its light ID: %s", row[0])
+					continue
+				}
+				light, ok := byID[id[1]]
+				if !ok {
+					t.Errorf("unexpected or duplicate light ID %q", id[1])
+					continue
+				}
+				delete(byID, light.ID)
+				cells := cell.FindAllStringSubmatch(row[2], -1)
+				if len(cells) != 6 {
+					t.Errorf("row %q has %d cells, want 6", light.ID, len(cells))
+					continue
+				}
+				if match := swatch.FindStringSubmatch(cells[0][1]); match == nil || match[1] != light.Hex || match[2] != light.Hex {
+					t.Errorf("row %q swatch = %q, want background and title %q", light.ID, cells[0][1], light.Hex)
+				}
+				wantText := []string{light.Name, light.Style, light.Colour, light.BulbSize, fmt.Sprintf("%d ft", light.LengthFt)}
+				for i, want := range wantText {
+					if got := cells[i+1][1]; got != template.HTMLEscapeString(want) {
+						t.Errorf("row %q column %d = %q, want direct text %q", light.ID, i+2, got, want)
+					}
+				}
+			}
+			for id := range byID {
+				t.Errorf("missing row for light %q", id)
+			}
+		})
 	}
 }
 
