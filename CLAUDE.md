@@ -119,6 +119,8 @@ Users upload house photos on the dashboard (`POST /photos`, multipart field `pho
 
 From the gallery, a verified owner can list and create named designs at `GET` and `POST /photos/{id}/designs`, and open one on its photo at `GET /designs/{id}`, where `web/static/js/design-editor.js` lets them drag or click catalog lights onto the photo, move, stretch (by the end rings) and delete them, and Save (`PUT /designs/{id}`, 204). The server refuses an unknown catalog light or a coordinate outside 0..1 and stores coordinates rounded to four decimals. Foreign IDs return 404. Replaying the same create form opens the original design; a fresh form can create another. Deleting the photo or account cascades to its designs.
 
+Owners can draw one reference line and specify its real length in feet or metres. `POST /designs/{id}/preview` uses the same draft JSON as Save but writes nothing. Go calculates the run estimates. PUT saves calibration and placements atomically, with omitted calibration kept and explicit `null` clearing it.
+
 ### Rate limiting
 
 In-memory (`sync.Map`), not shared across instances. Key functions: `IPKeyFunc`, `CookieRefreshTokenKeyFunc`. Limits: login 5/15min, register 3/hr, refresh 10/min, forgot-password 10/hr per IP (the 3/hr per-address cap lives in `AuthService.RequestPasswordReset`), reset-password 5/hr, photo upload 30/hr.

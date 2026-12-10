@@ -5,10 +5,10 @@
   <div class="card-body space-y-4">
     <a href="/photos/{{.Design.PhotoID}}/designs" class="link link-primary self-start">Back to designs</a>
     <h1 class="card-title break-words">{{.Design.Name}}</h1>
-    <div id="design-editor" class="space-y-4" data-save-url="/designs/{{.Design.ID}}" data-max-placements="{{.MaxPlacements}}" data-layout="{{.LayoutJSON}}" data-mark-geometry="{{.GeometryJSON}}">
+    <div id="design-editor" class="space-y-4" data-save-url="/designs/{{.Design.ID}}" data-max-placements="{{.MaxPlacements}}" data-layout="{{.LayoutJSON}}" data-mark-geometry="{{.GeometryJSON}}" data-reference="{{.ReferenceJSON}}" data-estimates="{{.EstimatesJSON}}" data-preview-url="/designs/{{.Design.ID}}/preview">
       <figure class="overflow-visible rounded-box bg-base-200">
         <div data-photo class="relative w-full">
-          <img src="/photos/{{.Design.PhotoID}}" alt="House photo for {{.Design.Name}}" class="block h-auto w-full" />
+          <img src="/photos/{{.Design.PhotoID}}" alt="House photo for {{.Design.Name}}" draggable="false" class="block h-auto w-full" />
           {{/* Without a viewBox, percent positions follow the photo while strokes and radii stay in CSS pixels. */}}
           <svg class="pointer-events-none absolute inset-0 h-full w-full" data-overlay style="overflow: visible" role="group" aria-label="Light layout">
             {{/* Same nodes, order and offsets as design-marks.js builds from data-mark-geometry (TestDesignEditorScriptMarksMatchServer compares them): every run, then every handle ring, then every delete control. Every size comes from .Geometry, the one owner. */}}
@@ -30,8 +30,29 @@
             </g>
             {{end}}
           </svg>
+          <svg class="pointer-events-none absolute inset-0 h-full w-full text-secondary" data-reference-overlay aria-hidden="true">
+            <line data-reference-line stroke="currentColor" stroke-width="3" stroke-dasharray="6 4"{{with .ReferenceLine}} x1="{{.X1}}%" y1="{{.Y1}}%" x2="{{.X2}}%" y2="{{.Y2}}%"{{else}} style="display:none"{{end}} />
+          </svg>
         </div>
       </figure>
+      <section class="space-y-2" aria-labelledby="reference-heading">
+        <h2 id="reference-heading" class="font-semibold">Reference measurement</h2>
+        <p class="text-sm text-base-content/70">Draw a line on the photo along something you know the length of, then enter its real length. Estimates apply to the same plane on the photo.</p>
+        <div class="flex flex-wrap items-end gap-2">
+          <button type="button" data-draw-reference aria-pressed="false" class="btn btn-secondary">{{if .Design.Reference}}Replace reference line{{else}}Draw reference line{{end}}</button>
+          <label>Length <input type="number" step="any" data-reference-length class="input" {{with .Design.Reference}}value="{{.Length}}"{{end}}></label>
+          <label>Unit <select data-reference-unit class="select"><option value="ft">ft</option><option value="m"{{with .Design.Reference}}{{if eq .Unit "m"}} selected{{end}}{{end}}>m</option></select></label>
+          <button type="button" data-clear-reference class="btn btn-ghost" {{if not .Design.Reference}}disabled{{end}}>Clear reference</button>
+        </div>
+        <p data-reference-status role="status" class="text-sm"></p>
+      </section>
+      <section class="space-y-2" aria-labelledby="estimates-heading">
+        <h2 id="estimates-heading" class="font-semibold">Run estimates</h2>
+        <p data-estimates-status role="status" class="text-sm">{{if not .Design.Reference}}Set one reference measurement to see lengths and strand counts.{{else if not .Design.Layout}}Place lights to see run estimates.{{end}}</p>
+        <ol data-run-estimates class="space-y-2">{{range $i, $m := .Design.Estimates}}
+          <li class="list-decimal list-inside">{{printf "%.6g" $m.Length}} {{$m.Unit}} · {{$m.Strands}} {{if eq $m.Strands 1}}strand{{else}}strands{{end}}</li>{{end}}
+        </ol>
+      </section>
       <p class="text-sm text-base-content/70">Drag a light onto the photo, or select one and click the photo, then press Save.</p>
       {{template "partials/light-picker.html" .}}
       <div class="flex items-center gap-4">

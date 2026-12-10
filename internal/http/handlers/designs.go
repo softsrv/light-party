@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/softsrv/light-party/internal/app"
 	"github.com/softsrv/light-party/internal/catalog"
+	"github.com/softsrv/light-party/internal/design"
 	"github.com/softsrv/light-party/internal/http/middleware"
 )
 
@@ -22,7 +24,8 @@ type designServicer interface {
 	List(ctx context.Context, userID, photoID uuid.UUID) ([]app.Design, error)
 	Create(ctx context.Context, userID, photoID, submissionKey uuid.UUID, name string) (app.Design, error)
 	Get(ctx context.Context, userID, designID uuid.UUID) (app.EditorDesign, error)
-	SavePlacements(ctx context.Context, userID, designID uuid.UUID, layout []app.Placement) error
+	SavePlacements(ctx context.Context, userID, designID uuid.UUID, draft app.DesignDraft) error
+	Preview(ctx context.Context, userID, designID uuid.UUID, draft app.DesignDraft) ([]design.Measurement, error)
 }
 
 type designListPage struct {
@@ -43,7 +46,10 @@ type designEditorPage struct {
 	MaxPlacements int
 	// LayoutJSON is the saved layout the editor script starts from, in the
 	// same shape the save route accepts.
-	LayoutJSON string
+	LayoutJSON    string
+	ReferenceJSON string
+	EstimatesJSON string
+	ReferenceLine *design.Segment // percentages for SVG
 	// Geometry sizes the server-drawn marks; GeometryJSON is the same value
 	// rendered for design-editor.js, which draws marks from it and keeps no
 	// copy of its own.
@@ -199,12 +205,12 @@ func (h *DesignHandler) Editor(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	design, err := h.designs.Get(r.Context(), user.ID, id)
+	owned, err := h.designs.Get(r.Context(), user.ID, id)
 	if err != nil {
 		writeDesignError(w, r, err)
 		return
 	}
-	layout := design.Layout
+	layout := owned.Layout
 	if layout == nil {
 		layout = []app.Placement{}
 	}
@@ -222,8 +228,24 @@ func (h *DesignHandler) Editor(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 		return
 	}
+	refJSON, err := json.Marshal(owned.Reference)
+	if err != nil {
+		writeDesignError(w, r, err)
+		return
+	}
+	estimatesJSON, err := json.Marshal(owned.Estimates)
+	if err != nil {
+		writeDesignError(w, r, err)
+		return
+	}
+	var line *design.Segment
+	if ref := owned.Reference; ref != nil {
+		line = &design.Segment{X1: ref.X1 * 100, Y1: ref.Y1 * 100, X2: ref.X2 * 100, Y2: ref.Y2 * 100}
+	}
+	w.Header().Set("Cache-Control", "no-store")
 	h.renderer.Page(w, http.StatusOK, "designs/editor.html", designEditorPage{
-		User: user, Design: design, Marks: placementMarks(layout),
+		User: user, Design: owned, Marks: placementMarks(layout),
+		ReferenceJSON: string(refJSON), EstimatesJSON: string(estimatesJSON), ReferenceLine: line,
 		Lights: catalog.All(), MaxPlacements: app.MaxDesignPlacements, LayoutJSON: string(layoutJSON),
 		Geometry: editorMarkGeometry, GeometryJSON: string(geometryJSON),
 	})
@@ -234,10 +256,48 @@ func (h *DesignHandler) SavePlacements(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	draft, ok := readDesignDraft(w, r)
+	if !ok {
+		return
+	}
+	if err := h.designs.SavePlacements(r.Context(), user.ID, id, draft); err != nil {
+		writeDesignError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *DesignHandler) Preview(w http.ResponseWriter, r *http.Request) {
+	user, id, ok := designRequest(w, r)
+	if !ok {
+		return
+	}
+	draft, ok := readDesignDraft(w, r)
+	if !ok {
+		return
+	}
+	estimates, err := h.designs.Preview(r.Context(), user.ID, id, draft)
+	if err != nil {
+		writeDesignError(w, r, err)
+		return
+	}
+	body, err := json.Marshal(estimates)
+	if err != nil {
+		writeDesignError(w, r, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	if _, err := w.Write(body); err != nil {
+		slog.WarnContext(r.Context(), "write design preview", "error", err)
+	}
+}
+
+func readDesignDraft(w http.ResponseWriter, r *http.Request) (app.DesignDraft, bool) {
 	typ, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || typ != "application/json" {
 		http.Error(w, "Send a layout with Content-Type application/json.", http.StatusUnsupportedMediaType)
-		return
+		return app.DesignDraft{}, false
 	}
 	// Read to EOF within the router's cap before accepting any JSON, including
 	// trailing whitespace. An oversized body never reaches the service.
@@ -246,24 +306,20 @@ func (h *DesignHandler) SavePlacements(w http.ResponseWriter, r *http.Request) {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			http.Error(w, "Layout body is too large.", http.StatusRequestEntityTooLarge)
-			return
+			return app.DesignDraft{}, false
 		}
 		http.Error(w, "Could not read layout body.", http.StatusBadRequest)
-		return
+		return app.DesignDraft{}, false
 	}
-	layout, err := decodePlacements(body)
+	draft, err := decodeDesignDraft(body)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
+		return app.DesignDraft{}, false
 	}
-	if err := h.designs.SavePlacements(r.Context(), user.ID, id, layout); err != nil {
-		writeDesignError(w, r, err)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
+	return draft, true
 }
 
-func decodePlacements(body []byte) ([]app.Placement, error) {
+func decodeDesignDraft(body []byte) (app.DesignDraft, error) {
 	// Pointers distinguish absent or null fields from valid zero coordinates.
 	type placementInput struct {
 		LightID *string  `json:"light_id"`
@@ -274,21 +330,51 @@ func decodePlacements(body []byte) ([]app.Placement, error) {
 	}
 	var input struct {
 		Placements *[]placementInput `json:"placements"`
+		Reference  jsontext.Value    `json:"reference"`
 	}
 	if err := json.Unmarshal(body, &input, json.RejectUnknownMembers(true)); err != nil {
-		return nil, errors.New("invalid JSON layout: expected a placements array of objects with string light_id and numeric x1, y1, x2, y2")
+		return app.DesignDraft{}, errors.New("invalid JSON layout: expected a placements array of objects with string light_id and numeric x1, y1, x2, y2, and an optional reference")
 	}
 	if input.Placements == nil {
-		return nil, errors.New("the placements field must be an array; use [] to clear the layout")
+		return app.DesignDraft{}, errors.New("the placements field must be an array; use [] to clear the layout")
 	}
-	layout := make([]app.Placement, 0, len(*input.Placements))
+	draft := app.DesignDraft{Layout: make([]app.Placement, 0, len(*input.Placements)), ReplaceReference: len(input.Reference) != 0}
 	for i, p := range *input.Placements {
 		if p.LightID == nil || p.X1 == nil || p.Y1 == nil || p.X2 == nil || p.Y2 == nil {
-			return nil, fmt.Errorf("placement %d requires light_id, x1, y1, x2 and y2", i+1)
+			return app.DesignDraft{}, fmt.Errorf("placement %d requires light_id, x1, y1, x2 and y2", i+1)
 		}
-		layout = append(layout, app.Placement{LightID: *p.LightID, X1: *p.X1, Y1: *p.Y1, X2: *p.X2, Y2: *p.Y2})
+		draft.Layout = append(draft.Layout, app.Placement{LightID: *p.LightID, X1: *p.X1, Y1: *p.Y1, X2: *p.X2, Y2: *p.Y2})
 	}
-	return layout, nil
+	if draft.ReplaceReference && input.Reference.Kind() != 'n' {
+		ref, err := decodeReference(input.Reference)
+		if err != nil {
+			return app.DesignDraft{}, err
+		}
+		draft.Reference = ref
+	}
+	return draft, nil
+}
+
+func decodeReference(raw jsontext.Value) (*design.Reference, error) {
+	var input struct {
+		X1     *float64 `json:"x1"`
+		Y1     *float64 `json:"y1"`
+		X2     *float64 `json:"x2"`
+		Y2     *float64 `json:"y2"`
+		Length *float64 `json:"length"`
+		Unit   *string  `json:"unit"`
+		PhotoW *int     `json:"photo_w"`
+		PhotoH *int     `json:"photo_h"`
+	}
+	if err := json.Unmarshal(raw, &input, json.RejectUnknownMembers(true)); err != nil ||
+		input.X1 == nil || input.Y1 == nil || input.X2 == nil || input.Y2 == nil ||
+		input.Length == nil || input.Unit == nil || input.PhotoW == nil || input.PhotoH == nil {
+		return nil, fmt.Errorf("%w: send x1, y1, x2, y2, length, unit and integer photo_w and photo_h", design.ErrInvalidReference)
+	}
+	return &design.Reference{
+		Segment: design.Segment{X1: *input.X1, Y1: *input.Y1, X2: *input.X2, Y2: *input.Y2},
+		Length:  *input.Length, Unit: *input.Unit, PhotoW: *input.PhotoW, PhotoH: *input.PhotoH,
+	}, nil
 }
 
 func designRequest(w http.ResponseWriter, r *http.Request) (app.User, uuid.UUID, bool) {
@@ -309,7 +395,7 @@ func writeDesignError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, app.ErrDesignNotFound):
 		http.NotFound(w, r)
-	case errors.Is(err, app.ErrDesignPlacementsInvalid):
+	case errors.Is(err, app.ErrDesignPlacementsInvalid), errors.Is(err, design.ErrInvalidReference):
 		http.Error(w, err.Error(), http.StatusBadRequest)
 	case errors.Is(err, app.ErrDesignInvalid):
 		http.Error(w, "Enter a design name of 1 to "+strconv.Itoa(app.MaxDesignNameLength)+" characters.", http.StatusBadRequest)
