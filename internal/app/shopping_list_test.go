@@ -66,6 +66,58 @@ func TestShoppingListGroupsRunsByLightInFirstAppearanceOrder(t *testing.T) {
 	}
 }
 
+// A point counts for first-appearance order even though it adds no strands.
+func TestShoppingListOrdersByFirstPlacementIncludingPoints(t *testing.T) {
+	point := func(id string) Placement {
+		return Placement{LightID: id, X1: 0.5, Y1: 0.5, X2: 0.5, Y2: 0.5}
+	}
+	for _, tc := range []struct {
+		name   string
+		layout []Placement
+		want   []string
+	}{
+		{"A point, B run, A run", []Placement{point(miniRed50), run(c9Warm25, 0.3), run(miniRed50, 0.6)}, []string{miniRed50, c9Warm25}},
+		{"A points twice, B run, A run", []Placement{point(miniRed50), point(miniRed50), run(c9Warm25, 0.3), run(miniRed50, 0.6)}, []string{miniRed50, c9Warm25}},
+		{"B run, A point, C run, A run", []Placement{run(c9Warm25, 0.3), point(miniRed50), run(icicleBlue, 0.2), run(miniRed50, 0.6)}, []string{c9Warm25, miniRed50, icicleBlue}},
+		{"A point only before B run", []Placement{point(miniRed50), run(c9Warm25, 0.3)}, []string{c9Warm25}},
+		{"A run, B point, A point", []Placement{run(miniRed50, 0.6), point(c9Warm25), point(miniRed50)}, []string{miniRed50}},
+		{"points only", []Placement{point(miniRed50), point(c9Warm25)}, []string{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			estimates, err := measureLayout(ref1000(design.Feet), tc.layout)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lines := ShoppingList(tc.layout, estimates)
+			got := make([]string, len(lines))
+			for i, l := range lines {
+				got[i] = l.Light.ID
+				if l.Strands == 0 {
+					t.Errorf("line %s has zero strands", l.Light.ID)
+				}
+			}
+			if len(got) != len(tc.want) {
+				t.Fatalf("order = %v, want %v", got, tc.want)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Fatalf("order = %v, want %v", got, tc.want)
+				}
+			}
+		})
+	}
+	// Totals ignore the point: A-point, B-run, A-run gives A only the run's strands.
+	layout := []Placement{point(miniRed50), run(c9Warm25, 0.3), run(miniRed50, 0.6)}
+	estimates, err := measureLayout(ref1000(design.Feet), layout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := ShoppingList(layout, estimates)
+	if lines[0].Strands != estimates[2].Strands || math.Abs(lines[0].Length-estimates[2].Length) > 1e-9 {
+		t.Fatalf("A line = %+v, want only the run's %d strands", lines[0], estimates[2].Strands)
+	}
+}
+
 func TestNewShoppingSummaryStates(t *testing.T) {
 	one := []Placement{run(c9Warm25, 0.3)}
 	point := []Placement{{LightID: c9Warm25, X1: 0.2, Y1: 0.2, X2: 0.2, Y2: 0.2}}

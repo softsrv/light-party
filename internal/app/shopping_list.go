@@ -27,25 +27,33 @@ type ShoppingSummary struct {
 }
 
 // ShoppingList groups the per-run estimates by catalog light, in the order each
-// light first appears in layout. Runs with zero strands (single points) add
-// nothing, and a light with no counted run gets no line. estimates[i] must
-// measure layout[i]; with no estimates (no reference) the list is empty.
+// light first appears in layout, counting every placement (a single point
+// included) for that order. Runs with zero strands (single points) add nothing
+// to the totals, and a light with no counted run gets no line. estimates[i]
+// must measure layout[i]; with no estimates (no reference) the list is empty.
 func ShoppingList(layout []Placement, estimates []design.Measurement) []ShoppingLine {
-	lines := []ShoppingLine{}
+	// Order is fixed over the whole layout before any zero-strand filter.
+	grouped := []ShoppingLine{}
 	index := map[string]int{}
 	for i, p := range layout {
-		if i >= len(estimates) || estimates[i].Strands == 0 {
-			continue
+		if i >= len(estimates) {
+			break
 		}
 		at, seen := index[p.LightID]
 		if !seen {
 			light, _ := catalog.Get(p.LightID)
-			at = len(lines)
+			at = len(grouped)
 			index[p.LightID] = at
-			lines = append(lines, ShoppingLine{Light: light, Unit: estimates[i].Unit})
+			grouped = append(grouped, ShoppingLine{Light: light, Unit: estimates[i].Unit})
 		}
-		lines[at].Strands += estimates[i].Strands
-		lines[at].Length += estimates[i].Length
+		grouped[at].Strands += estimates[i].Strands
+		grouped[at].Length += estimates[i].Length
+	}
+	lines := []ShoppingLine{}
+	for _, l := range grouped {
+		if l.Strands > 0 {
+			lines = append(lines, l)
+		}
 	}
 	return lines
 }
