@@ -14,7 +14,6 @@ import (
 
 	"github.com/softsrv/light-party/internal/app"
 	"github.com/softsrv/light-party/internal/auth"
-	"github.com/softsrv/light-party/internal/db"
 	"github.com/softsrv/light-party/internal/http/handlers"
 	"github.com/softsrv/light-party/internal/http/middleware"
 )
@@ -23,7 +22,7 @@ import (
 // AuthHandler depends on. Each behavior is a function field so individual tests
 // can inject exactly the outcome they need.
 type stubAuthService struct {
-	registerFn   func(context.Context, string, string) (db.User, error)
+	registerFn   func(context.Context, string, string) (app.User, error)
 	loginFn      func(context.Context, string, string, app.DeviceMeta) (app.TokenResult, error)
 	logoutFn     func(context.Context, string) error
 	refreshFn    func(context.Context, string, app.DeviceMeta) (app.TokenResult, error)
@@ -33,11 +32,11 @@ type stubAuthService struct {
 	resendFn     func(context.Context, uuid.UUID) error
 }
 
-func (s *stubAuthService) Register(ctx context.Context, email, password string) (db.User, error) {
+func (s *stubAuthService) Register(ctx context.Context, email, password string) (app.User, error) {
 	if s.registerFn != nil {
 		return s.registerFn(ctx, email, password)
 	}
-	return db.User{}, nil
+	return app.User{}, nil
 }
 
 func (s *stubAuthService) Login(ctx context.Context, email, password string, m app.DeviceMeta) (app.TokenResult, error) {
@@ -201,8 +200,8 @@ func TestLogin_AccountLockedNonHTMXReturns423(t *testing.T) {
 func TestRegister_SuccessSetsCookiesAndRedirects(t *testing.T) {
 	t.Parallel()
 	stub := &stubAuthService{
-		registerFn: func(context.Context, string, string) (db.User, error) {
-			return db.User{ID: uuid.New(), Email: "a@b.com"}, nil
+		registerFn: func(context.Context, string, string) (app.User, error) {
+			return app.User{ID: uuid.New(), Email: "a@b.com"}, nil
 		},
 		loginFn: func(context.Context, string, string, app.DeviceMeta) (app.TokenResult, error) {
 			return okTokens(false), nil
@@ -294,7 +293,7 @@ func TestResendVerification_Success(t *testing.T) {
 	}
 	h := handlers.NewAuthHandler(stub, newTestRenderer(t), false, 0)
 
-	fetcher := &handlerUserFetcher{user: db.User{ID: userID, Email: "a@b.com", EmailVerified: false}}
+	fetcher := &handlerUserFetcher{user: app.User{ID: userID, Email: "a@b.com", EmailVerified: false}}
 	protected := middleware.Authenticate(fetcher, testJWTSecret)(http.HandlerFunc(h.ResendVerification))
 
 	tp, err := auth.IssueAccessToken(userID, "a@b.com", testJWTSecret, 15*time.Minute)
@@ -350,10 +349,10 @@ func TestForgotPassword_AlwaysOKSameBody(t *testing.T) {
 
 // handlerUserFetcher satisfies middleware.UserFetcher for context population.
 type handlerUserFetcher struct {
-	user db.User
+	user app.User
 	err  error
 }
 
-func (f *handlerUserFetcher) GetUserByID(context.Context, uuid.UUID) (db.User, error) {
+func (f *handlerUserFetcher) GetByID(context.Context, uuid.UUID) (app.User, error) {
 	return f.user, f.err
 }
