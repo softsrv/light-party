@@ -1,21 +1,28 @@
 package docs_test
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"unicode"
 
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/ast"
+	"github.com/yuin/goldmark/extension"
+	east "github.com/yuin/goldmark/extension/ast"
 	"github.com/yuin/goldmark/text"
 )
 
 const templatePurpose = "A production-ready web application built for longevity"
 
-// markdown is the one CommonMark parser every rendered check goes through.
-var markdown = goldmark.New()
+// markdown is the one parser every rendered check goes through: CommonMark
+// plus GFM tables, so a table is read as rows and cells.
+var markdown = goldmark.New(goldmark.WithExtensions(extension.Table))
 
 // parsed is a document as CommonMark renders it: its source and its AST.
 type parsed struct {
@@ -390,4 +397,725 @@ func TestScopeDocs(t *testing.T) {
 			}
 		})
 	}
+}
+
+// ── docs/05-infrastructure.md against the Dockerfile and the Makefile ──────
+
+var (
+	uidRe       = regexp.MustCompile(`\b(UID|GID)\s*[:=]?\s*(\d+)`)
+	userRe      = regexp.MustCompile(`\bUSER\s+(\d+)(?::(\d+))?`)
+	entryRe     = regexp.MustCompile(`\bENTRYPOINT\s*(\[[^\]]*\])`)
+	buildOutRe  = regexp.MustCompile(`\bgo build\b.*?\s-o\s+(\S+)`)
+	latestRe    = regexp.MustCompile(`(?:^|[^\w./-])([a-z][\w./-]*[\w]):latest\b`)
+	appImageRe  = regexp.MustCompile(`(?:^|[^\w./-])([a-z][\w./-]*[\w]):(dev|prod)\b`)
+	makeWordRe  = regexp.MustCompile(`(?:^|[^\w.-])make[ \t]+([A-Za-z][\w-]*)`)
+	makeVarRe   = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)\s*:?=\s*(.*?)\s*$`)
+	makeRuleRe  = regexp.MustCompile(`^([a-z][a-z0-9-]*)\s*:(?:[^=]|$)`)
+	makeRefRe   = regexp.MustCompile(`\$\(([A-Za-z_][A-Za-z0-9_]*)\)`)
+	appTagInRun = regexp.MustCompile(`(?:^|[^\w./-])([a-z][\w./-]*[\w]:(?:dev|prod))\b`)
+)
+
+// collector gathers what a reader sees in a document as entries: a run of
+// consecutive text nodes is one entry, each code span is its own entry and
+// each line of a code block is its own entry. Headings, HTML blocks and raw
+// HTML (comments) contribute nothing.
+type collector struct {
+	src []byte
+	out []string
+	run strings.Builder
+}
+
+func (c *collector) flush() {
+	if c.run.Len() > 0 {
+		c.out = append(c.out, c.run.String())
+		c.run.Reset()
+	}
+}
+
+func (c *collector) node(n ast.Node) {
+	switch t := n.(type) {
+	case *ast.Heading, *ast.HTMLBlock, *ast.RawHTML:
+		c.flush()
+	case *ast.Text:
+		c.run.Write(t.Value(c.src))
+		if t.SoftLineBreak() || t.HardLineBreak() {
+			c.run.WriteByte('\n')
+		}
+	case *ast.String:
+		c.run.Write(t.Value)
+	case *ast.CodeSpan:
+		c.flush()
+		c.out = append(c.out, textOf(t, c.src))
+	case *ast.CodeBlock, *ast.FencedCodeBlock:
+		c.flush()
+		lines := t.Lines()
+		for i := 0; i < lines.Len(); i++ {
+			seg := lines.At(i)
+			c.out = append(c.out, strings.TrimRight(string(seg.Value(c.src)), "\r\n"))
+		}
+	default:
+		c.flush()
+		for ch := n.FirstChild(); ch != nil; ch = ch.NextSibling() {
+			c.node(ch)
+		}
+		c.flush()
+	}
+}
+
+// visible returns the entries a reader sees under nodes.
+func visible(nodes []ast.Node, src []byte) []string {
+	c := &collector{src: src}
+	for _, n := range nodes {
+		c.node(n)
+	}
+	c.flush()
+	return c.out
+}
+
+// codeSpans returns the text of each code span under n.
+func codeSpans(n ast.Node, src []byte) []string {
+	var out []string
+	_ = ast.Walk(n, func(c ast.Node, entering bool) (ast.WalkStatus, error) {
+		if s, ok := c.(*ast.CodeSpan); ok && entering {
+			out = append(out, textOf(s, src))
+			return ast.WalkSkipChildren, nil
+		}
+		return ast.WalkContinue, nil
+	})
+	return out
+}
+
+// dockerFacts are the values the Dockerfile fixes.
+type dockerFacts struct {
+	images     map[string]string // FROM repo -> tag
+	uid, gid   string
+	entrypoint []string
+	buildOut   []string // every `go build -o` output path
+}
+
+// joinContinuations folds backslash-continued lines into one.
+func joinContinuations(s string) string { return strings.ReplaceAll(s, "\\\n", " ") }
+
+func parseDockerfile(src string) (dockerFacts, error) {
+	d := dockerFacts{images: map[string]string{}}
+	for _, line := range strings.Split(joinContinuations(src), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 2 || strings.HasPrefix(f[0], "#") {
+			continue
+		}
+		switch strings.ToUpper(f[0]) {
+		case "FROM":
+			for _, a := range f[1:] {
+				if strings.HasPrefix(a, "--") {
+					continue
+				}
+				repo, tag := a, "latest"
+				if i := strings.LastIndex(a, ":"); i > strings.LastIndex(a, "/") {
+					repo, tag = a[:i], a[i+1:]
+				}
+				d.images[repo] = tag
+				break
+			}
+		case "USER":
+			d.uid, d.gid, _ = strings.Cut(f[1], ":")
+		case "ENTRYPOINT":
+			if err := json.Unmarshal([]byte(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), f[0]))), &d.entrypoint); err != nil {
+				return d, fmt.Errorf("Dockerfile ENTRYPOINT is not exec form: %w", err)
+			}
+		case "RUN":
+			if m := buildOutRe.FindStringSubmatch(line); m != nil {
+				d.buildOut = append(d.buildOut, m[1])
+			}
+		}
+	}
+	switch {
+	case len(d.images) == 0:
+		return d, errors.New("Dockerfile has no FROM")
+	case d.uid == "":
+		return d, errors.New("Dockerfile has no USER")
+	case len(d.entrypoint) == 0:
+		return d, errors.New("Dockerfile has no ENTRYPOINT")
+	}
+	return d, nil
+}
+
+// makeFacts are the targets of a Makefile and their expanded recipes.
+type makeFacts struct {
+	order   []string
+	recipes map[string][]string // target -> recipe lines, variables expanded, @-+ stripped
+}
+
+func normalizeSpace(s string) string { return strings.Join(strings.Fields(s), " ") }
+
+func parseMakefile(src string) (makeFacts, error) {
+	m := makeFacts{recipes: map[string][]string{}}
+	vars := map[string]string{}
+	type rawRule struct {
+		name  string
+		lines []string
+	}
+	var rules []rawRule
+	current := -1
+	for _, line := range strings.Split(joinContinuations(src), "\n") {
+		switch {
+		case strings.HasPrefix(line, "\t"):
+			if current >= 0 {
+				rules[current].lines = append(rules[current].lines, line)
+			}
+		case strings.TrimSpace(line) == "" || strings.HasPrefix(line, "#"):
+		default:
+			current = -1
+			if v := makeVarRe.FindStringSubmatch(line); v != nil {
+				vars[v[1]] = v[2]
+			} else if r := makeRuleRe.FindStringSubmatch(line); r != nil {
+				rules = append(rules, rawRule{name: r[1]})
+				current = len(rules) - 1
+			}
+		}
+	}
+	expand := func(s string) string {
+		for range 8 {
+			next := makeRefRe.ReplaceAllStringFunc(s, func(ref string) string {
+				if v, ok := vars[makeRefRe.FindStringSubmatch(ref)[1]]; ok {
+					return v
+				}
+				return ref
+			})
+			if next == s {
+				break
+			}
+			s = next
+		}
+		return s
+	}
+	for _, r := range rules {
+		m.order = append(m.order, r.name)
+		for _, l := range r.lines {
+			l = strings.TrimLeft(normalizeSpace(expand(l)), "@-+ ")
+			if l != "" {
+				m.recipes[r.name] = append(m.recipes[r.name], l)
+			}
+		}
+	}
+	if len(m.order) == 0 {
+		return m, errors.New("Makefile defines no targets")
+	}
+	return m, nil
+}
+
+// devOnly reports whether a recipe line of the target runs through docker
+// compose, i.e. needs the dev stack.
+func (m makeFacts) devOnly(target string) bool {
+	for _, l := range m.recipes[target] {
+		if strings.HasPrefix(l, "docker compose") {
+			return true
+		}
+	}
+	return false
+}
+
+// all returns every recipe line of every target.
+func (m makeFacts) all() []string {
+	var out []string
+	for _, t := range m.order {
+		out = append(out, m.recipes[t]...)
+	}
+	return out
+}
+
+// pieceOf reports whether span is a piece of one of the recipe lines: its
+// text appears in the line, and the parts around each "…" appear in order.
+func pieceOf(lines []string, span string) bool {
+	parts := strings.Split(normalizeSpace(span), "…")
+	for _, l := range lines {
+		pos, ok := 0, true
+		for _, p := range parts {
+			p = strings.TrimSpace(p)
+			if p == "" {
+				continue
+			}
+			i := strings.Index(l[pos:], p)
+			if i < 0 {
+				ok = false
+				break
+			}
+			pos += i + len(p)
+		}
+		if ok {
+			return true
+		}
+	}
+	return false
+}
+
+// checkMakeRows reads the table rows under nodes: each row's first cell names
+// make targets, each code span of its second cell is a piece of those targets'
+// recipes. It returns the targets documented.
+func checkMakeRows(nodes []ast.Node, src []byte, m makeFacts, bad func(string, ...any)) map[string]bool {
+	documented := map[string]bool{}
+	for _, n := range nodes {
+		_ = ast.Walk(n, func(c ast.Node, entering bool) (ast.WalkStatus, error) {
+			row, ok := c.(*east.TableRow)
+			if !ok || !entering {
+				return ast.WalkContinue, nil
+			}
+			var cells []ast.Node
+			for cell := row.FirstChild(); cell != nil; cell = cell.NextSibling() {
+				cells = append(cells, cell)
+			}
+			if len(cells) < 2 {
+				bad("Makefile table row %q has no command cell", textOf(row, src))
+				return ast.WalkSkipChildren, nil
+			}
+			var targets []string
+			args := map[string]string{}
+			for _, span := range codeSpans(cells[0], src) {
+				f := strings.Fields(span)
+				if len(f) > 0 && f[0] == "make" {
+					f = f[1:]
+				}
+				if len(f) == 0 {
+					continue
+				}
+				if _, ok := m.recipes[f[0]]; !ok {
+					bad("doc documents make target %q, the Makefile defines no such target", f[0])
+					continue
+				}
+				documented[f[0]] = true
+				targets = append(targets, f[0])
+				for _, a := range f[1:] {
+					if k, v, ok := strings.Cut(a, "="); ok {
+						args[k] = v
+					}
+				}
+			}
+			if len(targets) == 0 {
+				bad("Makefile table row %q names no make target in a code span", textOf(cells[0], src))
+				return ast.WalkSkipChildren, nil
+			}
+			var lines []string
+			for _, t := range targets {
+				for _, l := range m.recipes[t] {
+					for k, v := range args {
+						l = strings.ReplaceAll(l, "$("+k+")", v)
+					}
+					lines = append(lines, l)
+				}
+			}
+			for _, span := range codeSpans(cells[1], src) {
+				if !pieceOf(lines, span) {
+					bad("doc shows %q for make %s, which is not part of the Makefile recipe %q", span, strings.Join(targets, "/"), lines)
+				}
+			}
+			return ast.WalkSkipChildren, nil
+		})
+	}
+	return documented
+}
+
+// checkInfraCode requires docs/05 to agree with the Dockerfile and the
+// Makefile it is given: every UID/GID/USER, image tag, ENTRYPOINT, build
+// output path and `make <target>` a reader sees equals the value derived from
+// them, the Makefile section documents every target, the .dockerignore
+// section links the file instead of copying it, and the production checklist
+// names no dev-only target. Headings and HTML comments show nothing.
+func checkInfraCode(doc, dockerfile, makefile string) error {
+	d, err := parseDockerfile(dockerfile)
+	if err != nil {
+		return err
+	}
+	m, err := parseMakefile(makefile)
+	if err != nil {
+		return err
+	}
+	var problems []string
+	bad := func(format string, args ...any) { problems = append(problems, fmt.Sprintf(format, args...)) }
+
+	p := parse(doc)
+	top := blocks(p)
+	entries := visible(top, p.src)
+
+	appImages := map[string]bool{}
+	buildOut := append([]string(nil), d.buildOut...)
+	for _, l := range m.all() {
+		for _, a := range appTagInRun.FindAllStringSubmatch(l, -1) {
+			appImages[a[1]] = true
+		}
+		if o := buildOutRe.FindStringSubmatch(l); o != nil {
+			buildOut = append(buildOut, o[1])
+		}
+	}
+	fromRes := map[string]*regexp.Regexp{}
+	for repo := range d.images {
+		fromRes[repo] = regexp.MustCompile(`(?:^|[^\w./-])` + regexp.QuoteMeta(repo) + `:(\w(?:[\w.-]*\w)?)`)
+	}
+
+	for _, e := range entries {
+		for _, u := range uidRe.FindAllStringSubmatch(e, -1) {
+			want := d.uid
+			if u[1] == "GID" {
+				want = d.gid
+			}
+			if u[2] != want {
+				bad("doc says %s %s, the Dockerfile USER sets %q", u[1], u[2], want)
+			}
+		}
+		for _, u := range userRe.FindAllStringSubmatch(e, -1) {
+			if u[1] != d.uid || (u[2] != "" && u[2] != d.gid) {
+				bad("doc says USER %s:%s, the Dockerfile USER is %s:%s", u[1], u[2], d.uid, d.gid)
+			}
+		}
+		for repo, re := range fromRes {
+			for _, r := range re.FindAllStringSubmatch(e, -1) {
+				if r[1] != d.images[repo] {
+					bad("doc says base image %s:%s, the Dockerfile uses %s:%s", repo, r[1], repo, d.images[repo])
+				}
+			}
+		}
+		for _, r := range latestRe.FindAllStringSubmatch(e, -1) {
+			if _, ok := d.images[r[1]]; !ok {
+				bad("doc says image %s:latest, the Dockerfile builds on none named %s", r[1], r[1])
+			}
+		}
+		for _, r := range appImageRe.FindAllStringSubmatch(e, -1) {
+			if !appImages[r[1]+":"+r[2]] {
+				bad("doc says image %s:%s, the Makefile builds none by that name", r[1], r[2])
+			}
+		}
+		for _, r := range entryRe.FindAllStringSubmatch(e, -1) {
+			var args []string
+			if err := json.Unmarshal([]byte(r[1]), &args); err != nil || strings.Join(args, " ") != strings.Join(d.entrypoint, " ") {
+				bad("doc says ENTRYPOINT %s, the Dockerfile has %q", r[1], d.entrypoint)
+			}
+		}
+		for _, r := range buildOutRe.FindAllStringSubmatch(e, -1) {
+			if !slices.Contains(buildOut, r[1]) {
+				bad("doc says go build -o %s, the Dockerfile and Makefile build to %q", r[1], buildOut)
+			}
+		}
+		for _, r := range makeWordRe.FindAllStringSubmatch(e, -1) {
+			if _, ok := m.recipes[r[1]]; !ok {
+				bad("doc says make %s, the Makefile defines no target %q", r[1], r[1])
+			}
+		}
+	}
+
+	if body, found := section(top, p.src, 2, "Makefile"); !found {
+		bad("missing heading %q", "## Makefile")
+	} else {
+		documented := checkMakeRows(body, p.src, m, bad)
+		for _, t := range m.order {
+			if !documented[t] {
+				bad("Makefile target %q is not documented in a table row of ## Makefile", t)
+			}
+		}
+	}
+
+	if body, found := section(top, p.src, 3, ".dockerignore"); !found {
+		bad("missing heading %q", "### .dockerignore")
+	} else {
+		if !hasLink(body, "../.dockerignore") {
+			bad("### .dockerignore: no link to %q", "../.dockerignore")
+		}
+		for _, n := range body {
+			_ = ast.Walk(n, func(c ast.Node, entering bool) (ast.WalkStatus, error) {
+				switch c.(type) {
+				case *ast.CodeBlock, *ast.FencedCodeBlock:
+					bad("### .dockerignore holds a code block; the file is the one owner of its listing")
+				}
+				return ast.WalkContinue, nil
+			})
+		}
+	}
+
+	if body, found := section(top, p.src, 2, "Production Deployment Checklist"); !found {
+		bad("missing heading %q", "## Production Deployment Checklist")
+	} else {
+		decided := false
+		for _, e := range visible(body, p.src) {
+			low := strings.ToLower(e)
+			if strings.Contains(low, "migrations") && strings.Contains(low, "not decided yet") {
+				decided = true
+			}
+			for _, r := range makeWordRe.FindAllStringSubmatch(e, -1) {
+				if m.devOnly(r[1]) {
+					bad("production checklist names make %s, which runs through docker compose and works only on the dev stack", r[1])
+				}
+			}
+		}
+		if !decided {
+			bad("production checklist must say production migrations are not decided yet")
+		}
+	}
+
+	if len(problems) > 0 {
+		return errors.New(strings.Join(problems, "; "))
+	}
+	return nil
+}
+
+// ticks turns ^ into a backtick so fixtures can hold Markdown code spans.
+func ticks(s string) string { return strings.ReplaceAll(s, "^", "`") }
+
+var goodDockerfile = "FROM golang:1.27-alpine AS builder\n" +
+	"WORKDIR /build\n" +
+	"RUN CGO_ENABLED=0 go build \\\n" +
+	"      -ldflags=\"-s -w\" \\\n" +
+	"      -o /build/bin/demo \\\n" +
+	"      ./cmd/app\n" +
+	"\n" +
+	"# runtime\n" +
+	"FROM gcr.io/distroless/static:latest\n" +
+	"WORKDIR /app\n" +
+	"USER 4242:4243\n" +
+	"COPY --from=builder /build/bin/demo ./demo\n" +
+	"ENTRYPOINT [\"./demo\"]\n"
+
+var goodMakefile = "APP_NAME := demo\n" +
+	"BIN_DIR  := ./out\n" +
+	"DEV_COMPOSE := docker compose -f c.yaml\n" +
+	"DEV_EXEC := $(DEV_COMPOSE) exec app\n" +
+	"GEN := gen.txt\n" +
+	"\n" +
+	".PHONY: build prod clean migrate-up migrate-new\n" +
+	"\n" +
+	"# build it\n" +
+	"build:\n" +
+	"\tgo build -o $(BIN_DIR)/$(APP_NAME) ./cmd/app\n" +
+	"\n" +
+	"$(GEN):\n" +
+	"\ttouch $(GEN)\n" +
+	"\n" +
+	"prod:\n" +
+	"\tdocker build -t $(APP_NAME):prod \\\n" +
+	"\t  .\n" +
+	"\n" +
+	"clean:\n" +
+	"\trm -rf $(BIN_DIR)\n" +
+	"\n" +
+	"migrate-up:\n" +
+	"\t$(DEV_EXEC) sh -c 'migrate up'\n" +
+	"\n" +
+	"migrate-new:\n" +
+	"\t@test -n \"$(NAME)\" || exit 1\n" +
+	"\t$(DEV_COMPOSE) run --rm app migrate create -seq $(NAME)\n"
+
+var goodInfraDoc = ticks(`# I
+
+## Docker
+
+~~~
+Stage 1: builder
+  Base:    golang:1.27-alpine
+  Step:    go build -ldflags="-s -w" -o /build/bin/demo ./cmd/app
+Stage 2: runtime
+  Base:    gcr.io/distroless/static:latest
+  Run as UID 4242, GID 4243
+  USER 4242:4243
+  ENTRYPOINT ["./demo"]
+~~~
+
+The container runs as UID 4242. The ^demo:prod^ image is built by ^make prod^.
+
+### ^.dockerignore^
+
+The list lives in [^.dockerignore^](../.dockerignore).
+
+## Makefile
+
+All workflows are driven by ^make^. No ^bash^ scripts.
+
+| Target | Command / Behavior |
+|---|---|
+| ^make build^ | ^go build -o ./out/demo ./cmd/app^ |
+| ^make prod^ | ^docker build -t demo:prod .^ |
+| ^make clean^ | ^rm -rf ./out^ |
+| ^make migrate-up^ | ^migrate … up^, run inside the dev app container |
+| ^make migrate-new NAME=x^ | ^migrate create -seq x^, in a throwaway dev container |
+
+## Environment Variables
+
+| Variable | Notes |
+|---|---|
+| ^APP_ENV^ | ^production^ enables JSON logs |
+| ^GET /health^ | Always 200 |
+
+## Production Deployment Checklist
+
+- ^APP_ENV=production^ is set
+- Migrations are applied before traffic; how is not decided yet (see [Release](#release))
+- Container runs as UID 4242
+`)
+
+// infraInput is one run of the guard: a doc, a Dockerfile and a Makefile.
+type infraInput struct{ doc, dockerfile, makefile string }
+
+// TestInfraMatchesCode runs the guard over fixtures that must fail, each
+// naming the context of a stale value, then over the real files.
+func TestInfraMatchesCode(t *testing.T) {
+	t.Parallel()
+
+	good := infraInput{goodInfraDoc, goodDockerfile, goodMakefile}
+	swap := func(s, old, repl string) string {
+		old, repl = ticks(old), ticks(repl)
+		if strings.Count(s, old) != 1 {
+			t.Fatalf("fixture text %q must occur exactly once", old)
+		}
+		return strings.Replace(s, old, repl, 1)
+	}
+	doc := func(old, repl string) infraInput {
+		return infraInput{swap(goodInfraDoc, old, repl), goodDockerfile, goodMakefile}
+	}
+	docker := func(old, repl string) infraInput {
+		return infraInput{goodInfraDoc, swap(goodDockerfile, old, repl), goodMakefile}
+	}
+	mk := func(old, repl string) infraInput {
+		return infraInput{goodInfraDoc, goodDockerfile, swap(goodMakefile, old, repl)}
+	}
+	// stale is the guard's worst-case hidden value set: one of each kind.
+	const stale = "UID 1000, USER 1000, demo-old:prod, alpine:latest, golang:1.20-alpine, ENTRYPOINT [\"/app/bin/demo\"], go build -o bin/demo ./cmd/app, make deploy"
+
+	alsoGood := map[string]infraInput{
+		"stale values only in an html comment": doc("## Makefile\n", "<!--\n"+stale+"\n| ^make deploy^ | ^x^ |\n-->\n\n## Makefile\n"),
+		"stale values only in a heading":       doc("## Makefile\n", "### "+stale+"\n\n## Makefile\n"),
+		"stale values in an inline comment":    doc("The container runs", "<!-- "+stale+" --> The container runs"),
+		"a target row only in a comment before the table": doc("| Target | Command / Behavior |",
+			"<!-- | ^make deploy^ | ^x^ | -->\n\n| Target | Command / Behavior |"),
+		"make and bash spans adjacent":    doc("^make^. No ^bash^ scripts.", "^make^ ^bash^ scripts."),
+		"remake is not a make command":    doc("The container runs", "A remake of the container runs"),
+		"table outside Makefile section":  doc("| ^GET /health^ | Always 200 |", "| ^GET /health^ | Always 200 |\n| ^DATABASE_URL^ | ^postgres://h:5432/db^ |"),
+		"ellipsis span in order":          doc("^migrate … up^", "^migrate … up^ and ^sh … migrate^"),
+		"tag of an unrelated repo is not": doc("The container runs", "The container (^other:1.2^) runs"),
+	}
+
+	bad := map[string]infraInput{
+		"UID in prose":                        doc("The container runs as UID 4242.", "The container runs as UID 1000."),
+		"UID in fence":                        doc("Run as UID 4242, GID 4243", "Run as UID 1000, GID 4243"),
+		"GID in fence":                        doc("GID 4243", "GID 1000"),
+		"USER in fence":                       doc("USER 4242:4243", "USER 1000"),
+		"USER gid in fence":                   doc("USER 4242:4243", "USER 4242:1000"),
+		"UID in code span":                    doc("The container runs", "The container (^UID 1000^) runs"),
+		"UID in table cell":                   doc("run inside the dev app container", "run as UID 1000"),
+		"UID in checklist":                    doc("Container runs as UID 4242", "Container runs as UID 1000"),
+		"UID in indented code":                doc("The container runs", "    UID 1000\n\nThe container runs"),
+		"app image in code span":              doc("^demo:prod^", "^app:prod^"),
+		"app image in prose":                  doc("The container runs", "Image demo:dev runs"),
+		"app image in fence":                  doc("  USER 4242:4243\n", "  USER 4242:4243\n  Image: other:prod\n"),
+		"app image in table cell":             doc("in a throwaway dev container", "in a throwaway dev container for app:dev"),
+		"base image tag in fence":             doc("golang:1.27-alpine\n  Step", "golang:1.20-alpine\n  Step"),
+		"base image tag in prose":             doc("The container runs", "Built on golang:1.20-alpine, the container runs"),
+		"base image tag in span":              doc("The container runs", "The container (^gcr.io/distroless/static:1^) runs"),
+		"alpine alternative in fence":         doc("static:latest\n", "static:latest (or alpine:latest)\n"),
+		"alpine alternative in prose":         doc("The container runs", "Or alpine:latest. The container runs"),
+		"ENTRYPOINT in fence":                 doc(`ENTRYPOINT ["./demo"]`, `ENTRYPOINT ["/app/bin/demo"]`),
+		"ENTRYPOINT in prose":                 doc("The container runs", `ENTRYPOINT ["./app"] runs`),
+		"ENTRYPOINT in span":                  doc("The container runs", `The ^ENTRYPOINT ["./app"]^ runs`),
+		"build -o in fence":                   doc("-o /build/bin/demo", "-o /app/bin/demo"),
+		"build -o in span":                    doc("The container runs", "The ^go build -o bin/app ./cmd/app^ runs"),
+		"build -o in prose":                   doc("The container runs", "go build -o bin/app ./cmd/app runs"),
+		"build -o in table cell":              doc("^go build -o ./out/demo ./cmd/app^", "^go build -o ./out/demo ./cmd/app^ or go build -o bin/app"),
+		"make target in prose":                doc("The container runs", "Run make deploy. The container runs"),
+		"make target in fence":                doc("  USER 4242:4243\n", "  USER 4242:4243\n  make deploy\n"),
+		"make target in span":                 doc("The container runs", "The ^make deploy^ container runs"),
+		"make target in table cell":           doc("in a throwaway dev container", "in a throwaway dev container, then make deploy"),
+		"make target in first cell":           doc("| ^make clean^ | ^rm -rf ./out^ |", "| ^make clean^ | ^rm -rf ./out^ |\n| ^make deploy^ | ^x^ |"),
+		"make followed by a word":             doc("The container runs", "Make sure; make sure the container runs"),
+		"row span not in the recipe":          doc("^rm -rf ./out^", "^rm -rf bin/^"),
+		"row span of a wrong ellipsis":        doc("^migrate … up^", "^up … migrate^"),
+		"row param not in the recipe":         doc("^migrate create -seq x^", "^migrate create -seq y^"),
+		"row without a target span":           doc("| ^make clean^ |", "| clean |"),
+		"target undocumented":                 doc("| ^make clean^ | ^rm -rf ./out^ |\n", ""),
+		"target only in a comment":            doc("| ^make clean^ | ^rm -rf ./out^ |", "<!-- | ^make clean^ | ^rm -rf ./out^ | -->"),
+		"target only in a heading":            doc("| ^make clean^ | ^rm -rf ./out^ |", "### ^make clean^"),
+		"no Makefile section":                 doc("## Makefile", "## Make"),
+		"dev-only target in checklist":        doc("- ^APP_ENV=production^ is set", "- ^APP_ENV=production^ is set\n- Run ^make migrate-up^"),
+		"dev-only target with a first-line @": doc("- ^APP_ENV=production^ is set", "- ^APP_ENV=production^ is set\n- Run ^make migrate-new^"),
+		"checklist gives a process":           doc("how is not decided yet", "run the migrate tool"),
+		"checklist missing":                   doc("## Production Deployment Checklist", "## Checklist"),
+		"dockerignore not linked":             doc("[^.dockerignore^](../.dockerignore)", "^.dockerignore^"),
+		"dockerignore wrong link":             doc("](../.dockerignore)", "](.dockerignore)"),
+		"dockerignore link in comment":        doc("[^.dockerignore^](../.dockerignore).", "<!-- [^.dockerignore^](../.dockerignore) -->"),
+		"dockerignore copied in fence":        doc("The list lives", "~~~\n.env\n~~~\n\nThe list lives"),
+		"dockerignore copied indented":        doc("The list lives", "    .env\n\nThe list lives"),
+		"no dockerignore section":             doc("### ^.dockerignore^", "### ignore"),
+		"code USER changed":                   docker("USER 4242:4243", "USER 5000:4243"),
+		"code GID changed":                    docker("USER 4242:4243", "USER 4242:5000"),
+		"code ENTRYPOINT changed":             docker(`ENTRYPOINT ["./demo"]`, `ENTRYPOINT ["./other"]`),
+		"code build -o changed":               docker("-o /build/bin/demo", "-o /build/bin/other"),
+		"code base image changed":             docker("golang:1.27-alpine", "golang:1.28-alpine"),
+		"code runtime image changed":          docker("static:latest", "static:nonroot"),
+		"code APP_NAME changed":               mk("APP_NAME := demo", "APP_NAME := other"),
+		"code BIN_DIR changed":                mk("BIN_DIR  := ./out", "BIN_DIR  := ./dist"),
+		"code recipe changed":                 mk("docker build -t $(APP_NAME):prod", "docker build -t $(APP_NAME):prod --pull"),
+		"code target added":                   mk("clean:\n", "extra:\n\ttrue\n\nclean:\n"),
+		"code target removed":                 mk("clean:\n\trm -rf $(BIN_DIR)\n\n", ""),
+		"code target made dev-only": {swap(goodInfraDoc, "- ^APP_ENV=production^ is set", "- ^APP_ENV=production^ is set\n- Run ^make clean^"),
+			goodDockerfile, swap(goodMakefile, "\trm -rf $(BIN_DIR)\n", "\t$(DEV_EXEC) rm -rf $(BIN_DIR)\n")},
+		"Dockerfile without USER":     docker("USER 4242:4243\n", ""),
+		"Dockerfile without FROM":     {goodInfraDoc, "USER 1\n", goodMakefile},
+		"Dockerfile shell ENTRYPOINT": docker(`ENTRYPOINT ["./demo"]`, "ENTRYPOINT ./demo"),
+		"Makefile without targets":    {goodInfraDoc, goodDockerfile, "APP_NAME := demo\n"},
+	}
+
+	t.Run("good fixture", func(t *testing.T) {
+		t.Parallel()
+		if err := checkInfraCode(good.doc, good.dockerfile, good.makefile); err != nil {
+			t.Fatalf("good fixture rejected: %v", err)
+		}
+	})
+	for name, in := range alsoGood {
+		t.Run("good/"+name, func(t *testing.T) {
+			t.Parallel()
+			if err := checkInfraCode(in.doc, in.dockerfile, in.makefile); err != nil {
+				t.Errorf("good fixture rejected: %v", err)
+			}
+		})
+	}
+	for name, in := range bad {
+		t.Run("bad/"+name, func(t *testing.T) {
+			t.Parallel()
+			if err := checkInfraCode(in.doc, in.dockerfile, in.makefile); err == nil {
+				t.Error("check passed, want failure")
+			}
+		})
+	}
+
+	t.Run("failure names the doc value and the code value", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			in   infraInput
+			want []string
+		}{
+			{doc("The container runs as UID 4242.", "The container runs as UID 1000."), []string{"1000", "4242"}},
+			{docker("USER 4242:4243", "USER 5000:4243"), []string{"4242", "5000"}},
+			{mk("APP_NAME := demo", "APP_NAME := other"), []string{"demo:prod", "other:prod"}},
+			{mk("BIN_DIR  := ./out", "BIN_DIR  := ./dist"), []string{"./out/demo", "./dist/demo"}},
+		}
+		for _, c := range cases {
+			err := checkInfraCode(c.in.doc, c.in.dockerfile, c.in.makefile)
+			if err == nil {
+				t.Fatalf("check passed, want failure naming %v", c.want)
+			}
+			for _, w := range c.want {
+				if !strings.Contains(err.Error(), w) {
+					t.Errorf("error %q does not name %q", err, w)
+				}
+			}
+		}
+	})
+
+	t.Run("real files", func(t *testing.T) {
+		t.Parallel()
+		read := func(path string) string {
+			b, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("read %s: %v", path, err)
+			}
+			return string(b)
+		}
+		realDoc, realDockerfile, realMakefile := read("05-infrastructure.md"), read("../Dockerfile"), read("../Makefile")
+		if err := checkInfraCode(realDoc, realDockerfile, realMakefile); err != nil {
+			t.Errorf("05-infrastructure.md disagrees with ../Dockerfile and ../Makefile: %v", err)
+		}
+	})
 }

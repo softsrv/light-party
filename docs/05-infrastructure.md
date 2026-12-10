@@ -66,7 +66,7 @@ All development and deployment workflows are driven by `make`. No `bash` scripts
 | `make docker-build` | `docker build -t light-party:dev .` |
 | `make docker-run` | Run the `light-party:dev` image detached with `--env-file .env`, publishing the port (default 8080) and mounting the volume `light-party-photos:/app/data/photos` for photo storage |
 | `make prod` | `docker build -t light-party:prod --build-arg APP_ENV=production .` |
-| `make clean` | `rm -rf bin/ tmp/` |
+| `make clean` | `rm -rf ./bin tmp/` |
 
 `.air.toml` is configured to watch `**/*.go`, `web/templates/**`, and rebuild on change.
 
