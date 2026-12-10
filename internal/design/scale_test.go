@@ -28,6 +28,35 @@ func TestReferenceStates(t *testing.T) {
 			t.Fatalf("coincident reference: got %+v, %v; want reference error and no estimate", got, err)
 		}
 	})
+	for _, tc := range []struct {
+		name string
+		edit func(*design.Reference)
+	}{
+		{"zero length", func(r *design.Reference) { r.Length = 0 }},
+		{"negative length", func(r *design.Reference) { r.Length = -1 }},
+		{"positive length below minimum", func(r *design.Reference) { r.Length = 0.0000009 }},
+		{"length above maximum", func(r *design.Reference) { r.Length = 1_000_000_001 }},
+		{"NaN length", func(r *design.Reference) { r.Length = math.NaN() }},
+		{"infinite length", func(r *design.Reference) { r.Length = math.Inf(1) }},
+		{"unsupported unit", func(r *design.Reference) { r.Unit = "cm" }},
+		{"zero width", func(r *design.Reference) { r.PhotoW = 0 }},
+		{"zero height", func(r *design.Reference) { r.PhotoH = 0 }},
+		{"width above maximum", func(r *design.Reference) { r.PhotoW = 1_000_001 }},
+		{"height above maximum", func(r *design.Reference) { r.PhotoH = 1_000_001 }},
+		{"negative x1", func(r *design.Reference) { r.X1 = -0.1 }},
+		{"nonfinite y1", func(r *design.Reference) { r.Y1 = math.NaN() }},
+		{"nonfinite x2", func(r *design.Reference) { r.X2 = math.Inf(1) }},
+		{"y2 off photo", func(r *design.Reference) { r.Y2 = 1.1 }},
+		{"subpixel span", func(r *design.Reference) { r.X2 = 0.001 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := ref
+			tc.edit(&bad)
+			if err := design.ValidateReference(&bad); !errors.Is(err, design.ErrInvalidReference) {
+				t.Fatalf("got %v; want invalid reference error", err)
+			}
+		})
+	}
 	t.Run("coincident run", func(t *testing.T) {
 		got, err := design.MeasureRun(&ref, run, light)
 		if err != nil || got == nil || *got != (design.Measurement{Unit: design.Feet}) {
