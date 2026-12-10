@@ -16,6 +16,7 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/dop251/goja"
 	"github.com/google/uuid"
 
 	"github.com/softsrv/light-party/internal/app"
@@ -193,6 +194,99 @@ func TestSharedThemeMarkup(t *testing.T) {
 			}
 			assertContains(t, head, `<script src="/static/js/app.js" defer></script>`)
 		})
+	}
+}
+
+func TestSharedThemePersistence(t *testing.T) {
+	for _, tc := range []struct{ saved, next string }{
+		{"light", "dark"}, {"dark", "dracula"}, {"dracula", "light"},
+	} {
+		t.Run(tc.saved, func(t *testing.T) {
+			store := map[string]string{themeStorageKey: tc.saved}
+			page := loadThemeScript(t, store)
+			assertThemeJS(t, page, "document.documentElement.dataset.theme", tc.saved)
+			runThemeJS(t, page, `ready()`)
+			assertThemeJS(t, page, "select.value", tc.saved)
+			runThemeJS(t, page, `choose("`+tc.next+`")`)
+			assertThemeJS(t, page, "document.documentElement.dataset.theme", tc.next)
+			assertThemeJS(t, page, "select.value", tc.next)
+			if stored := store[themeStorageKey]; stored != tc.next {
+				t.Fatalf("stored preference = %q, want %q", stored, tc.next)
+			}
+			reload := loadThemeScript(t, store)
+			assertThemeJS(t, reload, "document.documentElement.dataset.theme", tc.next)
+			runThemeJS(t, reload, `ready()`)
+			assertThemeJS(t, reload, "select.value", tc.next)
+
+			runThemeJS(t, reload, `choose("stale-theme")`)
+			assertThemeJS(t, reload, "document.documentElement.dataset.theme", tc.next)
+			assertThemeJS(t, reload, "select.value", tc.next)
+			if stored := store[themeStorageKey]; stored != tc.next {
+				t.Errorf("unsupported choice changed stored preference to %q", stored)
+			}
+		})
+	}
+}
+
+const themeStorageKey = "light-party-theme"
+
+// Model only the browser-owned boundaries. Each load starts with the HTML default
+// and has no controls until the fixture dispatches DOMContentLoaded.
+func loadThemeScript(t *testing.T, store map[string]string) *goja.Runtime {
+	t.Helper()
+	script, err := fs.ReadFile(web.FS, "static/js/theme.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	vm := goja.New()
+	if err := vm.Set("readPreference", func(key string) any {
+		if value, ok := store[key]; ok {
+			return value
+		}
+		return goja.Null()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := vm.Set("writePreference", func(key, value string) { store[key] = value }); err != nil {
+		t.Fatal(err)
+	}
+	runThemeJS(t, vm, `
+		let isReady = false;
+		let onReady, onChange;
+		const select = {
+			value: 'dracula',
+			addEventListener(type, callback) { if (type === 'change') onChange = callback; }
+		};
+		const status = { textContent: '' };
+		const document = {
+			documentElement: { dataset: { theme: 'dracula' } },
+			addEventListener(type, callback) { if (type === 'DOMContentLoaded') onReady = callback; },
+			getElementById(id) {
+				if (!isReady) return null;
+				return { 'site-theme': select, 'site-theme-status': status }[id] || null;
+			}
+		};
+		const localStorage = { getItem: readPreference, setItem: writePreference };
+		function ready() { isReady = true; onReady(); }
+		function choose(value) { select.value = value; onChange({ target: select }); }
+	`)
+	runThemeJS(t, vm, string(script))
+	return vm
+}
+
+func runThemeJS(t *testing.T, vm *goja.Runtime, code string) goja.Value {
+	t.Helper()
+	value, err := vm.RunString(code)
+	if err != nil {
+		t.Fatalf("execute theme script or fixture: %v", err)
+	}
+	return value
+}
+
+func assertThemeJS(t *testing.T, vm *goja.Runtime, expression, want string) {
+	t.Helper()
+	if got := runThemeJS(t, vm, expression).String(); got != want {
+		t.Errorf("%s = %q, want %q", expression, got, want)
 	}
 }
 

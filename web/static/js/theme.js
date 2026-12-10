@@ -17,5 +17,16 @@
     const status = document.getElementById('site-theme-status');
     select.value = root.dataset.theme;
     if (readFailed) status.textContent = 'Could not read your saved theme.';
+
+    select.addEventListener('change', () => {
+      const theme = select.value;
+      if (!isTheme(theme)) {
+        select.value = root.dataset.theme;
+        return;
+      }
+      root.dataset.theme = theme;
+      localStorage.setItem(storageKey, theme);
+      status.textContent = '';
+    });
   });
 })();
