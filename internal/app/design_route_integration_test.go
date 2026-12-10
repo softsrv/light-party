@@ -183,6 +183,39 @@ func TestIntegration_DesignOwnership(t *testing.T) {
 	e.requireDesignCount(t, photo.ID, 2)
 }
 
+func TestIntegration_DesignPhotoDeletion(t *testing.T) {
+	e := newDesignRouteEnv(t)
+	router := e.router(t)
+	owner, token := e.user(t, true)
+	removed, kept := e.photo(t, owner), e.photo(t, owner)
+	svc := app.NewDesignService(e.queries)
+	first := createTestDesign(t, t.Context(), svc, removed)
+	second := createTestDesign(t, t.Context(), svc, removed)
+	control := createTestDesign(t, t.Context(), svc, kept)
+	photoPath := "/photos/" + removed.ID.String()
+	requireDesignResponse(t, designRequest(router, http.MethodGet, "/dashboard", token, ""), http.StatusOK,
+		`hx-delete="`+photoPath+`" hx-target="#photo-gallery" hx-swap="outerHTML"`,
+		`hx-confirm="Delete this photo? Its designs will be deleted too."`)
+	assertExists := func(id uuid.UUID, want bool) {
+		t.Helper()
+		var exists bool
+		if err := e.pool.QueryRow(t.Context(), `SELECT EXISTS (SELECT 1 FROM designs WHERE id = $1)`, id).Scan(&exists); err != nil {
+			t.Fatal(err)
+		}
+		if exists != want {
+			t.Fatalf("design %s exists = %t, want %t", id, exists, want)
+		}
+	}
+	for _, design := range []db.Design{first, second, control} {
+		assertExists(design.ID, true)
+	}
+	requireDesignResponse(t, designRequest(router, http.MethodDelete, photoPath, token, ""), http.StatusOK)
+	assertExists(first.ID, false)
+	assertExists(second.ID, false)
+	assertExists(control.ID, true)
+	requireDesignResponse(t, designRequest(router, http.MethodGet, "/designs/"+first.ID.String(), token, ""), http.StatusNotFound)
+}
+
 func TestIntegration_DesignFlow(t *testing.T) {
 	e := newDesignRouteEnv(t)
 	router := e.router(t)
