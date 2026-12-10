@@ -119,7 +119,9 @@ Cross-cutting concerns (auth, logging, security headers, body-size limit, rate l
 │   │   ├── users.sql
 │   │   ├── refresh_tokens.sql
 │   │   ├── password_reset_tokens.sql
-│   │   └── email_verification_codes.sql
+│   │   ├── email_verification_codes.sql
+│   │   ├── photos.sql
+│   │   └── designs.sql
 │   └── sqlc.yaml                # sqlc configuration
 │
 ├── Dockerfile

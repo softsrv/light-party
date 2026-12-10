@@ -77,7 +77,8 @@ Verified account required:
   DELETE /photos/{id}             → delete an owned photo and its designs
   GET  /photos/{id}/designs       → list designs for an owned photo
   POST /photos/{id}/designs       → create a named design; 303 to its editor
-  GET  /designs/{id}              → reopen an owned design on its photo
+  GET  /designs/{id}              → reopen an owned design and its saved layout
+  PUT  /designs/{id}              → replace an owned design's light placements
 ```
 
 ---
@@ -137,9 +138,20 @@ Handlers are intentionally thin. Each handler:
 |---|---|---|---|
 | `List` | GET | `/photos/{id}/designs` | List this photo's designs and render a create form |
 | `Create` | POST | `/photos/{id}/designs` | Accept URL-encoded `name` and `submission_key`; redirect with 303 to the new or replayed design |
-| `Editor` | GET | `/designs/{id}` | Render the saved design name and its photo |
+| `Editor` | GET | `/designs/{id}` | Render the design name and a read-only overlay of saved placements on the uncropped photo |
+| `SavePlacements` | PUT | `/designs/{id}` | Replace the full layout; return 204 on success |
 
 Malformed route UUIDs and missing or foreign resources return 404. A rejected create form returns an explicit 400 (invalid input) or 413 (body exceeds 1 MiB).
+
+For the layout PUT, send `Content-Type: application/json` and a single JSON object:
+
+```json
+{"placements":[{"light_id":"roofline","x1":0,"y1":0.25,"x2":1,"y2":0.25}]}
+```
+
+All fields are required. `light_id` is an opaque, nonblank UTF-8 string of at most 128 bytes with no NUL. Coordinates are finite numbers between 0 and 1 inclusive, measured from the top-left of the full photo. Coincident endpoints render as a dot. The array is ordered and may contain up to 256 placements; `{"placements":[]}` clears it. The request cap is 1 MiB inclusive.
+
+This JSON route returns explanatory plain-text errors, not HTMX fragments: 400 for malformed JSON or invalid placements, 413 for an oversized JSON body, 415 for a non-JSON media type, and a generic 500 for an unexpected update error. Non-HTMX requests without a signed-in, verified account receive the usual 303 redirects to `/login` or `/verify-email`.
 
 ### `handlers/health.go`
 
@@ -179,7 +191,7 @@ UserService
 
 ### `DesignService`
 
-`List(ctx, userID, photoID)`, `Create(ctx, userID, photoID, submissionKey, name)`, and `Get(ctx, userID, designID)` scope each operation to the current user. Create trims and validates the name (at most 100 Unicode code points) and returns the original design on a form replay.
+`List(ctx, userID, photoID)`, `Create(ctx, userID, photoID, submissionKey, name)`, `Get(ctx, userID, designID)`, and `SavePlacements(ctx, userID, designID, layout)` scope each operation to the current user. Create trims and validates the name (at most 100 Unicode code points) and returns the original design on a form replay. Save validates the complete layout before issuing a single owner-scoped update with a database deadline; it does not retry on failure.
 
 Services receive a `*db.Queries` instance (or a DB transaction factory) via constructor injection. They never accept raw `http.Request` objects — they work only with typed Go values.
 
@@ -202,7 +214,7 @@ The app is server-rendered first. HTMX is used for partial swaps and form submis
 
 | Scenario | Status | Response |
 |---|---|---|
-| Validation failure | 422 | HTML fragment with error messages; swapped into form |
+| HTMX form validation failure | 422 | HTML fragment with error messages; swapped into form (the JSON layout PUT is not an HTMX form) |
 | Auth failure (expired token) | 401 | `HX-Trigger: token-expired` header |
 | Auth failure (no token) | 401 | `HX-Redirect: /login` |
 | Rate limited | 429 | `Retry-After` header + error fragment |
