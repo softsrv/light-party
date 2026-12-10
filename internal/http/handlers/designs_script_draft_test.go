@@ -2,10 +2,8 @@ package handlers_test
 
 import (
 	"encoding/json"
-	"html"
 	"io/fs"
 	"reflect"
-	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -109,33 +107,29 @@ var windowListeners = {};
 function addEventListener(t, f) { (windowListeners[t] = windowListeners[t] || []).push(f); }
 `
 
-var (
-	lengthValue  = regexp.MustCompile(`data-reference-length[^>]*value="([^"]*)"`)
-	unitSelected = regexp.MustCompile(`<option value="([a-z]+)" selected>`)
-)
-
 // editorScript runs the real design-marks.js and design-editor.js over a fake
 // DOM carrying the attribute values the production editor page rendered for d.
 func editorScript(t *testing.T, d app.EditorDesign) (*goja.Runtime, string) {
 	t.Helper()
-	body := renderEditorWith(t, d, "")
+	body := editorMarkup(t, renderEditorWith(t, d, ""))
+	editor := body.require(t, "div", "id", "design-editor")
 	attr := func(name string) string {
-		m := regexp.MustCompile(` ` + name + `="([^"]*)"`).FindStringSubmatch(body)
-		if m == nil {
+		value, ok := editor.attrs[name]
+		if !ok {
 			t.Fatalf("editor carries no %s", name)
 		}
-		return html.UnescapeString(m[1])
+		return value
+	}
+	length := editor.require(t, "input", "data-reference-length", "")
+	selectUnit := editor.require(t, "select", "data-reference-unit", "")
+	unit := selectUnit.require(t, "option", "", "").attrs["value"]
+	if selected := selectUnit.find("option", "selected", ""); selected != nil {
+		unit = selected.attrs["value"]
 	}
 	page := map[string]any{
 		"saveUrl": attr("data-save-url"), "previewUrl": attr("data-preview-url"), "shoppingUrl": attr("data-shopping-url"),
 		"max": attr("data-max-placements"), "layout": attr("data-layout"), "reference": attr("data-reference"),
-		"geometry": attr("data-mark-geometry"), "lightId": c9Warm25ID, "length": "", "unit": "ft",
-	}
-	if m := lengthValue.FindStringSubmatch(body); m != nil {
-		page["length"] = html.UnescapeString(m[1])
-	}
-	if m := unitSelected.FindStringSubmatch(body); m != nil {
-		page["unit"] = m[1]
+		"geometry": attr("data-mark-geometry"), "lightId": c9Warm25ID, "length": length.attrs["value"], "unit": unit,
 	}
 	vm := goja.New()
 	if err := vm.Set("page", page); err != nil {

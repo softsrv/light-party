@@ -1,34 +1,25 @@
 {{define "partials/session-list.html"}}
-<div id="session-list" class="space-y-3">
+<div id="session-list">
   {{if .Sessions}}
-    {{range .Sessions}}
-    <div class="card bg-base-100 border border-base-300">
-      <div class="card-body p-4 flex flex-row items-center justify-between">
-        <div class="space-y-1">
-          <p class="font-medium text-sm">
-            {{if .DeviceName}}{{.DeviceName}}{{else}}Unknown device{{end}}
-          </p>
-          <p class="text-xs text-base-content/60">
-            {{if .IpAddress}}{{.IpAddress}}{{end}}
-            &bull; Last used {{.LastUsedAt.Format "Jan 2, 2006 15:04"}}
-          </p>
-          <p class="text-xs text-base-content/60">
-            Created {{.CreatedAt.Format "Jan 2, 2006"}}
-          </p>
+    <ul class="divide-y divide-base-300">
+      {{range .Sessions}}
+      <li class="flex flex-wrap items-center justify-between gap-3 py-3">
+        <div class="min-w-0 space-y-1">
+          <p class="wrap-break-word text-sm font-semibold">{{if .DeviceName}}{{.DeviceName}}{{else}}Unknown device{{end}}</p>
+          <p class="text-xs text-base-content/70">{{if .IpAddress}}{{.IpAddress}} &bull; {{end}}Last used {{.LastUsedAt.Format "Jan 2, 2006 15:04"}}</p>
+          <p class="text-xs text-base-content/70">Created {{.CreatedAt.Format "Jan 2, 2006"}}</p>
         </div>
-        <button
+        <button type="button"
           hx-delete="/auth/sessions/{{.ID}}"
           hx-target="#session-list"
           hx-swap="outerHTML"
           hx-confirm="Revoke this session?"
-          class="btn btn-sm btn-error btn-outline">
-          Revoke
-        </button>
-      </div>
-    </div>
-    {{end}}
+          class="btn btn-sm btn-error btn-outline">Revoke</button>
+      </li>
+      {{end}}
+    </ul>
   {{else}}
-    <p class="text-base-content/60 text-sm text-center py-4">No active sessions.</p>
+    <p class="rounded-box bg-base-200 px-4 py-6 text-center text-sm text-base-content/70">No active sessions.</p>
   {{end}}
 </div>
 {{end}}

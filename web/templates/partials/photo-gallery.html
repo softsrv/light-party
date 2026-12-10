@@ -3,27 +3,29 @@
   {{if .Error}}{{template "partials/error.html" .}}{{end}}
 
   {{if .Photos}}
-  <ul class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+  <ul class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
     {{range .Photos}}
-    <li class="card card-compact bg-base-200">
+    <li class="card card-sm card-border bg-base-100 shadow-sm">
       <figure class="aspect-[4/3] bg-base-300">
         <img src="/photos/{{.ID}}" alt="House photo uploaded {{.CreatedAt.Format "Jan 2, 2006"}}"
              loading="lazy" class="h-full w-full object-cover" />
       </figure>
-      <div class="card-body flex-row items-center justify-between">
-        <span class="text-sm text-base-content/70">{{.CreatedAt.Format "Jan 2, 2006"}}</span>
-        <a href="/photos/{{.ID}}/designs" class="btn btn-ghost btn-sm">Manage designs</a>
-        <button type="button" class="btn btn-ghost btn-sm text-error"
-                hx-delete="/photos/{{.ID}}" hx-target="#photo-gallery" hx-swap="outerHTML"
-                hx-confirm="Delete this photo? Its designs will be deleted too.">
-          Delete
-        </button>
+      <div class="card-body">
+        <time datetime="{{.CreatedAt.Format "2006-01-02"}}" class="text-sm text-base-content/70">{{.CreatedAt.Format "Jan 2, 2006"}}</time>
+        <div class="card-actions mt-2 items-center justify-between">
+          <a href="/photos/{{.ID}}/designs" class="btn btn-outline btn-sm">Manage designs</a>
+          <button type="button" class="btn btn-ghost btn-error btn-sm"
+                  hx-delete="/photos/{{.ID}}" hx-target="#photo-gallery" hx-swap="outerHTML"
+                  hx-confirm="Delete this photo? Its designs will be deleted too.">
+            Delete
+          </button>
+        </div>
       </div>
     </li>
     {{end}}
   </ul>
   {{else}}
-  <p class="text-center text-sm text-base-content/60 py-6">No photos yet. Upload one to get started.</p>
+  <p class="rounded-box bg-base-200 px-4 py-8 text-center text-sm text-base-content/70">No photos yet. Upload one to get started.</p>
   {{end}}
 </div>
 {{end}}

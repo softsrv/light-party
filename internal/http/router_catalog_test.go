@@ -1,9 +1,12 @@
 package http
 
 import (
+	"fmt"
 	"html/template"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -97,6 +100,150 @@ func TestCatalogRoute_RedirectsWithoutSession(t *testing.T) {
 			rr := getCatalog(t, catalogRouter(t), tc.hx)
 			assertRedirect(t, rr, tc.wantCode, tc.wantLoc, tc.wantHX)
 			assertNoCatalog(t, rr.Body.String())
+		})
+	}
+}
+
+func loadCatalogRenderer(t *testing.T) *handlers.TemplateRenderer {
+	t.Helper()
+	renderer, baseErr, partialErr := handlers.LoadTemplateRenderer(web.FS)
+	if baseErr != nil || partialErr != nil {
+		t.Fatalf("load embedded templates: base error = %v, partial error = %v", baseErr, partialErr)
+	}
+	return renderer
+}
+
+func TestCatalogPage_RendersHeadingAndZebraTable(t *testing.T) {
+	rr := httptest.NewRecorder()
+	loadCatalogRenderer(t).Page(rr, http.StatusOK, "catalog.html", map[string]any{
+		"User":   app.User{EmailVerified: true},
+		"Lights": catalog.All(),
+	})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", rr.Code, http.StatusOK)
+	}
+	main := regexp.MustCompile(`(?s)<main\b[^>]*>(.*?)</main>`).FindStringSubmatch(rr.Body.String())
+	if main == nil {
+		t.Fatal("missing main content")
+	}
+	intro, rest, found := strings.Cut(main[1], `<div id="light-catalog"`)
+	if !found {
+		t.Fatal("missing catalog wrapper after the introduction")
+	}
+	heading := regexp.MustCompile(`<h1\b[^>]*>Light catalog</h1>`).FindStringIndex(intro)
+	description := regexp.MustCompile(`\s*<p\b[^>]*>\s*Every built-in light you can use in a design: style, colour, bulb size and strand length\.\s*</p>`)
+	if heading == nil || !description.MatchString(intro[heading[1]:]) {
+		t.Fatalf("expected the heading followed by the existing description; introduction = %q", intro)
+	}
+	wrappedTable := regexp.MustCompile(`(?s)^ class="([^"]*)">\s*<table class="([^"]*)">(.*?)</table>\s*</div>`).FindStringSubmatch(rest)
+	if wrappedTable == nil {
+		t.Fatal("catalog wrapper does not enclose the table")
+	}
+	if !slices.Contains(strings.Fields(wrappedTable[1]), "overflow-x-auto") {
+		t.Errorf("wrapper classes = %q, want overflow-x-auto", wrappedTable[1])
+	}
+	for _, class := range []string{"table", "table-zebra"} {
+		if !slices.Contains(strings.Fields(wrappedTable[2]), class) {
+			t.Errorf("table classes = %q, want %q", wrappedTable[2], class)
+		}
+	}
+	thead := regexp.MustCompile(`(?s)<thead>(.*?)</thead>`).FindStringSubmatch(wrappedTable[3])
+	if thead == nil {
+		t.Fatal("missing table header")
+	}
+	var headings []string
+	for _, match := range regexp.MustCompile(`(?s)<th\b[^>]*>(.*?)</th>`).FindAllStringSubmatch(thead[1], -1) {
+		headings = append(headings, match[1])
+	}
+	wantHeadings := []string{"Swatch", "Light", "Style", "Colour", "Bulb size", "Strand length"}
+	if !slices.Equal(headings, wantHeadings) {
+		t.Errorf("column headings = %q, want %q", headings, wantHeadings)
+	}
+	rows := regexp.MustCompile(`(?s)<tr data-light-id="[^"]+">(.*?)</tr>`).FindAllStringSubmatch(wrappedTable[3], -1)
+	if len(rows) == 0 {
+		t.Fatal("missing catalog rows")
+	}
+	badge := regexp.MustCompile(`^\s*<td><span class="([^"]*)" style="background-color: #[[:xdigit:]]{6}" title="[^"]+"></span></td>`)
+	for _, row := range rows {
+		match := badge.FindStringSubmatch(row[1])
+		if match == nil || !slices.Contains(strings.Fields(match[1]), "badge") {
+			t.Errorf("row has no colored badge in its first cell: %s", row[0])
+		}
+	}
+}
+
+func TestCatalogPartial_RendersRowsAndEmptyState(t *testing.T) {
+	renderer := loadCatalogRenderer(t)
+	all := catalog.All()
+	if len(all) == 0 {
+		t.Fatal("built-in catalog is empty")
+	}
+	for _, tc := range []struct {
+		name   string
+		lights []catalog.Light
+	}{
+		{name: "built-in lights", lights: all},
+		{name: "empty", lights: []catalog.Light{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rr := httptest.NewRecorder()
+			renderer.Partial(rr, http.StatusOK, "partials/light-catalog.html", map[string]any{"Lights": tc.lights})
+			if rr.Code != http.StatusOK {
+				t.Fatalf("status = %d, want %d", rr.Code, http.StatusOK)
+			}
+			body := rr.Body.String()
+			tbody := regexp.MustCompile(`(?s)<tbody\b[^>]*>(.*?)</tbody>`).FindStringSubmatch(body)
+			if tbody == nil {
+				t.Fatal("missing table body")
+			}
+			rows := regexp.MustCompile(`(?s)<tr\b([^>]*)>(.*?)</tr>`).FindAllStringSubmatch(tbody[1], -1)
+			if len(tc.lights) == 0 {
+				emptyCell := regexp.MustCompile(`^\s*<td colspan="6"[^>]*>No lights in the catalog\.</td>\s*$`)
+				if len(rows) != 1 || strings.Contains(body, "data-light-id=") || !emptyCell.MatchString(rows[0][2]) {
+					t.Errorf("want a single six-column empty row, got %q", tbody[1])
+				}
+				return
+			}
+			if len(rows) != len(tc.lights) {
+				t.Fatalf("table has %d rows, want %d", len(rows), len(tc.lights))
+			}
+			byID := make(map[string]catalog.Light, len(tc.lights))
+			for _, light := range tc.lights {
+				byID[light.ID] = light
+			}
+			idAttr := regexp.MustCompile(`\sdata-light-id="([^"]+)"`)
+			cell := regexp.MustCompile(`(?s)<td\b[^>]*>(.*?)</td>`)
+			swatch := regexp.MustCompile(`^<span\b[^>]* style="background-color: ([^"]+)" title="([^"]+)"></span>$`)
+			for _, row := range rows {
+				id := idAttr.FindStringSubmatch(row[1])
+				if id == nil {
+					t.Errorf("row is missing its light ID: %s", row[0])
+					continue
+				}
+				light, ok := byID[id[1]]
+				if !ok {
+					t.Errorf("unexpected or duplicate light ID %q", id[1])
+					continue
+				}
+				delete(byID, light.ID)
+				cells := cell.FindAllStringSubmatch(row[2], -1)
+				if len(cells) != 6 {
+					t.Errorf("row %q has %d cells, want 6", light.ID, len(cells))
+					continue
+				}
+				if match := swatch.FindStringSubmatch(cells[0][1]); match == nil || match[1] != light.Hex || match[2] != light.Hex {
+					t.Errorf("row %q swatch = %q, want background and title %q", light.ID, cells[0][1], light.Hex)
+				}
+				wantText := []string{light.Name, light.Style, light.Colour, light.BulbSize, fmt.Sprintf("%d ft", light.LengthFt)}
+				for i, want := range wantText {
+					if got := cells[i+1][1]; got != template.HTMLEscapeString(want) {
+						t.Errorf("row %q column %d = %q, want direct text %q", light.ID, i+2, got, want)
+					}
+				}
+			}
+			for id := range byID {
+				t.Errorf("missing row for light %q", id)
+			}
 		})
 	}
 }

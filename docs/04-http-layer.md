@@ -399,7 +399,7 @@ All templates use Go's `html/template`. Auto-escaping is always active. Template
 
 ```
 web/templates/
-  base.html                   — root layout: <html>, nav, theme switcher, script tags
+  base.html                   — shared header, primary navigation, theme selector, main and footer
   catalog.html                — built-in light catalog page
   dashboard.html              — photo dashboard: upload form and the user's photo gallery
   profile.html                — profile: change password, active sessions, delete account
@@ -421,6 +421,12 @@ web/templates/
     light-catalog.html        — catalog table of every built-in light; reusable, no scripts
     shopping-list.html        — shopping list for a design: strands, length and a Find on Amazon link per light (editor page and the shopping-list route)
 ```
+
+### Shared shell and theme
+
+The shared shell centers each page's content at its own width and provides the Light Party brand and footer. Signed-in visitors have Dashboard and Catalog links and an Account menu with Profile and Sign Out. Signed-out pages may supply their own `nav-actions`; the theme selector is present either way. Shared HTMX feedback uses distinct error and success alerts.
+
+Dracula is the default. The selector offers the three daisyUI themes compiled into the site: Light, Dark and Dracula. The choice is saved in this browser's local storage, not to the account. The same-origin `web/static/js/theme.js` runs in the head before the stylesheet so a valid saved choice is applied before rendering. `app.js` remains deferred. If storage cannot be read or written, the selector reports the problem and can still change the current page's theme.
 
 ### Template Data Convention
 

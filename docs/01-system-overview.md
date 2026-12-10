@@ -123,7 +123,7 @@ Cross-cutting concerns live in middleware and are composed on the router.
 ├── web/
 │   ├── embed.go                 # Embeds templates/ and static/ into the binary
 │   ├── templates/               # html/template files
-│   │   ├── base.html            # Root layout (nav, theme, JS includes)
+│   │   ├── base.html            # Shared header, navigation, theme selector, main and footer
 │   │   ├── dashboard.html       # Photo dashboard
 │   │   ├── designs/
 │   │   │   ├── list.html        # Designs for a photo and the create form
@@ -149,6 +149,7 @@ Cross-cutting concerns live in middleware and are composed on the router.
 │       ├── css/
 │       │   └── app.css          # Tailwind input file (source); output goes to dist/
 │       └── js/
+│           ├── theme.js         # Restores the browser's Light/Dark/Dracula choice before CSS
 │           ├── app.js           # Minimal JS: HTMX config, token-refresh listener
 │           ├── design-marks.js  # Design editor mark builder (runs, rings, delete controls); a Go test compares it with the server's markup
 │           └── design-editor.js # Design editor: place, move, stretch and delete lights on the photo, Save

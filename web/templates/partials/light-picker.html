@@ -4,7 +4,7 @@
   {{range .Lights}}
   <li>
     <button type="button" draggable="true" data-picker-item data-light-id="{{.ID}}" data-hex="{{.Hex}}" aria-pressed="false"
-            class="flex w-full cursor-grab items-center gap-2 rounded-btn border border-base-content/20 px-2 py-1 text-left text-sm hover:bg-base-200 aria-pressed:border-primary aria-pressed:bg-primary/20">
+            class="btn btn-sm h-auto min-h-8 w-full cursor-grab justify-start whitespace-normal rounded-field border-base-content/20 bg-base-100 px-2 py-1 text-left font-normal shadow-none hover:bg-base-300 aria-pressed:border-primary aria-pressed:bg-primary/20">
       <span class="inline-block h-4 w-4 shrink-0 rounded-full border border-base-content/30" style="background-color: {{.Hex}}"></span>
       <span>{{.Name}}</span>
     </button>

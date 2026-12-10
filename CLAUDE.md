@@ -113,7 +113,7 @@ Users upload house photos on the dashboard (`POST /photos`, multipart field `pho
 - **Ownership**: every query is scoped by `user_id`; another user's photo returns 404, not 403. Responses are `Cache-Control: private`.
 - **Uploads stream** via `r.MultipartReader()` (no memory/temp-file buffering). `POST /photos` gets a larger body limit through `BodyLimitWithOverrides`, and the handler extends its read deadline past the server's 10s `ReadTimeout`.
 - **Account deletion** removes blobs after the cascade deletes rows; blob delete failures are logged, not fatal (orphaned blobs are harmless).
-- **CSP**: `hx-on` attributes and inline scripts are blocked; put JS behaviour in `web/static/js/app.js` (e.g. `data-reset-on-success`), or, for one page, in its own static file loaded with `<script src defer>` (the design editor's `design-editor.js`).
+- **CSP**: `hx-on` attributes and inline scripts are blocked; put JS behaviour in deferred `web/static/js/app.js` (e.g. `data-reset-on-success`), or in a per-page static file loaded with `<script src defer>` (e.g. `design-editor.js`). The theme initializer, `web/static/js/theme.js`, is the only site-wide application script that blocks parsing in the head: it must run before the stylesheet.
 
 ### Designs
 
