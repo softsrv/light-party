@@ -75,6 +75,7 @@ Middleware (internal/http/middleware/)  ← auth, rate limiting, security header
 |---|---|
 | `internal/app/` | `AuthService`, `UserService`, `PhotoService` — auth flows, password reset, email verification, photo uploads |
 | `internal/auth/` | JWT issue/validate, token hashing (SHA-256), refresh/reset/verification token generation |
+| `internal/catalog/` | Built-in light catalog: styles, colours, bulb sizes and strand lengths compiled into the app; read directly by the `/catalog` handler (no service, no DB) |
 | `internal/db/` | sqlc-generated repository code; never edit by hand — regenerate with `make sqlc-generate` |
 | `internal/email/` | `Mailer` interface + `SMTPMailer` impl + `NoopMailer` for tests; email templates |
 | `internal/http/` | Router wiring in `router.go`; handlers and middleware in sub-packages |

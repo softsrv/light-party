@@ -71,6 +71,7 @@ Protected routes (auth middleware applied):
   DELETE /auth/sessions/{id}      → revoke a specific session
 
   GET  /dashboard                 → main authenticated view (placeholder)
+  GET  /catalog                   → built-in light catalog page (verified users only; reads internal/catalog)
 ```
 
 ---
@@ -121,6 +122,14 @@ Handlers are intentionally thin. Each handler:
 |---|---|---|---|
 | `HandleLiveness` | GET | `/health` | Always 200 OK |
 | `HandleReadiness` | GET | `/ready` | 200 if DB ping succeeds; 503 otherwise |
+
+### `handlers/catalog.go`
+
+The catalog is fixed data compiled into the app, so this handler reads `internal/catalog` directly (no service layer).
+
+| Handler | Method | Path | Description |
+|---|---|---|---|
+| `CatalogHandler.Page` | GET | `/catalog` | Render every built-in light; redirect to `/login` when no user is in context |
 
 ---
 
