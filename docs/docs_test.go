@@ -3780,3 +3780,244 @@ func TestTokenExpiry(t *testing.T) {
 		}
 	}
 }
+
+// ── Claims 3.8, 3.9: service methods and template files ─────────────────────
+
+// serviceMethods returns the exported methods of each named type declared in
+// the non-test files of internal/app, keyed by receiver type name.
+func serviceMethods(fsys fs.FS) (map[string][]string, error) {
+	files, err := goFiles(fsys, "internal/app", 0)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string][]string{}
+	for _, f := range files {
+		for _, d := range f.ast.Decls {
+			fd, ok := d.(*goast.FuncDecl)
+			if !ok || fd.Recv == nil || len(fd.Recv.List) != 1 || !fd.Name.IsExported() {
+				continue
+			}
+			t := fd.Recv.List[0].Type
+			if st, ok := t.(*goast.StarExpr); ok {
+				t = st.X
+			}
+			if id, ok := t.(*goast.Ident); ok {
+				out[id.Name] = append(out[id.Name], fd.Name.Name)
+			}
+		}
+	}
+	for k := range out {
+		sort.Strings(out[k])
+	}
+	return out, nil
+}
+
+var serviceNames = []string{"AuthService", "UserService", "PhotoService"}
+
+// checkServiceMethods requires, for each service type, the one fenced block
+// under its "### <Service>" heading in "## Service Layer" to name every
+// exported method of that type as a whole identifier. A method of another
+// service, or a method name inside a longer identifier, does not count.
+func checkServiceMethods(doc string, fsys fs.FS) error {
+	methods, err := serviceMethods(fsys)
+	if err != nil {
+		return err
+	}
+	p := parse(doc)
+	layer, err := section(blocks(p), p.src, 2, "Service Layer (internal/app/)")
+	if err != nil {
+		return err
+	}
+	for _, svc := range serviceNames {
+		want := methods[svc]
+		if len(want) == 0 {
+			return fmt.Errorf("internal/app declares no exported method on %s", svc)
+		}
+		body, err := section(layer, p.src, 3, svc)
+		if err != nil {
+			return err
+		}
+		fences := fencesOf(body)
+		if len(fences) != 1 {
+			return fmt.Errorf("%s holds %d fenced blocks; want exactly one", svc, len(fences))
+		}
+		block := strings.Join(fenceLines(fences[0], p.src), "\n")
+		var missing []string
+		for _, m := range want {
+			if !hasToken(block, m) {
+				missing = append(missing, m)
+			}
+		}
+		if len(missing) > 0 {
+			return fmt.Errorf("%s block lacks %s", svc, strings.Join(missing, ", "))
+		}
+	}
+	return nil
+}
+
+// treePaths reads the box-free indented tree of the Template Organization
+// fence: the first line is the root dir, a line ending its first field in "/"
+// is a directory, and indentation (two spaces per level) nests.
+func treePaths(lines []string) ([]string, error) {
+	var out, stack []string
+	for i, raw := range lines {
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		indent := len(raw) - len(strings.TrimLeft(raw, " "))
+		if indent%2 != 0 {
+			return nil, fmt.Errorf("tree line %q has odd indentation", raw)
+		}
+		name := strings.Fields(raw)[0]
+		if i == 0 {
+			if !strings.HasSuffix(name, "/") {
+				return nil, fmt.Errorf("tree root %q is not a directory", name)
+			}
+			stack = []string{strings.TrimSuffix(name, "/")}
+			continue
+		}
+		depth := indent / 2
+		if depth > len(stack) {
+			return nil, fmt.Errorf("tree line %q is indented under nothing", raw)
+		}
+		stack = stack[:depth]
+		if strings.HasSuffix(name, "/") {
+			stack = append(stack, strings.TrimSuffix(name, "/"))
+			continue
+		}
+		out = append(out, path.Join(append(append([]string{}, stack...), name)...))
+	}
+	return out, nil
+}
+
+// checkTemplates requires the one fence under "## Template Organization" to
+// list exactly the .html files under web/templates, as full tree paths.
+func checkTemplates(doc string, fsys fs.FS) error {
+	var want []string
+	if err := walkFiles(fsys, "web/templates", func(p string) {
+		if strings.HasSuffix(p, ".html") {
+			want = append(want, p)
+		}
+	}); err != nil {
+		return err
+	}
+	if len(want) == 0 {
+		return errors.New("web/templates holds no .html file")
+	}
+	sort.Strings(want)
+	p := parse(doc)
+	body, err := section(blocks(p), p.src, 2, "Template Organization (web/templates/)")
+	if err != nil {
+		return err
+	}
+	// The tree is the section's own fence, before its first subheading (the
+	// Template Data Convention example below it is Go, not a listing).
+	for i, n := range body {
+		if _, ok := n.(*ast.Heading); ok {
+			body = body[:i]
+			break
+		}
+	}
+	fences := fencesOf(body)
+	if len(fences) != 1 {
+		return fmt.Errorf("Template Organization holds %d fenced blocks; want exactly one", len(fences))
+	}
+	got, err := treePaths(fenceLines(fences[0], p.src))
+	if err != nil {
+		return err
+	}
+	sort.Strings(got)
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		return fmt.Errorf("Template Organization lists %v; web/templates holds %v", got, want)
+	}
+	return nil
+}
+
+func TestServiceMethods(t *testing.T) {
+	t.Parallel()
+
+	root := os.DirFS("..")
+	real := readRepo(t, "docs/04-http-layer.md")
+	if err := checkServiceMethods(real, root); err != nil {
+		t.Fatalf("docs/04-http-layer.md: %v", err)
+	}
+	methods, err := serviceMethods(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(methods["PhotoService"]) != 5 || len(methods["UserService"]) != 4 || len(methods["AuthService"]) != 10 {
+		t.Errorf("service methods = %v; this test expects 10 Auth, 4 User, 5 Photo", methods)
+	}
+	for name, doc := range map[string]string{
+		"DeleteAccount dropped":                     revert(t, real, "  └── DeleteAccount(ctx, userID) → error ", "  └── Remove(ctx, userID) → error "),
+		"ChangePassword dropped":                    revert(t, real, "ChangePassword(ctx, userID, currentPassword", "Change(ctx, userID, currentPassword"),
+		"Upload dropped":                            revert(t, real, "  Upload(ctx, userID, reader)", "  Send(ctx, userID, reader)"),
+		"MaxBytes dropped":                          revert(t, real, "  MaxBytes() → int64\n", ""),
+		"PhotoService Delete only as a longer name": revert(t, real, "  Delete(ctx, userID, photoID) → error\n", "  DeleteAll(ctx, userID, photoID) → error\n"),
+		"Delete only under another service":         revert(t, revert(t, real, "  Delete(ctx, userID, photoID) → error\n", ""), "  Open(ctx, userID, photoID)", "  Open(ctx, userID, photoID)"),
+		"service block in a comment":                revert(t, real, "### `PhotoService`", "<!--\n### `PhotoService`\n-->\n### `PhotoSvc`"),
+		"block removed":                             revert(t, real, "### `UserService`", "### `UserSvc`"),
+	} {
+		if err := checkServiceMethods(doc, root); err == nil {
+			t.Errorf("%s: check passed, want failure", name)
+		}
+	}
+	// A method listed under the wrong service does not satisfy its own.
+	moved := revert(t, real, "  Delete(ctx, userID, photoID) → error\n", "")
+	moved = revert(t, moved, "  ├── GetByID(ctx, id)", "  ├── Delete(ctx, userID, photoID) → error\n  ├── GetByID(ctx, id)")
+	if err := checkServiceMethods(moved, root); err == nil {
+		t.Error("Delete listed under UserService only: check passed, want failure")
+	}
+	// A method added in code without a doc line fails (substring of another does not satisfy).
+	src, err := os.ReadFile("../internal/app/user_service.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fsys := fstest.MapFS{"internal/app/user_service.go": {Data: append(src, []byte("\nfunc (s *UserService) Delete(ctx context.Context) error { return nil }\n")...)}}
+	for _, rel := range []string{"internal/app/auth_service.go", "internal/app/photo_service.go"} {
+		b, err := os.ReadFile(filepath.Join("..", rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		fsys[rel] = &fstest.MapFile{Data: b}
+	}
+	if err := checkServiceMethods(real, fsys); err == nil {
+		t.Error("UserService.Delete added without a doc line: check passed, want failure")
+	}
+}
+
+func TestTemplates(t *testing.T) {
+	t.Parallel()
+
+	root := os.DirFS("..")
+	real := readRepo(t, "docs/04-http-layer.md")
+	if err := checkTemplates(real, root); err != nil {
+		t.Fatalf("docs/04-http-layer.md: %v", err)
+	}
+	for name, doc := range map[string]string{
+		"profile.html dropped":           revert(t, real, "  profile.html                \u2014 profile: change password, active sessions, delete account\n", ""),
+		"photo-gallery dropped":          revert(t, real, "    photo-gallery.html        \u2014 photo gallery with delete buttons (for initial load + HTMX swaps)\n", ""),
+		"template under wrong dir":       revert(t, real, "    verify-email.html         \u2014", "    verify-email.htm          \u2014"),
+		"listed twice":                   revert(t, real, "  base.html ", "  profile.html\n  base.html "),
+		"file listed at the wrong level": revert(t, real, "  profile.html ", "    profile.html "),
+		"extra file":                     revert(t, real, "  base.html ", "  extra.html\n  base.html "),
+		"fence in a comment":             "# H\n\n## Template Organization (`web/templates/`)\n\n<!--\n```\nweb/templates/\n  base.html\n```\n-->\n",
+		"heading missing":                "# H\n\nText.\n",
+	} {
+		if err := checkTemplates(doc, root); err == nil {
+			t.Errorf("%s: check passed, want failure", name)
+		}
+	}
+	// A template added on disk without a doc line fails.
+	fsys := fstest.MapFS{}
+	if err := walkFiles(root, "web/templates", func(p string) { fsys[p] = &fstest.MapFile{Data: []byte("x")} }); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkTemplates(real, fsys); err != nil {
+		t.Fatalf("control: %v", err)
+	}
+	fsys["web/templates/partials/new.html"] = &fstest.MapFile{Data: []byte("x")}
+	if err := checkTemplates(real, fsys); err == nil {
+		t.Error("new template without a doc line: check passed, want failure")
+	}
+}
