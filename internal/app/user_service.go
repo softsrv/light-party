@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
+	"github.com/softsrv/light-party/internal/auth"
 	"github.com/softsrv/light-party/internal/db"
 	"github.com/softsrv/light-party/internal/storage"
 )
@@ -26,24 +27,28 @@ func NewUserService(q *db.Queries, blobs storage.BlobStore) *UserService {
 }
 
 // GetByID fetches a user by ID.
-func (s *UserService) GetByID(ctx context.Context, id uuid.UUID) (db.User, error) {
+func (s *UserService) GetByID(ctx context.Context, id uuid.UUID) (User, error) {
 	user, err := s.q.GetUserByID(ctx, id)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return db.User{}, ErrUserNotFound
+			return User{}, ErrUserNotFound
 		}
-		return db.User{}, fmt.Errorf("get user by id: %w", err)
+		return User{}, fmt.Errorf("get user by id: %w", err)
 	}
-	return user, nil
+	return userFromDB(user), nil
 }
 
 // ListSessions returns all active refresh tokens for a user.
-func (s *UserService) ListSessions(ctx context.Context, userID uuid.UUID) ([]db.RefreshToken, error) {
+func (s *UserService) ListSessions(ctx context.Context, userID uuid.UUID) ([]Session, error) {
 	sessions, err := s.q.ListActiveRefreshTokensByUserID(ctx, userID)
 	if err != nil {
 		return nil, fmt.Errorf("list sessions: %w", err)
 	}
-	return sessions, nil
+	result := make([]Session, 0, len(sessions))
+	for _, session := range sessions {
+		result = append(result, sessionFromDB(session))
+	}
+	return result, nil
 }
 
 // DeleteAccount permanently deletes the user and all associated data. Rows go
@@ -64,22 +69,25 @@ func (s *UserService) DeleteAccount(ctx context.Context, userID uuid.UUID) error
 	return nil
 }
 
-// RevokeSession revokes a specific refresh token, enforcing ownership.
-// It returns the revoked token so the caller can determine whether it was the
-// caller's own active session.
-func (s *UserService) RevokeSession(ctx context.Context, userID, tokenID uuid.UUID) (db.RefreshToken, error) {
+// RevokeSession revokes a specific refresh token, enforcing ownership, and reports
+// whether it matched the caller's presented refresh token.
+func (s *UserService) RevokeSession(ctx context.Context, userID, tokenID uuid.UUID, rawRefreshToken string) (Session, bool, error) {
 	rt, err := s.q.GetRefreshTokenByID(ctx, tokenID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return db.RefreshToken{}, ErrTokenNotFound
+			return Session{}, false, ErrTokenNotFound
 		}
-		return db.RefreshToken{}, fmt.Errorf("get session: %w", err)
+		return Session{}, false, fmt.Errorf("get session: %w", err)
 	}
 
 	// Authorization check: the token must belong to the requesting user.
 	if rt.UserID != userID {
-		return db.RefreshToken{}, ErrForbidden
+		return Session{}, false, ErrForbidden
 	}
 
-	return rt, s.q.RevokeRefreshToken(ctx, tokenID)
+	current := rawRefreshToken != "" && auth.CompareTokenHash(rawRefreshToken, rt.TokenHash)
+	if err := s.q.RevokeRefreshToken(ctx, tokenID); err != nil {
+		return Session{}, false, fmt.Errorf("revoke session: %w", err)
+	}
+	return sessionFromDB(rt), current, nil
 }

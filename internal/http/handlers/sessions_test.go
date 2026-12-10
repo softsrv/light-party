@@ -11,7 +11,6 @@ import (
 
 	"github.com/softsrv/light-party/internal/app"
 	"github.com/softsrv/light-party/internal/auth"
-	"github.com/softsrv/light-party/internal/db"
 	"github.com/softsrv/light-party/internal/http/handlers"
 	"github.com/softsrv/light-party/internal/http/middleware"
 )
@@ -19,22 +18,22 @@ import (
 // stubUserService implements the (unexported) userServicer interface that
 // SessionHandler depends on.
 type stubUserService struct {
-	listFn   func(context.Context, uuid.UUID) ([]db.RefreshToken, error)
-	revokeFn func(context.Context, uuid.UUID, uuid.UUID) (db.RefreshToken, error)
+	listFn   func(context.Context, uuid.UUID) ([]app.Session, error)
+	revokeFn func(context.Context, uuid.UUID, uuid.UUID, string) (app.Session, bool, error)
 }
 
-func (s *stubUserService) ListSessions(ctx context.Context, id uuid.UUID) ([]db.RefreshToken, error) {
+func (s *stubUserService) ListSessions(ctx context.Context, id uuid.UUID) ([]app.Session, error) {
 	if s.listFn != nil {
 		return s.listFn(ctx, id)
 	}
 	return nil, nil
 }
 
-func (s *stubUserService) RevokeSession(ctx context.Context, userID, tokenID uuid.UUID) (db.RefreshToken, error) {
+func (s *stubUserService) RevokeSession(ctx context.Context, userID, tokenID uuid.UUID, raw string) (app.Session, bool, error) {
 	if s.revokeFn != nil {
-		return s.revokeFn(ctx, userID, tokenID)
+		return s.revokeFn(ctx, userID, tokenID, raw)
 	}
-	return db.RefreshToken{}, nil
+	return app.Session{}, false, nil
 }
 
 // authedRequest wraps h in the real Authenticate middleware and returns a
@@ -42,7 +41,7 @@ func (s *stubUserService) RevokeSession(ctx context.Context, userID, tokenID uui
 // the user in context exactly as it would in production.
 func authedRequest(t *testing.T, h http.HandlerFunc, userID uuid.UUID, method, target string) (http.Handler, *http.Request) {
 	t.Helper()
-	fetcher := &handlerUserFetcher{user: db.User{ID: userID, Email: "a@b.com", EmailVerified: true}}
+	fetcher := &handlerUserFetcher{user: app.User{ID: userID, Email: "a@b.com", EmailVerified: true}}
 	protected := middleware.Authenticate(fetcher, testJWTSecret)(h)
 
 	tp, err := auth.IssueAccessToken(userID, "a@b.com", testJWTSecret, 15*time.Minute)
@@ -58,8 +57,8 @@ func TestListSessions_Success(t *testing.T) {
 	t.Parallel()
 	userID := uuid.New()
 	stub := &stubUserService{
-		listFn: func(context.Context, uuid.UUID) ([]db.RefreshToken, error) {
-			return []db.RefreshToken{{ID: uuid.New()}, {ID: uuid.New()}}, nil
+		listFn: func(context.Context, uuid.UUID) ([]app.Session, error) {
+			return []app.Session{{ID: uuid.New()}, {ID: uuid.New()}}, nil
 		},
 	}
 	h := handlers.NewSessionHandler(stub, newTestRenderer(t), false)
@@ -96,8 +95,8 @@ func TestRevokeSession_ForbiddenReturns404(t *testing.T) {
 	userID := uuid.New()
 	tokenID := uuid.New()
 	stub := &stubUserService{
-		revokeFn: func(context.Context, uuid.UUID, uuid.UUID) (db.RefreshToken, error) {
-			return db.RefreshToken{}, app.ErrForbidden
+		revokeFn: func(context.Context, uuid.UUID, uuid.UUID, string) (app.Session, bool, error) {
+			return app.Session{}, false, app.ErrForbidden
 		},
 	}
 	h := handlers.NewSessionHandler(stub, newTestRenderer(t), false)
@@ -118,26 +117,63 @@ func TestRevokeSession_SuccessReturnsList(t *testing.T) {
 	userID := uuid.New()
 	tokenID := uuid.New()
 	stub := &stubUserService{
-		revokeFn: func(context.Context, uuid.UUID, uuid.UUID) (db.RefreshToken, error) {
-			// TokenHash won't match any request cookie, so the handler returns
-			// the refreshed session-list fragment rather than a logout redirect.
-			return db.RefreshToken{ID: tokenID, TokenHash: "some-other-hash"}, nil
+		revokeFn: func(_ context.Context, _, _ uuid.UUID, raw string) (app.Session, bool, error) {
+			return app.Session{ID: tokenID}, raw == "current-refresh-token", nil
 		},
-		listFn: func(context.Context, uuid.UUID) ([]db.RefreshToken, error) {
-			return []db.RefreshToken{{ID: uuid.New()}}, nil
+		listFn: func(context.Context, uuid.UUID) ([]app.Session, error) {
+			return []app.Session{{ID: uuid.New()}}, nil
 		},
 	}
 	h := handlers.NewSessionHandler(stub, newTestRenderer(t), false)
 
 	protected, req := authedRequest(t, h.RevokeSession, userID, http.MethodDelete, "/auth/sessions/"+tokenID.String())
 	req.SetPathValue("id", tokenID.String())
+	req.AddCookie(&http.Cookie{Name: "refresh_token", Value: "current-refresh-token"})
 	rr := httptest.NewRecorder()
 	protected.ServeHTTP(rr, req)
 
 	if rr.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rr.Code)
 	}
-	if body := rr.Body.String(); body != "sessions:1" {
-		t.Errorf("body = %q, want sessions:1", body)
+	if rr.Header().Get("HX-Redirect") != "/login" {
+		t.Errorf("HX-Redirect = %q, want /login", rr.Header().Get("HX-Redirect"))
+	}
+	cookies := rr.Result().Cookies()
+	if len(cookies) != 2 {
+		t.Fatalf("got %d cookies, want two expired auth cookies", len(cookies))
+	}
+	for _, cookie := range cookies {
+		if cookie.MaxAge >= 0 {
+			t.Errorf("cookie %q MaxAge = %d, want expired", cookie.Name, cookie.MaxAge)
+		}
+	}
+	if rr.Body.Len() != 0 {
+		t.Errorf("body = %q, want empty current-session response", rr.Body.String())
+	}
+}
+
+func TestRevokeSession_OtherSessionReturnsListWithoutClearingCookies(t *testing.T) {
+	t.Parallel()
+	userID := uuid.New()
+	tokenID := uuid.New()
+	stub := &stubUserService{
+		revokeFn: func(_ context.Context, _, _ uuid.UUID, raw string) (app.Session, bool, error) {
+			return app.Session{ID: tokenID}, raw == "matched", nil
+		},
+		listFn: func(context.Context, uuid.UUID) ([]app.Session, error) {
+			return []app.Session{{ID: uuid.New()}}, nil
+		},
+	}
+	h := handlers.NewSessionHandler(stub, newTestRenderer(t), false)
+	protected, req := authedRequest(t, h.RevokeSession, userID, http.MethodDelete, "/auth/sessions/"+tokenID.String())
+	req.SetPathValue("id", tokenID.String())
+	req.AddCookie(&http.Cookie{Name: "refresh_token", Value: "different-session"})
+	rr := httptest.NewRecorder()
+	protected.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK || rr.Body.String() != "sessions:1" {
+		t.Errorf("status/body = %d/%q, want 200/sessions:1", rr.Code, rr.Body.String())
+	}
+	if rr.Header().Get("HX-Redirect") != "" || len(rr.Result().Cookies()) != 0 {
+		t.Errorf("unexpected redirect or cookies: redirect=%q cookies=%v", rr.Header().Get("HX-Redirect"), rr.Result().Cookies())
 	}
 }

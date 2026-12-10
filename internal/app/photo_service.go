@@ -56,30 +56,30 @@ func NewPhotoService(q PhotoQuerier, blobs storage.BlobStore, cfg PhotoServiceCo
 func (s *PhotoService) MaxBytes() int64 { return s.cfg.MaxBytes }
 
 // Upload validates r as an image and stores it for userID.
-func (s *PhotoService) Upload(ctx context.Context, userID uuid.UUID, r io.Reader) (db.Photo, error) {
+func (s *PhotoService) Upload(ctx context.Context, userID uuid.UUID, r io.Reader) (Photo, error) {
 	count, err := s.q.CountPhotosByUserID(ctx, userID)
 	if err != nil {
-		return db.Photo{}, fmt.Errorf("count photos: %w", err)
+		return Photo{}, fmt.Errorf("count photos: %w", err)
 	}
 	if count >= s.cfg.MaxPerUser {
-		return db.Photo{}, ErrPhotoLimitReached
+		return Photo{}, ErrPhotoLimitReached
 	}
 
 	// Sniff the type from the first 512 bytes without consuming them.
 	br := bufio.NewReaderSize(r, 512)
 	head, err := br.Peek(512)
 	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, bufio.ErrBufferFull) {
-		return db.Photo{}, fmt.Errorf("read photo: %w", err)
+		return Photo{}, fmt.Errorf("read photo: %w", err)
 	}
 	contentType := http.DetectContentType(head)
 	ext, ok := allowedPhotoTypes[contentType]
 	if !ok {
-		return db.Photo{}, ErrPhotoUnsupported
+		return Photo{}, ErrPhotoUnsupported
 	}
 
 	id, err := uuid.NewV7()
 	if err != nil {
-		return db.Photo{}, fmt.Errorf("generate photo id: %w", err)
+		return Photo{}, fmt.Errorf("generate photo id: %w", err)
 	}
 	key := fmt.Sprintf("users/%s/%s%s", userID, id, ext)
 
@@ -88,13 +88,13 @@ func (s *PhotoService) Upload(ctx context.Context, userID uuid.UUID, r io.Reader
 	if err := s.blobs.Put(ctx, key, counter); err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
-			return db.Photo{}, ErrPhotoTooLarge
+			return Photo{}, ErrPhotoTooLarge
 		}
-		return db.Photo{}, fmt.Errorf("store photo: %w", err)
+		return Photo{}, fmt.Errorf("store photo: %w", err)
 	}
 	if counter.n > s.cfg.MaxBytes {
 		s.deleteBlob(ctx, key)
-		return db.Photo{}, ErrPhotoTooLarge
+		return Photo{}, ErrPhotoTooLarge
 	}
 
 	photo, err := s.q.CreatePhoto(ctx, db.CreatePhotoParams{
@@ -106,38 +106,42 @@ func (s *PhotoService) Upload(ctx context.Context, userID uuid.UUID, r io.Reader
 	})
 	if err != nil {
 		s.deleteBlob(ctx, key)
-		return db.Photo{}, fmt.Errorf("record photo: %w", err)
+		return Photo{}, fmt.Errorf("record photo: %w", err)
 	}
-	return photo, nil
+	return photoFromDB(photo), nil
 }
 
 // List returns userID's photos, newest first.
-func (s *PhotoService) List(ctx context.Context, userID uuid.UUID) ([]db.Photo, error) {
+func (s *PhotoService) List(ctx context.Context, userID uuid.UUID) ([]Photo, error) {
 	photos, err := s.q.ListPhotosByUserID(ctx, userID)
 	if err != nil {
 		return nil, fmt.Errorf("list photos: %w", err)
 	}
-	return photos, nil
+	result := make([]Photo, 0, len(photos))
+	for _, photo := range photos {
+		result = append(result, photoFromDB(photo))
+	}
+	return result, nil
 }
 
 // Open returns a photo's metadata and bytes, enforcing ownership: a photo that
 // belongs to someone else is reported as not found.
-func (s *PhotoService) Open(ctx context.Context, userID, photoID uuid.UUID) (db.Photo, io.ReadCloser, error) {
+func (s *PhotoService) Open(ctx context.Context, userID, photoID uuid.UUID) (Photo, io.ReadCloser, error) {
 	photo, err := s.q.GetPhotoForUser(ctx, db.GetPhotoForUserParams{ID: photoID, UserID: userID})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return db.Photo{}, nil, ErrPhotoNotFound
+			return Photo{}, nil, ErrPhotoNotFound
 		}
-		return db.Photo{}, nil, fmt.Errorf("get photo: %w", err)
+		return Photo{}, nil, fmt.Errorf("get photo: %w", err)
 	}
 	rc, err := s.blobs.Open(ctx, photo.StorageKey)
 	if err != nil {
 		if errors.Is(err, storage.ErrNotFound) {
-			return db.Photo{}, nil, ErrPhotoNotFound
+			return Photo{}, nil, ErrPhotoNotFound
 		}
-		return db.Photo{}, nil, err
+		return Photo{}, nil, err
 	}
-	return photo, rc, nil
+	return photoFromDB(photo), rc, nil
 }
 
 // Delete removes one of userID's photos.

@@ -9,20 +9,20 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/softsrv/light-party/internal/app"
 	"github.com/softsrv/light-party/internal/auth"
-	"github.com/softsrv/light-party/internal/db"
 )
 
 type userContextKey struct{}
 
-// UserFetcher is satisfied by *db.Queries.
+// UserFetcher is satisfied by *app.UserService.
 type UserFetcher interface {
-	GetUserByID(ctx context.Context, id uuid.UUID) (db.User, error)
+	GetByID(ctx context.Context, id uuid.UUID) (app.User, error)
 }
 
 // Authenticate validates the JWT from either the cookie or Authorization header,
 // loads the user, and attaches it to the request context.
-func Authenticate(queries UserFetcher, jwtSecret string) func(http.Handler) http.Handler {
+func Authenticate(users UserFetcher, jwtSecret string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			tokenStr := extractToken(r)
@@ -48,7 +48,7 @@ func Authenticate(queries UserFetcher, jwtSecret string) func(http.Handler) http
 				return
 			}
 
-			user, err := queries.GetUserByID(r.Context(), userID)
+			user, err := users.GetByID(r.Context(), userID)
 			if err != nil {
 				slog.WarnContext(r.Context(), "auth: get user by id", "user_id", userID, "error", err)
 				respondUnauthorized(w, r)
@@ -62,8 +62,8 @@ func Authenticate(queries UserFetcher, jwtSecret string) func(http.Handler) http
 }
 
 // UserFromContext retrieves the authenticated user from context.
-func UserFromContext(ctx context.Context) (db.User, bool) {
-	u, ok := ctx.Value(userContextKey{}).(db.User)
+func UserFromContext(ctx context.Context) (app.User, bool) {
+	u, ok := ctx.Value(userContextKey{}).(app.User)
 	return u, ok
 }
 

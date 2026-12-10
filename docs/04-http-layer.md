@@ -148,7 +148,17 @@ AuthService
 UserService
   ├── GetByID(ctx, id) → (User, error)
   ├── ListSessions(ctx, userID) → ([]Session, error)
-  └── RevokeSession(ctx, userID, tokenID) → error
+  └── RevokeSession(ctx, userID, tokenID, rawRefreshToken) → (Session, current, error)
+  DeleteAccount(ctx, userID) → error
+```
+
+### `PhotoService`
+
+```
+PhotoService
+  Upload(ctx, userID, reader) → (Photo, error)
+  List(ctx, userID) → ([]Photo, error)
+  Open(ctx, userID, photoID) → (Photo, reader, error)
 ```
 
 Services receive a `*db.Queries` instance (or a DB transaction factory) via constructor injection. They never accept raw `http.Request` objects — they work only with typed Go values.
