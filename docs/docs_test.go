@@ -1347,6 +1347,10 @@ func TestInfraMatchesCode(t *testing.T) {
 		"checklist item hidden comment":          doc("(see [Release](#release))", "(see [Release](#release))<!-- run migrate on the host -->"),
 		"checklist trailing comment procedure":   doc("- Container runs as UID 4242\n", "- Container runs as UID 4242\n<!-- Before switching traffic, apply the pending SQL files in order against the production database using psql. -->\n"),
 		"checklist item in a comment":            doc("- Container runs as UID 4242\n", "- Container runs as UID 4242\n- <!-- apply the SQL files with psql -->\n"),
+		"checklist then a multi-line comment":    doc("- Container runs as UID 4242\n", "- Container runs as UID 4242\n\n<!--\nBefore switching traffic, apply the SQL with psql.\n-->\n"),
+		"comment between checklist items":        doc(app+"\n", app+"\n<!-- apply the SQL with psql -->\n"),
+		"comment after a bullet on its line":     doc("- Container runs as UID 4242\n", "- Container runs as UID 4242 <!-- apply the SQL with psql -->\n"),
+		"comment mid-paragraph":                  doc("The container runs as UID 4242.", "The container runs <!-- as UID 1000 --> as UID 4242."),
 		"checklist names a longer word": approving(infraInput{swap(goodInfraDoc, app, app+"\n- No cleanup or clean-all step exists"),
 			goodDockerfile, swap(goodMakefile, "\trm -rf $(BIN_DIR)\n", "\t$(DEV_EXEC) rm -rf $(BIN_DIR)\n"), nil}, "No cleanup or clean-all step exists"),
 	}
@@ -1362,9 +1366,9 @@ func TestInfraMatchesCode(t *testing.T) {
 		"UID in checklist": {swap(goodInfraDoc, "Container runs as UID 4242", "Container runs as UID 1000"), goodDockerfile, goodMakefile,
 			[]checklistItem{fixtureChecklist[0], fixtureChecklist[1], {text: "Container runs as UID 1000"}}},
 		"UID in indented code":                doc("The container runs", "    UID 1000\n\nThe container runs"),
-		"UID split into a code span":          doc("Container runs as UID 4242", "Container runs as UID ^1000^"),
-		"UID split by emphasis":               doc("Container runs as UID 4242", "Container runs as UID **1000**"),
-		"UID split across a line break":       doc("Container runs as UID 4242", "Container runs as UID\n  1000"),
+		"UID split into a code span":          doc("The container runs", "Container runs as UID ^1000^. The container runs"),
+		"UID split by emphasis":               doc("The container runs", "Container runs as UID **1000**. The container runs"),
+		"UID split across a line break":       doc("The container runs", "Container runs as UID\n  1000. The container runs"),
 		"GID split into a code span":          doc("The container runs", "^GID^ 1000. The container runs"),
 		"USER split into a code span":         doc("The container runs", "USER ^1000^. The container runs"),
 		"UID split into link text":            doc("The container runs", "UID [1000](#x). The container runs"),
@@ -1487,6 +1491,16 @@ func TestInfraMatchesCode(t *testing.T) {
 		"Dockerfile without FROM":     {goodInfraDoc, "USER 1\n", goodMakefile, nil},
 		"Dockerfile shell ENTRYPOINT": docker(`ENTRYPOINT ["./demo"]`, "ENTRYPOINT ./demo"),
 		"Makefile without targets":    {goodInfraDoc, goodDockerfile, "APP_NAME := demo\n", nil},
+		// Raw HTML a reader sees, which the collector cannot read, fails
+		// wherever it is: paragraph, list item, table cell, heading.
+		"html paragraph after the checklist": doc("- Container runs as UID 4242\n", "- Container runs as UID 4242\n\n<p>Before switching traffic, apply the pending SQL files in order against the production database using psql.</p>\n"),
+		"html span in an approved checklist item": approving(doc("- Migrations are applied", "- Container runs as UID 4242 <span>; apply the SQL files with psql</span>\n- Migrations are applied"),
+			"Container runs as UID 4242 ; apply the SQL files with psql"),
+		"comment then html on one line": doc("- Container runs as UID 4242\n", "- Container runs as UID 4242\n\n<!-- x --> <p>apply the SQL with psql</p>\n"),
+		"comment then text on one line": doc("## Makefile\n", "<!-- x --> The container runs as UID 1000.\n\n## Makefile\n"),
+		"html details block":            doc("## Makefile\n", "<details>\n\nUID 1000\n\n</details>\n\n## Makefile\n"),
+		"html break in a table cell":    doc("| ^make clean^ | ^rm -rf ./out^ |", "| ^make clean^ | ^rm -rf ./out^<br>removes the output |"),
+		"html in a heading":             doc("# I\n", "# <b>x</b>\n"),
 	}
 
 	t.Run("good fixture", func(t *testing.T) {
@@ -1519,16 +1533,31 @@ func TestInfraMatchesCode(t *testing.T) {
 	t.Run("failure names the doc value and the code value", func(t *testing.T) {
 		t.Parallel()
 		cases := []struct {
-			in   infraInput
-			want []string
+			in     infraInput
+			want   []string
+			absent []string
 		}{
-			{doc("The container runs as UID 4242.", "The container runs as UID 1000."), []string{"1000", "4242"}},
-			{docker("USER 4242:4243", "USER 5000:4243"), []string{"4242", "5000"}},
-			{mk("APP_NAME := demo", "APP_NAME := other"), []string{"demo:prod", "other:prod"}},
-			{mk("BIN_DIR  := ./out", "BIN_DIR  := ./dist"), []string{"./out/demo", "./dist/demo"}},
-			{bad["checklist adds a psql procedure"], []string{"Before switching traffic, apply the pending SQL files in order against the production database using psql.", "update approvedChecklist", "docs/05-infrastructure.md"}},
-			{bad["checklist rewords an item"], []string{"Container usually runs as UID 4242", "Container runs as UID 4242", "update approvedChecklist"}},
-			{bad["checklist removes an item"], []string{"missing approved item", "update approvedChecklist"}},
+			{doc("The container runs as UID 4242.", "The container runs as UID 1000."), []string{"1000", "4242"}, nil},
+			{docker("USER 4242:4243", "USER 5000:4243"), []string{"4242", "5000"}, nil},
+			{mk("APP_NAME := demo", "APP_NAME := other"), []string{"demo:prod", "other:prod"}, nil},
+			{mk("BIN_DIR  := ./out", "BIN_DIR  := ./dist"), []string{"./out/demo", "./dist/demo"}, nil},
+			{bad["checklist adds a psql procedure"], []string{"Before switching traffic, apply the pending SQL files in order against the production database using psql.", "update approvedChecklist", "docs/05-infrastructure.md"}, nil},
+			{bad["checklist rewords an item"], []string{"Container usually runs as UID 4242", "Container runs as UID 4242", "update approvedChecklist"}, nil},
+			{bad["checklist removes an item"], []string{"missing approved item", "update approvedChecklist"}, nil},
+			// The split-UID fixtures leave the checklist approved, so the
+			// UID fact rule alone must reject them.
+			{bad["UID split into a code span"], []string{"doc says UID", "1000", "4242"}, []string{"approvedChecklist"}},
+			{bad["UID split by emphasis"], []string{"doc says UID", "1000", "4242"}, []string{"approvedChecklist"}},
+			{bad["UID split across a line break"], []string{"doc says UID", "1000", "4242"}, []string{"approvedChecklist"}},
+			// A comment hides the binary path; the fixture fails on the
+			// missing path, not on raw HTML.
+			{bad["runtime binary path only in comment"], []string{"does not state the runtime binary path /app/demo"}, []string{"raw HTML"}},
+			// HTML a reader sees fails on the raw-HTML rule, naming its line,
+			// even where the checklist comparison cannot see it.
+			{bad["html paragraph after the checklist"], []string{"raw HTML", "doc line", "<p>Before switching traffic"}, []string{"approvedChecklist"}},
+			{bad["html span in an approved checklist item"], []string{"raw HTML", "doc line", "<span>"}, []string{"approvedChecklist"}},
+			{bad["comment then html on one line"], []string{"raw HTML", "doc line", "<p>apply the SQL with psql</p>"}, []string{"approvedChecklist"}},
+			{bad["comment then text on one line"], []string{"raw HTML", "doc line", "The container runs as UID 1000."}, []string{"approvedChecklist"}},
 		}
 		for _, c := range cases {
 			err := c.in.check()
@@ -1538,6 +1567,11 @@ func TestInfraMatchesCode(t *testing.T) {
 			for _, w := range c.want {
 				if !strings.Contains(err.Error(), w) {
 					t.Errorf("error %q does not name %q", err, w)
+				}
+			}
+			for _, a := range c.absent {
+				if strings.Contains(err.Error(), a) {
+					t.Errorf("error %q names %q, want the failure from another rule", err, a)
 				}
 			}
 		}
