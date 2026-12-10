@@ -3,6 +3,7 @@ package handlers_test
 import (
 	"bytes"
 	"fmt"
+	"html"
 	"html/template"
 	"io/fs"
 	"log/slog"
@@ -106,6 +107,10 @@ func TestAuthPageTemplates(t *testing.T) {
 			}
 			assertAuthClasses(t, divs[0], "card", "mx-auto", "w-full", "max-w-sm")
 			assertAuthClasses(t, divs[1], "card-body")
+			wrapped := regexp.MustCompile(`(?s)^<main[^>]*>\s*` + regexp.QuoteMeta(divs[0]) + `\s*` + regexp.QuoteMeta(divs[1]) + `.*</div>\s*</div>\s*</main>$`)
+			if !wrapped.MatchString(main) {
+				t.Fatal("expected the auth card and card body to wrap the main content")
+			}
 			assertAuthHeading(t, output, main, tc.heading)
 
 			if len(tc.fields) == 0 {
@@ -121,6 +126,7 @@ func TestAuthPageTemplates(t *testing.T) {
 				label := shellElement(t, group, "label")
 				labelTag := authTag(t, label, "label")
 				assertAuthClasses(t, labelTag, "label")
+				assertAuthNotHidden(t, labelTag)
 				assertContains(t, label, ">"+tc.fields[i]+"</label>")
 				input := authTag(t, group, "input")
 				assertAuthClasses(t, input, "input")
@@ -149,9 +155,9 @@ func TestAuthPageTemplatesFormContract(t *testing.T) {
 	renderer := productionRenderer(t)
 	for _, tc := range []struct {
 		page, target, submit, copy string
-		data                      any
-		fields                    []field
-		links                     []link
+		data                       any
+		fields                     []field
+		links                      []link
 	}{
 		{"login", "form-error", "Sign In", "Don't have an account?", nil,
 			[]field{email, {name: "password", kind: "password", autocomplete: "current-password"}},
@@ -262,6 +268,32 @@ func TestAuthPageTemplatesVerification(t *testing.T) {
 	}
 }
 
+func TestAuthPageTemplatesNoRetiredMarkup(t *testing.T) {
+	renderer := productionRenderer(t)
+	check := func(name, page string, data any) {
+		t.Run(name, func(t *testing.T) {
+			output := renderPage(t, renderer, "auth/"+page+".html", data)
+			for _, tag := range authTags(output, `[a-z][a-z0-9-]*`) {
+				attrs := authAttrs(tag)
+				for _, class := range strings.Fields(attrs["class"]) {
+					switch class {
+					case "form-control", "label-text", "label-text-alt", "input-bordered":
+						t.Errorf("retired daisyUI class %q in %s", class, tag)
+					}
+				}
+				assertAuthAttrs(t, tag, nil, "hx-trigger", "data-hx-trigger")
+			}
+		})
+	}
+	for _, page := range []string{"login", "register", "forgot-password"} {
+		check(page, page, nil)
+	}
+	check("reset-password", "reset-password", map[string]any{"Token": authResetToken})
+	for _, tc := range verificationStates {
+		check("verify-email/"+tc.name, "verify-email", tc.data)
+	}
+}
+
 func assertNoVerificationControls(t *testing.T, main, names string) {
 	t.Helper()
 	if tags := authTags(main, names); len(tags) > 0 {
@@ -291,7 +323,18 @@ func assertAuthHeading(t *testing.T, output, main, heading string) {
 		t.Fatalf("expected one h1 in the auth page, got %v", headings)
 	}
 	assertAuthClasses(t, headings[0], "card-title")
+	assertAuthNotHidden(t, headings[0])
 	assertContains(t, shellElement(t, main, "h1"), ">"+heading+"</h1>")
+}
+
+func assertAuthNotHidden(t *testing.T, tag string) {
+	t.Helper()
+	attrs := authAttrs(tag)
+	assertAuthAttrs(t, tag, nil, "hidden")
+	classes := strings.Fields(attrs["class"])
+	if attrs["aria-hidden"] == "true" || slices.Contains(classes, "hidden") || slices.Contains(classes, "sr-only") {
+		t.Errorf("expected visible auth text, got %s", tag)
+	}
 }
 
 func authTag(t *testing.T, output, name string) string {
@@ -305,7 +348,7 @@ func authTag(t *testing.T, output, name string) string {
 
 // Scan the simple opening tags used by the auth templates without adding a dependency.
 func authTags(output, name string) []string {
-	return regexp.MustCompile(`(?i)<(?:` + name + `)(?:\s(?:[^'">]|"[^"]*"|'[^']*')*|/?)>`).FindAllString(output, -1)
+	return regexp.MustCompile(`(?i)<(?:`+name+`)(?:\s(?:[^'">]|"[^"]*"|'[^']*')*|/?)>`).FindAllString(output, -1)
 }
 
 var authAttrPattern = regexp.MustCompile("([^\\s=<>/'\"`]+)(?:\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+)))?")
@@ -313,7 +356,7 @@ var authAttrPattern = regexp.MustCompile("([^\\s=<>/'\"`]+)(?:\\s*=\\s*(?:\"([^\
 func authAttrs(tag string) map[string]string {
 	attrs := make(map[string]string)
 	for _, match := range authAttrPattern.FindAllStringSubmatch(strings.TrimPrefix(tag, "<"), -1)[1:] {
-		attrs[strings.ToLower(match[1])] = match[2] + match[3] + match[4]
+		attrs[strings.ToLower(match[1])] = html.UnescapeString(match[2] + match[3] + match[4])
 	}
 	return attrs
 }
