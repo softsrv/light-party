@@ -53,7 +53,7 @@ func (e designRouteEnv) router(t *testing.T) http.Handler {
 		t.Fatalf("load production templates: base=%v partials=%v", baseErr, partialErr)
 	}
 	return internalhttp.NewRouter(t.Context(), internalhttp.RouterConfig{
-		Queries: e.queries, Pool: e.pool,
+		Pool: e.pool, UserSvc: app.NewUserService(e.queries, e.blobs),
 		PhotoSvc:  app.NewPhotoService(e.queries, e.blobs, app.PhotoServiceConfig{MaxBytes: 5 << 20, MaxPerUser: 10}),
 		DesignSvc: app.NewDesignService(e.queries),
 		Renderer:  renderer,

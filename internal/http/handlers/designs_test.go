@@ -3,15 +3,18 @@ package handlers_test
 import (
 	"context"
 	"errors"
+	"html"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/google/uuid"
 
 	"github.com/softsrv/light-party/internal/app"
+	"github.com/softsrv/light-party/internal/catalog"
 	"github.com/softsrv/light-party/internal/http/handlers"
 	"github.com/softsrv/light-party/internal/http/middleware"
 )
@@ -126,6 +129,46 @@ func TestSavePlacementsRequest(t *testing.T) {
 			}
 			if calls != wantCalls {
 				t.Errorf("save calls = %d, want %d", calls, wantCalls)
+			}
+		})
+	}
+}
+
+type editorStub struct {
+	unusedDesignMethods
+	design app.EditorDesign
+}
+
+func (s editorStub) Get(context.Context, uuid.UUID, uuid.UUID) (app.EditorDesign, error) {
+	return s.design, nil
+}
+
+func (s editorStub) SavePlacements(context.Context, uuid.UUID, uuid.UUID, []app.Placement) error {
+	return nil
+}
+
+// The editor hands the script every catalog light and the saved layout in the
+// shape the save route accepts; a design stored with no layout reads as [].
+func TestDesignEditorPageData(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		layout []app.Placement
+		want   string
+	}{
+		{"nil layout", nil, "layout:[] marks:0"},
+		{"one light", []app.Placement{{LightID: "x", X1: 0.1, Y1: 0.2, X2: 0.3, Y2: 0.4}}, `layout:[{"light_id":"x","x1":0.1,"y1":0.2,"x2":0.3,"y2":0.4}] marks:1`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			userID, designID := uuid.New(), uuid.New()
+			stub := editorStub{design: app.EditorDesign{Design: app.Design{ID: designID, Name: "Roof"}, Layout: tc.layout}}
+			h := handlers.NewDesignHandler(stub, newTestRenderer(t))
+			protected, req := authedRequest(t, h.Editor, userID, http.MethodGet, "/designs/"+designID.String())
+			req.SetPathValue("id", designID.String())
+			w := httptest.NewRecorder()
+			protected.ServeHTTP(w, req)
+			body := html.UnescapeString(w.Body.String())
+			if w.Code != http.StatusOK || !strings.Contains(body, tc.want) || !strings.Contains(body, "lights:"+strconv.Itoa(len(catalog.All()))) {
+				t.Fatalf("got %d %q, want %q and every catalog light", w.Code, body, tc.want)
 			}
 		})
 	}
