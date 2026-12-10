@@ -1018,29 +1018,77 @@ func checkInfraCode(doc, dockerfile, makefile string) error {
 	if body, found := section(top, p.src, 2, "Production Deployment Checklist"); !found {
 		bad("missing heading %q", "## Production Deployment Checklist")
 	} else {
-		decided := false
 		devOnly := m.devOnlyTargets()
 		for _, en := range visibleEntries(body, p.src) {
 			e := en.text
-			low := strings.ToLower(e)
-			if strings.Contains(low, "migrations") && strings.Contains(low, "not decided yet") {
-				decided = true
-			}
 			for _, t := range devOnly {
 				if namesWord(e, t) {
 					bad("production checklist names %s, a Makefile target that runs docker compose and works only on the dev stack", t)
 				}
 			}
 		}
-		if !decided {
-			bad("production checklist must say production migrations are not decided yet")
-		}
+		checkMigrationItems(body, p.src, bad)
 	}
 
 	if len(problems) > 0 {
 		return errors.New(strings.Join(problems, "; "))
 	}
 	return nil
+}
+
+// schemaRe picks the checklist items about schema migration: any item a
+// reader sees naming migrations, the migrate tool or the schema.
+var schemaRe = regexp.MustCompile(`(?i)migrat|schema`)
+
+// checkMigrationItems holds the production checklist's migration entry to
+// a fixed structure, since how production migrates is not decided: at least
+// one item is about migrations, and every such item links to the Release
+// section (#release, the one owner of that decision), states it is not
+// decided yet, and shows no command (no code span or code block). A second
+// item giving a procedure beside the undecided one therefore fails.
+func checkMigrationItems(body []ast.Node, src []byte, bad func(string, ...any)) {
+	found := false
+	for _, n := range body {
+		_ = ast.Walk(n, func(c ast.Node, entering bool) (ast.WalkStatus, error) {
+			item, ok := c.(*ast.ListItem)
+			if !ok || !entering {
+				return ast.WalkContinue, nil
+			}
+			var text []string
+			commands := 0
+			for _, e := range visibleEntries([]ast.Node{item}, src) {
+				text = append(text, e.text)
+				commands += len(e.spans)
+			}
+			_ = ast.Walk(item, func(c ast.Node, entering bool) (ast.WalkStatus, error) {
+				switch c.(type) {
+				case *ast.CodeBlock, *ast.FencedCodeBlock:
+					if entering {
+						commands++
+					}
+				}
+				return ast.WalkContinue, nil
+			})
+			all := strings.Join(text, " ")
+			if !schemaRe.MatchString(all) {
+				return ast.WalkSkipChildren, nil
+			}
+			found = true
+			if !hasLink([]ast.Node{item}, "#release") {
+				bad("production checklist item %q is about migrations but does not link to the Release section (#release)", all)
+			}
+			if !strings.Contains(strings.ToLower(all), "not decided yet") {
+				bad("production checklist item %q is about migrations but does not say how production migrates is not decided yet", all)
+			}
+			if commands > 0 {
+				bad("production checklist item %q shows a migration command; how production migrates is not decided yet", all)
+			}
+			return ast.WalkSkipChildren, nil
+		})
+	}
+	if !found {
+		bad("production checklist has no item on production migrations linking to the Release section")
+	}
 }
 
 // ticks turns ^ into a backtick so fixtures can hold Markdown code spans.
@@ -1179,7 +1227,8 @@ func TestInfraMatchesCode(t *testing.T) {
 		"ellipsis span in order":                 doc("^migrate … up^", "^migrate … up^ and ^sh … migrate^"),
 		"urls, volumes and ports are not images": doc("The container runs", "See ^https://h.example:8443/x^, ^demo-photos:/srv/data^, ^postgres://u@h:5432/db^. The container runs"),
 		"checklist names a host-only target":     doc("- ^APP_ENV=production^ is set", "- ^APP_ENV=production^ is set\n- Run ^clean^ and ^make build^"),
-		"checklist names a longer word":          doc("- ^APP_ENV=production^ is set", "- ^APP_ENV=production^ is set\n- No migrate-up-all exists"),
+		"checklist names a longer word": {swap(goodInfraDoc, "- ^APP_ENV=production^ is set", "- ^APP_ENV=production^ is set\n- No cleanup or clean-all step exists"),
+			goodDockerfile, swap(goodMakefile, "\trm -rf $(BIN_DIR)\n", "\t$(DEV_EXEC) rm -rf $(BIN_DIR)\n")},
 	}
 
 	bad := map[string]infraInput{
@@ -1259,6 +1308,14 @@ func TestInfraMatchesCode(t *testing.T) {
 			goodDockerfile, swap(goodMakefile, "\trm -rf $(BIN_DIR)\n", "\tFOO=1 docker-compose run app rm -rf $(BIN_DIR)\n")},
 		"dev-only target with a first-line @":  doc("- ^APP_ENV=production^ is set", "- ^APP_ENV=production^ is set\n- Run ^make migrate-new^"),
 		"checklist gives a process":            doc("how is not decided yet", "run the migrate tool"),
+		"checklist adds a host procedure":      doc("- Container runs as UID 4242", "- Then apply migrations on the host with the migrate tool\n- Container runs as UID 4242"),
+		"checklist adds a command beside it":   doc("- Container runs as UID 4242", "- Run ^migrate -path db/migrations up^ against production\n- Container runs as UID 4242"),
+		"checklist command in the item":        doc("how is not decided yet", "how is not decided yet; meanwhile ^migrate up^"),
+		"checklist command fence in the item":  doc("how is not decided yet (see [Release](#release))", "how is not decided yet (see [Release](#release))\n\n  ~~~\n  migrate up\n  ~~~"),
+		"checklist schema item unlinked":       doc("- Container runs as UID 4242", "- Schema changes are applied by hand; not decided yet\n- Container runs as UID 4242"),
+		"checklist item link removed":          doc("(see [Release](#release))", "(see Release)"),
+		"checklist item link in comment":       doc("(see [Release](#release))", "<!-- [Release](#release) -->"),
+		"checklist migrations item removed":    doc("- Migrations are applied before traffic; how is not decided yet (see [Release](#release))\n", ""),
 		"checklist missing":                    doc("## Production Deployment Checklist", "## Checklist"),
 		"dockerignore not linked":              doc("[^.dockerignore^](../.dockerignore)", "^.dockerignore^"),
 		"dockerignore wrong link":              doc("](../.dockerignore)", "](.dockerignore)"),
