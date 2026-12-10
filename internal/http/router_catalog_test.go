@@ -4,6 +4,8 @@ import (
 	"html/template"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -98,6 +100,74 @@ func TestCatalogRoute_RedirectsWithoutSession(t *testing.T) {
 			assertRedirect(t, rr, tc.wantCode, tc.wantLoc, tc.wantHX)
 			assertNoCatalog(t, rr.Body.String())
 		})
+	}
+}
+
+func loadCatalogRenderer(t *testing.T) *handlers.TemplateRenderer {
+	t.Helper()
+	renderer, baseErr, partialErr := handlers.LoadTemplateRenderer(web.FS)
+	if baseErr != nil || partialErr != nil {
+		t.Fatalf("load embedded templates: base error = %v, partial error = %v", baseErr, partialErr)
+	}
+	return renderer
+}
+
+func TestCatalogPage_RendersHeadingAndZebraTable(t *testing.T) {
+	rr := httptest.NewRecorder()
+	loadCatalogRenderer(t).Page(rr, http.StatusOK, "catalog.html", map[string]any{
+		"User":   app.User{EmailVerified: true},
+		"Lights": catalog.All(),
+	})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", rr.Code, http.StatusOK)
+	}
+	main := regexp.MustCompile(`(?s)<main\b[^>]*>(.*?)</main>`).FindStringSubmatch(rr.Body.String())
+	if main == nil {
+		t.Fatal("missing main content")
+	}
+	intro, rest, found := strings.Cut(main[1], `<div id="light-catalog"`)
+	if !found {
+		t.Fatal("missing catalog wrapper after the introduction")
+	}
+	heading := regexp.MustCompile(`<h1\b[^>]*>Light catalog</h1>`).FindStringIndex(intro)
+	description := regexp.MustCompile(`\s*<p\b[^>]*>\s*Every built-in light you can use in a design: style, colour, bulb size and strand length\.\s*</p>`)
+	if heading == nil || !description.MatchString(intro[heading[1]:]) {
+		t.Fatalf("expected the heading followed by the existing description; introduction = %q", intro)
+	}
+	wrappedTable := regexp.MustCompile(`(?s)^ class="([^"]*)">\s*<table class="([^"]*)">(.*?)</table>\s*</div>`).FindStringSubmatch(rest)
+	if wrappedTable == nil {
+		t.Fatal("catalog wrapper does not enclose the table")
+	}
+	if !slices.Contains(strings.Fields(wrappedTable[1]), "overflow-x-auto") {
+		t.Errorf("wrapper classes = %q, want overflow-x-auto", wrappedTable[1])
+	}
+	for _, class := range []string{"table", "table-zebra"} {
+		if !slices.Contains(strings.Fields(wrappedTable[2]), class) {
+			t.Errorf("table classes = %q, want %q", wrappedTable[2], class)
+		}
+	}
+	thead := regexp.MustCompile(`(?s)<thead>(.*?)</thead>`).FindStringSubmatch(wrappedTable[3])
+	if thead == nil {
+		t.Fatal("missing table header")
+	}
+	var headings []string
+	for _, match := range regexp.MustCompile(`(?s)<th\b[^>]*>(.*?)</th>`).FindAllStringSubmatch(thead[1], -1) {
+		headings = append(headings, match[1])
+	}
+	wantHeadings := []string{"Swatch", "Light", "Style", "Colour", "Bulb size", "Strand length"}
+	if !slices.Equal(headings, wantHeadings) {
+		t.Errorf("column headings = %q, want %q", headings, wantHeadings)
+	}
+	rows := regexp.MustCompile(`(?s)<tr data-light-id="[^"]+">(.*?)</tr>`).FindAllStringSubmatch(wrappedTable[3], -1)
+	if len(rows) == 0 {
+		t.Fatal("missing catalog rows")
+	}
+	badge := regexp.MustCompile(`^\s*<td><span class="([^"]*)" style="background-color: #[[:xdigit:]]{6}" title="[^"]+"></span></td>`)
+	for _, row := range rows {
+		match := badge.FindStringSubmatch(row[1])
+		if match == nil || !slices.Contains(strings.Fields(match[1]), "badge") {
+			t.Errorf("row has no colored badge in its first cell: %s", row[0])
+		}
 	}
 }
 

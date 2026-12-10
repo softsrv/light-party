@@ -1,20 +1,20 @@
 {{define "partials/light-catalog.html"}}
-<div id="light-catalog" class="overflow-x-auto">
-  <table class="table table-sm">
+<div id="light-catalog" class="overflow-x-auto rounded-box border border-base-300 bg-base-100">
+  <table class="table table-sm table-zebra">
     <thead>
       <tr>
-        <th>Swatch</th>
-        <th>Light</th>
-        <th>Style</th>
-        <th>Colour</th>
-        <th>Bulb size</th>
-        <th>Strand length</th>
+        <th scope="col">Swatch</th>
+        <th scope="col">Light</th>
+        <th scope="col">Style</th>
+        <th scope="col">Colour</th>
+        <th scope="col">Bulb size</th>
+        <th scope="col">Strand length</th>
       </tr>
     </thead>
     <tbody>
       {{range .Lights}}
       <tr data-light-id="{{.ID}}">
-        <td><span class="inline-block h-4 w-4 rounded-full border border-base-content/30" style="background-color: {{.Hex}}" title="{{.Hex}}"></span></td>
+        <td><span class="badge badge-sm badge-outline w-8" style="background-color: {{.Hex}}" title="{{.Hex}}"></span></td>
         <td>{{.Name}}</td>
         <td>{{.Style}}</td>
         <td>{{.Colour}}</td>
