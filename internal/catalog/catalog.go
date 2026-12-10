@@ -149,3 +149,33 @@ func BulbSizes() []BulbSize { return append([]BulbSize(nil), bulbSizes...) }
 
 // Lengths returns the strand lengths in feet, copied.
 func Lengths() []int { return append([]int(nil), lengths...) }
+
+// StyleName returns the display name of the light's style, or its id when unknown.
+func (l Light) StyleName() string {
+	for _, s := range styles {
+		if s.ID == l.Style {
+			return s.Name
+		}
+	}
+	return l.Style
+}
+
+// ColourName returns the display name of the light's colour, or its id when unknown.
+func (l Light) ColourName() string {
+	for _, c := range colours {
+		if c.ID == l.Colour {
+			return c.Name
+		}
+	}
+	return l.Colour
+}
+
+// BulbSizeName returns the display name of the light's bulb size, or its id when unknown.
+func (l Light) BulbSizeName() string {
+	for _, b := range bulbSizes {
+		if b.ID == l.BulbSize {
+			return b.Name
+		}
+	}
+	return l.BulbSize
+}
