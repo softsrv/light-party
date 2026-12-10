@@ -2788,6 +2788,7 @@ type routeFact struct {
 	path    string
 	class   string // classPublic, classAuth or classVerified
 	figure  string // "30/hour" when a rate limiter wraps it, else ""
+	key     string // what the limiter buckets by ("IP", "refresh token") when figure is set
 	handler string // the handler's method name; "" for an inline or stdlib handler
 	owner   string // the handler type (ProfileHandler) or, for a plain function, its name
 }
@@ -2839,6 +2840,26 @@ func figureOf(n int, d time.Duration) string {
 		return fmt.Sprintf("%d/%dmin", n, d/time.Minute)
 	}
 	return fmt.Sprintf("%d/%ds", n, d/time.Second)
+}
+
+// limiterKey names what a rate limiter's key function buckets by, from the
+// closed set router.go uses: a variable bound to middleware.IPKeyFunc(...)
+// is "IP"; middleware.CookieRefreshTokenKeyFunc is "refresh token". Any
+// other key function is an error, so a new one has to be named here first.
+func limiterKey(e goast.Expr, ipKeys map[any]bool, mwName string) (string, error) {
+	if id, ok := e.(*goast.Ident); ok && id.Obj != nil && ipKeys[id.Obj] {
+		return "IP", nil
+	}
+	if sel, ok := pkgSelector(e, mwName); ok && sel == "CookieRefreshTokenKeyFunc" {
+		return "refresh token", nil
+	}
+	return "", fmt.Errorf("the limiter's key function %T is not one the check can name", e)
+}
+
+// rateAnnotation is the one form a rate-limited route's mark takes in the
+// Router Layout, built from the router fact.
+func rateAnnotation(r routeFact) string {
+	return fmt.Sprintf("(rate limited %s per %s)", r.figure, r.key)
 }
 
 // muxRegistrations returns the route registrations on the one
@@ -2989,8 +3010,9 @@ func routerFacts(fsys fs.FS) ([]routeFact, error) {
 	var (
 		authVars = map[any]bool{}
 		verified = map[any]bool{}
-		limiters = map[any]string{}
-		ctors    = map[any]string{} // handler variable -> its handler type
+		limiters = map[any][2]string{} // limiter variable -> {figure, key}
+		ipKeys   = map[any]bool{}      // variables bound to middleware.IPKeyFunc(...)
+		ctors    = map[any]string{}    // handler variable -> its handler type
 		facts    []routeFact
 		walkErr  error
 		isMWCall = func(e goast.Expr, name string) bool {
@@ -3054,6 +3076,9 @@ func routerFacts(fsys fs.FS) ([]routeFact, error) {
 			if isMWCall(rhs, "Authenticate") {
 				authVars[id.Obj] = true
 			}
+			if isMWCall(rhs, "IPKeyFunc") {
+				ipKeys[id.Obj] = true
+			}
 			if isMWCall(rhs, "NewRateLimiter") {
 				if len(rhs.Args) != 4 {
 					walkErr = fmt.Errorf("%s: NewRateLimiter takes %d arguments; want 4", id.Name, len(rhs.Args))
@@ -3070,7 +3095,12 @@ func routerFacts(fsys fs.FS) ([]routeFact, error) {
 					walkErr = fmt.Errorf("%s: %w", id.Name, err)
 					return true
 				}
-				limiters[id.Obj] = figureOf(n, d)
+				key, err := limiterKey(rhs.Args[3], ipKeys, mwName)
+				if err != nil {
+					walkErr = fmt.Errorf("%s: %w", id.Name, err)
+					return true
+				}
+				limiters[id.Obj] = [2]string{figureOf(n, d), key}
 			}
 		case *goast.FuncLit:
 			if callsAuth(rhs.Body) && callsRequireVerified(rhs.Body) {
@@ -3121,9 +3151,9 @@ regLoop:
 			}
 			if s, ok := c.Fun.(*goast.SelectorExpr); ok {
 				if id, ok := s.X.(*goast.Ident); ok && id.Obj != nil && s.Sel.Name == "Middleware" {
-					fig, isLimiter := limiters[id.Obj]
+					lim, isLimiter := limiters[id.Obj]
 					if isLimiter && len(c.Args) == 1 {
-						rt.figure = fig
+						rt.figure, rt.key = lim[0], lim[1]
 						e = c.Args[0]
 						continue
 					}
@@ -3163,17 +3193,6 @@ regLoop:
 	}
 	return facts, nil
 }
-
-var (
-	rateLimitedRe = regexp.MustCompile(`(?i)\brate limited\b`)
-	figureRe      = regexp.MustCompile(`(?:^|[^A-Za-z0-9/])(\d+/[A-Za-z0-9]+)`)
-	// rateMarkRe is the one form a limited route's mark takes: the words
-	// "rate limited" directly followed by the figure.
-	rateMarkRe = regexp.MustCompile(`(?i)\brate limited (\d+/[A-Za-z0-9]+)`)
-	// negationRe finds wording that turns a mark around ("not rate limited,
-	// previously 30/hour"); a limited route's line must hold none of it.
-	negationRe = regexp.MustCompile(`(?i)\b(not|never|no|none|without|unlimited|previously|formerly|isn't|wasn't|no longer)\b`)
-)
 
 // docRoute is one route line of the Router Layout fence.
 type docRoute struct {
@@ -3231,10 +3250,36 @@ func parseRouterFence(lines []string) ([]docRoute, error) {
 	return out, nil
 }
 
+// checkRateMark compares a route line's annotation with the router fact. A
+// rate-limited route's description (the text after "→") must end in exactly
+// rateAnnotation(r) and hold no other parenthesis, so any extra or different
+// word in the mark, or a second parenthetical, fails. A route with no limiter
+// must not carry the words "rate limited" at all.
+func checkRateMark(r routeFact, line string) error {
+	_, desc, ok := strings.Cut(line, "→")
+	if !ok {
+		return fmt.Errorf("route %q line has no \"→\" description: %q", r.pattern, strings.TrimSpace(line))
+	}
+	desc = strings.TrimSpace(desc)
+	if r.figure == "" {
+		if strings.Contains(strings.ToLower(desc), "rate limited") {
+			return fmt.Errorf("route %q is marked rate limited; router.go has no limiter on it", r.pattern)
+		}
+		return nil
+	}
+	want := rateAnnotation(r)
+	rest, found := strings.CutSuffix(desc, want)
+	if !found || strings.ContainsAny(rest, "()") {
+		return fmt.Errorf("route %q must end its description in exactly %q, its only parenthetical; line: %q", r.pattern, want, strings.TrimSpace(line))
+	}
+	return nil
+}
+
 // checkRoutes requires the Router Layout fence of docs/04 to list every route
 // of router.go once, as a line whose first two fields are its method and
-// path, under a group heading naming its auth class, and to mark each rate
-// limited route "rate limited" with its figure (and no other route).
+// path, under a group heading naming its auth class, and to carry on each
+// rate-limited route the one annotation checkRateMark builds (and no other
+// route to say "rate limited").
 func checkRoutes(doc string, fsys fs.FS) error {
 	facts, err := routerFacts(fsys)
 	if err != nil {
@@ -3272,19 +3317,8 @@ func checkRoutes(doc string, fsys fs.FS) error {
 		if class != r.class {
 			return fmt.Errorf("route %q is under a %s group; router.go makes it %s", r.pattern, class, r.class)
 		}
-		limited := rateLimitedRe.MatchString(hit[0].line)
-		switch {
-		case r.figure == "" && limited:
-			return fmt.Errorf("route %q is marked rate limited; router.go has no limiter on it", r.pattern)
-		case r.figure != "":
-			var figs []string
-			for _, m := range figureRe.FindAllStringSubmatch(hit[0].line, -1) {
-				figs = append(figs, m[1])
-			}
-			marks := rateMarkRe.FindAllStringSubmatch(hit[0].line, -1)
-			if !limited || len(figs) != 1 || len(marks) != 1 || marks[0][1] != r.figure || negationRe.MatchString(hit[0].line) {
-				return fmt.Errorf("route %q must say \"rate limited %s\", with no negation; line: %q", r.pattern, r.figure, strings.TrimSpace(hit[0].line))
-			}
+		if err := checkRateMark(r, hit[0].line); err != nil {
+			return err
 		}
 	}
 	for _, d := range docRoutes {
@@ -3330,29 +3364,35 @@ func TestRoutes(t *testing.T) {
 	// Mutations of the real doc: each must fail.
 	line := func(l string) string { return l }
 	for name, doc := range map[string]string{
-		"photo line without the rate mark":  revert(t, real, "(rate limited 30/hour per IP, runs before authMW", "(30/hour per IP, runs before authMW"),
-		"photo line with a wrong figure":    revert(t, real, "rate limited 30/hour per IP", "rate limited 3/hour per IP"),
-		"login line with a wrong figure":    revert(t, real, "(rate limited 5/15min)", "(rate limited 5/hour)"),
-		"rate mark on an unlimited route":   revert(t, real, "→ render login page", "→ render login page (rate limited)"),
-		"photo line says not rate limited":  revert(t, real, "(rate limited 30/hour per IP, runs before authMW", "(not rate limited, previously 30/hour per IP, runs before authMW"),
-		"figure apart from the rate mark":   revert(t, real, "(rate limited 30/hour per IP, runs before authMW", "(rate limited, previously 30/hour per IP, runs before authMW"),
-		"login line negated":                revert(t, real, "(rate limited 5/15min)", "(no longer rate limited 5/15min)"),
-		"route line removed":                revert(t, real, "  DELETE /photos/{id}             → delete the owner's photo; re-render the gallery\n", ""),
-		"verify-email page line removed":    revert(t, real, "  GET  /verify-email              → render \"check your email\" / verification status page\n", ""),
-		"route moved to the public group":   revert(t, revert(t, real, "  GET  /profile                   → render profile page\n", ""), "  GET  /health ", "  GET  /profile                   → render profile page\n  GET  /health "),
-		"path only as a longer path":        revert(t, real, "  GET  /verify-email              → render", "  GET  /verify-emails             → render"),
-		"static line as a prefix":           revert(t, real, "  GET  /static/   ", "  GET  /static/x/ "),
-		"root route line removed":           revert(t, real, "  GET  /                          → redirect to /login or /dashboard\n", ""),
-		"method changed":                    revert(t, real, "  DELETE /photos/{id} ", "  GET    /photos/{id} "),
-		"duplicate route line":              revert(t, real, "  GET  /health ", "  GET  /ready                     → dup\n  GET  /health "),
-		"extra route not registered":        revert(t, real, "  GET  /health ", "  GET  /nope                      → x\n  GET  /health "),
-		"verified route in authMW group":    revert(t, real, "Verified routes (verifiedMW: valid JWT plus RequireEmailVerified):", "Authenticated again (authMW):"),
-		"group names two classes":           revert(t, real, "Verified routes (verifiedMW: valid JWT plus RequireEmailVerified):", "Verified routes (verifiedMW, Public):"),
-		"static path with a /... suffix":    revert(t, real, "  GET  /static/   ", "  GET  /static/..."),
-		"group names authMW and verifiedMW": revert(t, real, "Verified routes (verifiedMW: valid JWT plus RequireEmailVerified):", "Verified routes (verifiedMW: authMW plus RequireEmailVerified):"),
-		"group names no class":              revert(t, real, "Verified routes (verifiedMW: valid JWT plus RequireEmailVerified):", "Verified routes:"),
-		"authMW route under verified group": revert(t, real, "Authenticated routes (authMW: valid JWT, any email state):", "Authenticated routes (verifiedMW):"),
-		"route lines only in a comment":     "# H\n\n## " + "Router Layout (`internal/http/router.go`)" + "\n\n<!--\n" + line(real) + "-->\n",
+		"photo line without the rate mark":       revert(t, real, " (rate limited 30/hour per IP)\n", "\n"),
+		"photo line with a wrong figure":         revert(t, real, "(rate limited 30/hour per IP)", "(rate limited 3/hour per IP)"),
+		"photo line in development only":         revert(t, real, "(rate limited 30/hour per IP)", "(rate limited 30/hour per IP in development only)"),
+		"photo line with a qualifier before":     revert(t, real, "(rate limited 30/hour per IP)", "(sometimes rate limited 30/hour per IP)"),
+		"photo line with a second parenthetical": revert(t, real, "(rate limited 30/hour per IP)", "(rate limited 30/hour per IP) (disabled in production)"),
+		"photo line with a parenthetical before": revert(t, real, "upload one photo;", "upload one photo (not in production);"),
+		"photo line keyed wrong":                 revert(t, real, "(rate limited 30/hour per IP)", "(rate limited 30/hour per user)"),
+		"photo mark mid-line":                    revert(t, real, "upload one photo; the limiter runs before authMW, see Photo upload (rate limited 30/hour per IP)", "upload one photo (rate limited 30/hour per IP); the limiter runs before authMW"),
+		"login line with a wrong figure":         revert(t, real, "(rate limited 5/15min per IP)", "(rate limited 5/hour per IP)"),
+		"refresh line keyed by IP":               revert(t, real, "(rate limited 10/minute per refresh token)", "(rate limited 10/minute per IP)"),
+		"rate mark on an unlimited route":        revert(t, real, "→ render login page", "→ render login page (rate limited)"),
+		"photo line says not rate limited":       revert(t, real, "(rate limited 30/hour per IP)", "(not rate limited, previously 30/hour per IP)"),
+		"login line negated":                     revert(t, real, "(rate limited 5/15min per IP)", "(no longer rate limited 5/15min per IP)"),
+		"route line removed":                     revert(t, real, "  DELETE /photos/{id}             → delete the owner's photo; re-render the gallery\n", ""),
+		"verify-email page line removed":         revert(t, real, "  GET  /verify-email              → render \"check your email\" / verification status page\n", ""),
+		"route moved to the public group":        revert(t, revert(t, real, "  GET  /profile                   → render profile page\n", ""), "  GET  /health ", "  GET  /profile                   → render profile page\n  GET  /health "),
+		"path only as a longer path":             revert(t, real, "  GET  /verify-email              → render", "  GET  /verify-emails             → render"),
+		"static line as a prefix":                revert(t, real, "  GET  /static/   ", "  GET  /static/x/ "),
+		"root route line removed":                revert(t, real, "  GET  /                          → redirect to /login or /dashboard\n", ""),
+		"method changed":                         revert(t, real, "  DELETE /photos/{id} ", "  GET    /photos/{id} "),
+		"duplicate route line":                   revert(t, real, "  GET  /health ", "  GET  /ready                     → dup\n  GET  /health "),
+		"extra route not registered":             revert(t, real, "  GET  /health ", "  GET  /nope                      → x\n  GET  /health "),
+		"verified route in authMW group":         revert(t, real, "Verified routes (verifiedMW: valid JWT plus RequireEmailVerified):", "Authenticated again (authMW):"),
+		"group names two classes":                revert(t, real, "Verified routes (verifiedMW: valid JWT plus RequireEmailVerified):", "Verified routes (verifiedMW, Public):"),
+		"static path with a /... suffix":         revert(t, real, "  GET  /static/   ", "  GET  /static/..."),
+		"group names authMW and verifiedMW":      revert(t, real, "Verified routes (verifiedMW: valid JWT plus RequireEmailVerified):", "Verified routes (verifiedMW: authMW plus RequireEmailVerified):"),
+		"group names no class":                   revert(t, real, "Verified routes (verifiedMW: valid JWT plus RequireEmailVerified):", "Verified routes:"),
+		"authMW route under verified group":      revert(t, real, "Authenticated routes (authMW: valid JWT, any email state):", "Authenticated routes (verifiedMW):"),
+		"route lines only in a comment":          "# H\n\n## " + "Router Layout (`internal/http/router.go`)" + "\n\n<!--\n" + line(real) + "-->\n",
 	} {
 		if err := checkRoutes(doc, root); err == nil {
 			t.Errorf("%s: check passed, want failure", name)
@@ -3384,6 +3424,7 @@ func TestRoutes(t *testing.T) {
 		"new route":                    mod(`mux.HandleFunc("GET /health", handlers.HandleLiveness)`, `mux.HandleFunc("GET /health", handlers.HandleLiveness); mux.HandleFunc("GET /new", handlers.HandleLiveness)`),
 		"verified becomes auth":        mod(`verifiedMW(http.HandlerFunc(profileH.ProfilePage))`, `authMW(http.HandlerFunc(profileH.ProfilePage))`),
 		"limiter dropped":              mod(`uploadRL.Middleware(verifiedMW(http.HandlerFunc(photoH.Upload)))`, `verifiedMW(http.HandlerFunc(photoH.Upload))`),
+		"key changed":                  mod(`uploadRL := middleware.NewRateLimiter(ctx, 30, time.Hour, ipKey)`, `uploadRL := middleware.NewRateLimiter(ctx, 30, time.Hour, middleware.CookieRefreshTokenKeyFunc)`),
 		"limit changed":                mod(`uploadRL := middleware.NewRateLimiter(ctx, 30, time.Hour, ipKey)`, `uploadRL := middleware.NewRateLimiter(ctx, 20, time.Hour, ipKey)`),
 		"public becomes rate limited":  mod(`mux.HandleFunc("GET /login", authH.LoginPage)`, `mux.Handle("GET /login", loginRL.Middleware(http.HandlerFunc(authH.LoginPage)))`),
 		"public becomes authenticated": mod(`mux.HandleFunc("GET /verify-email", authH.VerifyEmailPage)`, `mux.Handle("GET /verify-email", authMW(http.HandlerFunc(authH.VerifyEmailPage)))`),

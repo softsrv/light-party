@@ -51,16 +51,16 @@ There is no global CSRF middleware — CSRF is mitigated by `SameSite=Lax` cooki
 Public routes (no auth middleware):
   GET  /                          → redirect to /login or /dashboard
   GET  /login                     → render login page
-  POST /auth/login                → process login (rate limited 5/15min)
+  POST /auth/login                → process login (rate limited 5/15min per IP)
   GET  /register                  → render registration page
-  POST /auth/register             → process registration (rate limited 3/hour)
+  POST /auth/register             → process registration (rate limited 3/hour per IP)
   GET  /forgot-password           → render forgot-password form
-  POST /auth/forgot-password      → request reset email (rate limited 10/hour)
+  POST /auth/forgot-password      → request reset email (rate limited 10/hour per IP)
   GET  /reset-password            → render reset-password form (token in query param)
-  POST /auth/reset-password       → complete password reset (rate limited 5/hour)
+  POST /auth/reset-password       → complete password reset (rate limited 5/hour per IP)
   GET  /verify-email              → render "check your email" / verification status page
   GET  /auth/verify-email         → consume verification link token; auto-login; redirect
-  POST /auth/refresh              → issue new access token, reuse refresh token (rate limited 10/minute)
+  POST /auth/refresh              → issue new access token, reuse refresh token (rate limited 10/minute per refresh token)
 
   GET  /health                    → liveness check (always 200)
   GET  /ready                     → readiness check (200 if DB reachable, else 503)
@@ -80,7 +80,7 @@ Verified routes (verifiedMW: valid JWT plus RequireEmailVerified):
   POST /profile/delete            → delete account and its photos; clear cookies; HX-Redirect /login
 
   GET  /dashboard                 → photo dashboard: upload form and the user's photo gallery
-  POST /photos                    → upload one photo (rate limited 30/hour per IP, runs before authMW; see Photo upload)
+  POST /photos                    → upload one photo; the limiter runs before authMW, see Photo upload (rate limited 30/hour per IP)
   GET  /photos/{id}               → stream the owner's photo bytes; 404 for anyone else's
   DELETE /photos/{id}             → delete the owner's photo; re-render the gallery
 ```
