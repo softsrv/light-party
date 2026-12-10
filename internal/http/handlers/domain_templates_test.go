@@ -83,6 +83,13 @@ func (w *renderErrorWatcher) Write(p []byte) (int, error) {
 	return w.ResponseRecorder.Write(p)
 }
 
+func (w *renderErrorWatcher) WriteString(s string) (int, error) {
+	if strings.Contains(s, "Internal Server Error") {
+		w.executionErr = templateExecutionError("renderer returned an internal server error")
+	}
+	return w.ResponseRecorder.WriteString(s)
+}
+
 func (w *renderErrorWatcher) check(t *testing.T, name string) {
 	t.Helper()
 	if w.executionErr != nil {
