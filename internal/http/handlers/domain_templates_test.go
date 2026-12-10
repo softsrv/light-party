@@ -108,6 +108,15 @@ func TestSharedShell(t *testing.T) {
 	})
 }
 
+func TestSharedShellSignedOutNavigation(t *testing.T) {
+	output := renderPage(t, productionRenderer(t), "auth/login.html", map[string]any{})
+	nav := shellElement(t, shellElement(t, output, "header"), "nav")
+	privateAction := regexp.MustCompile(`(?i)\s(?:href\s*=\s*(?:"/(?:dashboard|catalog|profile)"|'/(?:dashboard|catalog|profile)'|/(?:dashboard|catalog|profile)(?:\s|>))|action\s*=\s*(?:"/auth/logout"|'/auth/logout'|/auth/logout(?:\s|>)))`)
+	if match := privateAction.FindString(nav); match != "" {
+		t.Errorf("signed-out navbar exposes a signed-in action: %s", match)
+	}
+}
+
 func assertSharedShell(t *testing.T, output, title, width, content string) string {
 	t.Helper()
 	body := shellElement(t, output, "body")
