@@ -424,61 +424,104 @@ var (
 	workdirRe  = regexp.MustCompile(`\bWORKDIR\s+(\S+)`)
 )
 
-// collector gathers what a reader sees in a document as entries: a run of
-// consecutive text nodes is one entry, each code span is its own entry and
-// each line of a code block is its own entry. Headings, HTML blocks and raw
-// HTML (comments) contribute nothing.
-type collector struct {
-	src []byte
-	out []string
-	run strings.Builder
+// entry is one piece of text a reader sees: the rendered text of one inline
+// block (a paragraph, a list item's text, a table cell), its code spans,
+// emphasis and link text joined in reading order and a soft line break read
+// as a space, or one line of a code block. spans holds the byte ranges of
+// the code spans inside text.
+type entry struct {
+	text  string
+	spans [][2]int
 }
 
-func (c *collector) flush() {
-	if c.run.Len() > 0 {
-		c.out = append(c.out, c.run.String())
-		c.run.Reset()
+// collector gathers the entries a reader sees in a document. Headings, HTML
+// blocks and raw HTML (comments) contribute nothing.
+type collector struct {
+	src []byte
+	out []entry
+}
+
+// inline renders the inline children of n into e.
+func (c *collector) inline(n ast.Node, e *entry, b *strings.Builder) {
+	for ch := n.FirstChild(); ch != nil; ch = ch.NextSibling() {
+		switch t := ch.(type) {
+		case *ast.RawHTML:
+		case *ast.Text:
+			b.Write(t.Value(c.src))
+			switch {
+			case t.HardLineBreak():
+				b.WriteByte('\n')
+			case t.SoftLineBreak():
+				b.WriteByte(' ')
+			}
+		case *ast.String:
+			b.Write(t.Value)
+		case *ast.CodeSpan:
+			start := b.Len()
+			b.WriteString(textOf(t, c.src))
+			e.spans = append(e.spans, [2]int{start, b.Len()})
+		case *ast.AutoLink:
+			b.Write(t.Label(c.src))
+		default:
+			c.inline(ch, e, b)
+		}
 	}
 }
 
 func (c *collector) node(n ast.Node) {
 	switch t := n.(type) {
-	case *ast.Heading, *ast.HTMLBlock, *ast.RawHTML:
-		c.flush()
-	case *ast.Text:
-		c.run.Write(t.Value(c.src))
-		if t.SoftLineBreak() || t.HardLineBreak() {
-			c.run.WriteByte('\n')
+	case *ast.Heading, *ast.HTMLBlock:
+	case *ast.Paragraph, *ast.TextBlock, *east.TableCell:
+		var e entry
+		var b strings.Builder
+		c.inline(n, &e, &b)
+		if e.text = b.String(); e.text != "" {
+			c.out = append(c.out, e)
 		}
-	case *ast.String:
-		c.run.Write(t.Value)
-	case *ast.CodeSpan:
-		c.flush()
-		c.out = append(c.out, textOf(t, c.src))
 	case *ast.CodeBlock, *ast.FencedCodeBlock:
-		c.flush()
 		lines := t.Lines()
 		for i := 0; i < lines.Len(); i++ {
 			seg := lines.At(i)
-			c.out = append(c.out, strings.TrimRight(string(seg.Value(c.src)), "\r\n"))
+			c.out = append(c.out, entry{text: strings.TrimRight(string(seg.Value(c.src)), "\r\n")})
 		}
 	default:
-		c.flush()
 		for ch := n.FirstChild(); ch != nil; ch = ch.NextSibling() {
 			c.node(ch)
 		}
-		c.flush()
 	}
 }
 
-// visible returns the entries a reader sees under nodes.
-func visible(nodes []ast.Node, src []byte) []string {
+// visibleEntries returns the entries a reader sees under nodes.
+func visibleEntries(nodes []ast.Node, src []byte) []entry {
 	c := &collector{src: src}
 	for _, n := range nodes {
 		c.node(n)
 	}
-	c.flush()
 	return c.out
+}
+
+// visible returns the text of each entry a reader sees under nodes.
+func visible(nodes []ast.Node, src []byte) []string {
+	var out []string
+	for _, e := range visibleEntries(nodes, src) {
+		out = append(out, e.text)
+	}
+	return out
+}
+
+// makeCommands returns the targets of the `make <target>` commands in e. A
+// code span holding only `make` names the tool, not a command, so a word
+// after it (as in "`make` `bash`") is not a target.
+func makeCommands(e entry) []string {
+	var out []string
+	for _, r := range makeWordRe.FindAllStringSubmatchIndex(e.text, -1) {
+		mk := r[0] + strings.Index(e.text[r[0]:r[2]], "make")
+		if slices.ContainsFunc(e.spans, func(s [2]int) bool { return s[0] == mk && s[1] == mk+len("make") }) {
+			continue
+		}
+		out = append(out, e.text[r[2]:r[3]])
+	}
+	return out
 }
 
 // codeSpans returns the text of each code span under n.
@@ -809,7 +852,7 @@ func checkInfraCode(doc, dockerfile, makefile string) error {
 
 	p := parse(doc)
 	top := blocks(p)
-	entries := visible(top, p.src)
+	entries := visibleEntries(top, p.src)
 
 	makeImages := map[string]bool{}
 	var makeBuildOut []string
@@ -877,7 +920,8 @@ func checkInfraCode(doc, dockerfile, makefile string) error {
 	if foundDocker && !showsBinary {
 		bad("## Docker does not state the runtime binary path %s (WORKDIR %s + ENTRYPOINT %q)", d.binary, d.workdir, d.entrypoint)
 	}
-	for _, e := range entries {
+	for _, en := range entries {
+		e := en.text
 		for _, u := range uidRe.FindAllStringSubmatch(e, -1) {
 			want := d.uid
 			if u[1] == "GID" {
@@ -914,9 +958,9 @@ func checkInfraCode(doc, dockerfile, makefile string) error {
 				bad("doc says ENTRYPOINT %s, the Dockerfile has %q", r[1], d.entrypoint)
 			}
 		}
-		for _, r := range makeWordRe.FindAllStringSubmatch(e, -1) {
-			if _, ok := m.recipes[r[1]]; !ok {
-				bad("doc says make %s, the Makefile defines no target %q", r[1], r[1])
+		for _, t := range makeCommands(en) {
+			if _, ok := m.recipes[t]; !ok {
+				bad("doc says make %s, the Makefile defines no target %q", t, t)
 			}
 		}
 	}
@@ -953,14 +997,15 @@ func checkInfraCode(doc, dockerfile, makefile string) error {
 		bad("missing heading %q", "## Production Deployment Checklist")
 	} else {
 		decided := false
-		for _, e := range visible(body, p.src) {
+		for _, en := range visibleEntries(body, p.src) {
+			e := en.text
 			low := strings.ToLower(e)
 			if strings.Contains(low, "migrations") && strings.Contains(low, "not decided yet") {
 				decided = true
 			}
-			for _, r := range makeWordRe.FindAllStringSubmatch(e, -1) {
-				if m.devOnly(r[1]) {
-					bad("production checklist names make %s, which runs through docker compose and works only on the dev stack", r[1])
+			for _, t := range makeCommands(en) {
+				if m.devOnly(t) {
+					bad("production checklist names make %s, which runs through docker compose and works only on the dev stack", t)
 				}
 			}
 		}
@@ -1122,6 +1167,16 @@ func TestInfraMatchesCode(t *testing.T) {
 		"UID in table cell":                    doc("run inside the dev app container", "run as UID 1000"),
 		"UID in checklist":                     doc("Container runs as UID 4242", "Container runs as UID 1000"),
 		"UID in indented code":                 doc("The container runs", "    UID 1000\n\nThe container runs"),
+		"UID split into a code span":           doc("Container runs as UID 4242", "Container runs as UID ^1000^"),
+		"UID split by emphasis":                doc("Container runs as UID 4242", "Container runs as UID **1000**"),
+		"UID split across a line break":        doc("Container runs as UID 4242", "Container runs as UID\n  1000"),
+		"GID split into a code span":           doc("The container runs", "^GID^ 1000. The container runs"),
+		"USER split into a code span":          doc("The container runs", "USER ^1000^. The container runs"),
+		"UID split into link text":             doc("The container runs", "UID [1000](#x). The container runs"),
+		"image split across spans":             doc("The container runs", "Image ^demo^:^dev^. The container runs"),
+		"ENTRYPOINT split into a code span":    doc("The container runs", `ENTRYPOINT ^["./app"]^. The container runs`),
+		"build -o split into a code span":      doc("The container runs", "go build -o ^bin/app^ ./cmd/app. The container runs"),
+		"make target split into a code span":   doc("The container runs", "make ^deploy^. The container runs"),
 		"app image in code span":               doc("^demo:prod^", "^app:prod^"),
 		"app image in prose":                   doc("The container runs", "Image demo:dev runs"),
 		"app image in fence":                   doc("  USER 4242:4243\n", "  USER 4242:4243\n  Image: other:prod\n"),
