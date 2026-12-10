@@ -7,10 +7,10 @@
     <h1 class="card-title wrap-anywhere">{{.Design.Name}}</h1>
     <div id="design-editor" class="grid grid-cols-1 items-start gap-6 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]" data-save-url="/designs/{{.Design.ID}}" data-max-placements="{{.MaxPlacements}}" data-layout="{{.LayoutJSON}}" data-mark-geometry="{{.GeometryJSON}}" data-reference="{{.ReferenceJSON}}" data-estimates="{{.EstimatesJSON}}" data-preview-url="/designs/{{.Design.ID}}/preview" data-shopping-url="/designs/{{.Design.ID}}/shopping-list">
       <figure class="overflow-visible rounded-box bg-base-200">
-        <div data-photo class="relative w-full">
-          <img src="/photos/{{.Design.PhotoID}}" alt="House photo for {{.Design.Name}}" draggable="false" class="block h-auto w-full" />
+        <div data-photo class="relative w-full" style="position: relative; width: 100%">
+          <img src="/photos/{{.Design.PhotoID}}" alt="House photo for {{.Design.Name}}" draggable="false" class="block h-auto w-full" style="display: block; width: 100%; height: auto" />
           {{/* Without a viewBox, percent positions follow the photo while strokes and radii stay in CSS pixels. */}}
-          <svg class="pointer-events-none absolute inset-0 h-full w-full" data-overlay style="overflow: visible" role="group" aria-label="Light layout">
+          <svg class="pointer-events-none absolute inset-0 h-full w-full" data-overlay style="overflow: visible; position: absolute; inset: 0; width: 100%; height: 100%" role="group" aria-label="Light layout">
             {{/* Same nodes, order and offsets as design-marks.js builds from data-mark-geometry (TestDesignEditorScriptMarksMatchServer compares them): every run, then every handle ring, then every delete control. Every size comes from .Geometry, the one owner. */}}
             {{range $i, $m := .Marks}}
             {{if $m.Dot}}
@@ -30,7 +30,7 @@
             </g>
             {{end}}
           </svg>
-          <svg class="pointer-events-none absolute inset-0 h-full w-full text-secondary" data-reference-overlay aria-hidden="true">
+          <svg class="pointer-events-none absolute inset-0 h-full w-full text-secondary" data-reference-overlay style="position: absolute; inset: 0; width: 100%; height: 100%" aria-hidden="true">
             <line data-reference-line stroke="currentColor" stroke-width="3" stroke-dasharray="6 4"{{with .ReferenceLine}} x1="{{.X1}}%" y1="{{.Y1}}%" x2="{{.X2}}%" y2="{{.Y2}}%"{{else}} style="display:none"{{end}} />
           </svg>
         </div>

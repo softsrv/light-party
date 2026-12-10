@@ -695,6 +695,52 @@ func TestDesignEditorEmptyOverlay(t *testing.T) {
 	}
 }
 
+// inlineStyles splits the editor's simple declaration lists. The last
+// occurrence of a property wins, so a later override cannot hide in the list.
+func inlineStyles(element *editorElement) map[string]string {
+	styles := make(map[string]string)
+	for _, declaration := range strings.Split(element.attrs["style"], ";") {
+		property, value, ok := strings.Cut(declaration, ":")
+		if ok {
+			styles[strings.ToLower(strings.TrimSpace(property))] = strings.TrimSpace(value)
+		}
+	}
+	return styles
+}
+
+// Pin the shared frame in the production response, independent of Tailwind.
+func TestDesignEditorOverlayPhotoFrame(t *testing.T) {
+	page := editorMarkup(t, renderProductionEditor(t, nil))
+	photo := page.require(t, "div", "data-photo", "")
+	img := photo.require(t, "img", "", "")
+	light := photo.require(t, "svg", "data-overlay", "")
+	measure := photo.require(t, "svg", "data-reference-overlay", "")
+	for _, node := range []*editorElement{img, light, measure} {
+		if node.parent != photo {
+			t.Errorf("%s %v must be a direct child of [data-photo]", node.name, node.attrs)
+		}
+	}
+
+	svgStyles := map[string]string{"position": "absolute", "inset": "0", "width": "100%", "height": "100%"}
+	for _, tc := range []struct {
+		name string
+		node *editorElement
+		want map[string]string
+	}{
+		{"photo wrapper", photo, map[string]string{"position": "relative", "width": "100%"}},
+		{"photo image", img, map[string]string{"display": "block", "width": "100%", "height": "auto"}},
+		{"light overlay", light, svgStyles},
+		{"measure overlay", measure, svgStyles},
+	} {
+		styles := inlineStyles(tc.node)
+		for property, want := range tc.want {
+			if got := styles[property]; got != want {
+				t.Errorf("%s inline %s = %q, want %q", tc.name, property, got, want)
+			}
+		}
+	}
+}
+
 // The delete control extends past the photo for a run ending at an edge, so
 // the photo's figure must not clip it and no ancestor of the overlay may.
 func TestDesignEditorDoesNotClipOverlay(t *testing.T) {
@@ -718,18 +764,31 @@ func TestDesignEditorDoesNotClipOverlay(t *testing.T) {
 	}
 	for _, hook := range []string{"data-overlay", "data-reference-overlay"} {
 		svg := photo.require(t, "svg", hook, "")
-		if svg.parent != photo || !strings.HasPrefix(svg.attrs["class"], "pointer-events-none absolute inset-0 h-full w-full") ||
-			(hook == "data-overlay" && svg.attrs["style"] != "overflow: visible") {
-			t.Errorf("%s must keep its positioning and overflow: %+v", hook, svg.attrs)
+		if svg.parent != photo || !strings.HasPrefix(svg.attrs["class"], "pointer-events-none absolute inset-0 h-full w-full") {
+			t.Errorf("%s must keep its positioning: %+v", hook, svg.attrs)
 		}
 	}
-	for ancestor := photo; ; ancestor = ancestor.parent {
-		for _, class := range strings.Fields(ancestor.attrs["class"]) {
+	light := photo.require(t, "svg", "data-overlay", "")
+	light.require(t, "g", "data-delete", "")
+	if got := inlineStyles(light)["overflow"]; got != "visible" {
+		t.Errorf("light overlay inline overflow = %q, want visible", got)
+	}
+	for node := light; ; node = node.parent {
+		for _, class := range strings.Fields(node.attrs["class"]) {
 			if clipClassRe.MatchString(class) {
-				t.Errorf("%s on the overlay ancestor chain clips with %q", ancestor.name, class)
+				t.Errorf("%s on the light overlay chain clips with %q", node.name, class)
 			}
 		}
-		if ancestor == card {
+		styles := inlineStyles(node)
+		for _, property := range []string{"overflow", "overflow-x", "overflow-y"} {
+			for _, value := range strings.Fields(strings.ToLower(styles[property])) {
+				switch strings.TrimSuffix(value, "!important") {
+				case "hidden", "clip", "auto", "scroll":
+					t.Errorf("%s on the light overlay chain clips with inline %s: %s", node.name, property, styles[property])
+				}
+			}
+		}
+		if node == card {
 			break
 		}
 	}
