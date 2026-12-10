@@ -859,8 +859,9 @@ func checkMakeRows(nodes []ast.Node, src []byte, m makeFacts, bad func(string, .
 // output path and `make <target>` a reader sees equals the value derived from
 // them, the Makefile section documents every target, the .dockerignore
 // section links the file instead of copying it, and the production checklist
-// names no dev-only target. Headings and HTML comments show nothing.
-func checkInfraCode(doc, dockerfile, makefile string) error {
+// names no dev-only target and shows exactly the checklist items given.
+// Headings and HTML comments show nothing.
+func checkInfraCode(doc, dockerfile, makefile string, checklist []checklistItem) error {
 	d, err := parseDockerfile(dockerfile)
 	if err != nil {
 		return err
@@ -1027,7 +1028,7 @@ func checkInfraCode(doc, dockerfile, makefile string) error {
 				}
 			}
 		}
-		checkMigrationItems(body, p.src, bad)
+		checkChecklist(body, p.src, checklist, bad)
 	}
 
 	if len(problems) > 0 {
@@ -1036,69 +1037,65 @@ func checkInfraCode(doc, dockerfile, makefile string) error {
 	return nil
 }
 
-// schemaRe picks the checklist items about schema migration: any item a
-// reader sees naming migrations, the migrate tool or the schema.
-var schemaRe = regexp.MustCompile(`(?i)migrat|schema`)
+// checklistItem is one item of the Production Deployment Checklist as a
+// reader sees it: its visible text, whitespace squeezed (code spans,
+// emphasis and link text rendered, comments dropped), and the destination
+// of each live link in it.
+type checklistItem struct {
+	text  string
+	links []string
+}
 
-// migrationItem is the one text the production checklist may show about
-// migrations, as a reader sees it (whitespace normalized), and
-// migrationLink is its only link: how production migrates is not decided
-// and the Release section owns that decision.
-const (
-	migrationItem = "Migrations are applied to the production database before the new image serves traffic; how this is done is not decided yet (see Release)"
-	migrationLink = "#release"
-)
+// approvedChecklist is the one approved Production Deployment Checklist of
+// docs/05-infrastructure.md, item by item in order. The checklist is pinned
+// whole, not filtered by its wording: how production migrates is not
+// decided yet (see Release), so any added, removed or reworded item must be
+// approved here in the same change as the doc.
+var approvedChecklist = []checklistItem{
+	{text: "APP_ENV=production is set"},
+	{text: "JWT_SECRET is ≥32 bytes of random data"},
+	{text: "DATABASE_URL points to a production Postgres instance"},
+	{text: "Migrations are applied to the production database before the new image serves traffic; how this is done is not decided yet (see Release)", links: []string{"#release"}},
+	{text: "SMTP credentials are configured and tested"},
+	{text: "Container runs as UID 65532 (enforced by Dockerfile)"},
+	{text: "No .env files are present inside the image"},
+	{text: "/ready endpoint is wired to the load balancer health check"},
+	{text: "Configure the hosting platform to collect both stdout and stderr. App logs are JSON on stdout with APP_ENV=production and text on stdout otherwise; early configuration failures are plain text on stderr. No hosting platform or log collector has been selected yet. See Logs.", links: []string{"#logs"}},
+}
 
-// checkMigrationItems pins the production checklist's migration entry to
-// migrationItem, since how production migrates is not decided. Exactly one
-// item is about migrations; its whole visible text must equal migrationItem,
-// its only link must go to migrationLink, and it shows no code span or code
-// block. Pinning the whole text, rather than looking for a marker, rejects
-// any added sentence, prose procedure or rewording without guessing at
-// procedural phrasing; a second migration item fails because only one is
-// allowed.
-func checkMigrationItems(body []ast.Node, src []byte, bad func(string, ...any)) {
-	found := 0
+// checkChecklist requires the checklist section body to show exactly the
+// approved items, in order: every list item is compared, none is exempted
+// by its wording, and visible text outside the list fails. An item with no
+// visible text and no link shows nothing and is skipped.
+func checkChecklist(body []ast.Node, src []byte, approved []checklistItem, bad func(string, ...any)) {
+	const update = "update approvedChecklist in docs/docs_test.go together with docs/05-infrastructure.md"
+	var got []checklistItem
 	for _, n := range body {
-		_ = ast.Walk(n, func(c ast.Node, entering bool) (ast.WalkStatus, error) {
-			item, ok := c.(*ast.ListItem)
-			if !ok || !entering {
-				return ast.WalkContinue, nil
+		list, ok := n.(*ast.List)
+		if !ok {
+			if v := visible([]ast.Node{n}, src); len(v) > 0 {
+				bad("production checklist shows %q outside its list; the checklist is its approved items only (%s)", normalizeSpace(strings.Join(v, " ")), update)
 			}
-			var text []string
-			commands := 0
-			for _, e := range visibleEntries([]ast.Node{item}, src) {
-				text = append(text, e.text)
-				commands += len(e.spans)
+			continue
+		}
+		for li := list.FirstChild(); li != nil; li = li.NextSibling() {
+			it := checklistItem{text: normalizeSpace(strings.Join(visible([]ast.Node{li}, src), " ")), links: linkDestinations(li)}
+			if it.text != "" || len(it.links) > 0 {
+				got = append(got, it)
 			}
-			_ = ast.Walk(item, func(c ast.Node, entering bool) (ast.WalkStatus, error) {
-				switch c.(type) {
-				case *ast.CodeBlock, *ast.FencedCodeBlock:
-					if entering {
-						commands++
-					}
-				}
-				return ast.WalkContinue, nil
-			})
-			all := strings.Join(strings.Fields(strings.Join(text, " ")), " ")
-			if !schemaRe.MatchString(all) {
-				return ast.WalkSkipChildren, nil
-			}
-			found++
-			if all != migrationItem {
-				bad("production checklist migration item reads %q; it must read exactly %q, since how production migrates is not decided yet", all, migrationItem)
-			}
-			if links := linkDestinations(item); !slices.Equal(links, []string{migrationLink}) {
-				bad("production checklist migration item links to %q; its only link must be %q", links, migrationLink)
-			}
-			if commands > 0 {
-				bad("production checklist item %q shows a migration command; how production migrates is not decided yet", all)
-			}
-			return ast.WalkSkipChildren, nil
-		})
+		}
 	}
-	if found != 1 {
-		bad("production checklist has %d items on migrations; it must have exactly one, reading %q", found, migrationItem)
+	for i := range max(len(got), len(approved)) {
+		switch {
+		case i >= len(got):
+			bad("production checklist is missing approved item %d %q; %s", i+1, approved[i].text, update)
+		case i >= len(approved):
+			bad("production checklist item %d %q is not in the approved list; %s", i+1, got[i].text, update)
+		case got[i].text != approved[i].text:
+			bad("production checklist item %d reads %q; the approved list has %q; %s", i+1, got[i].text, approved[i].text, update)
+		case !slices.Equal(got[i].links, approved[i].links):
+			bad("production checklist item %d %q links to %q; the approved list has %q; %s", i+1, got[i].text, got[i].links, approved[i].links, update)
+		}
 	}
 }
 
@@ -1210,15 +1207,41 @@ All workflows are driven by ^make^. No ^bash^ scripts.
 - Container runs as UID 4242
 `)
 
-// infraInput is one run of the guard: a doc, a Dockerfile and a Makefile.
-type infraInput struct{ doc, dockerfile, makefile string }
+// fixtureChecklist is the approved checklist of goodInfraDoc.
+var fixtureChecklist = []checklistItem{
+	{text: "APP_ENV=production is set"},
+	{text: "Migrations are applied to the production database before the new image serves traffic; how this is done is not decided yet (see Release)", links: []string{"#release"}},
+	{text: "Container runs as UID 4242"},
+}
+
+// infraInput is one run of the guard: a doc, a Dockerfile, a Makefile and
+// the approved checklist (fixtureChecklist when nil).
+type infraInput struct {
+	doc, dockerfile, makefile string
+	checklist                 []checklistItem
+}
+
+func (in infraInput) check() error {
+	cl := in.checklist
+	if cl == nil {
+		cl = fixtureChecklist
+	}
+	return checkInfraCode(in.doc, in.dockerfile, in.makefile, cl)
+}
+
+// approving returns in with text approved as the checklist's second item,
+// so a fixture adding that item is judged by the guard's other rules.
+func approving(in infraInput, text string) infraInput {
+	in.checklist = slices.Insert(slices.Clone(fixtureChecklist), 1, checklistItem{text: text})
+	return in
+}
 
 // TestInfraMatchesCode runs the guard over fixtures that must fail, each
 // naming the context of a stale value, then over the real files.
 func TestInfraMatchesCode(t *testing.T) {
 	t.Parallel()
 
-	good := infraInput{goodInfraDoc, goodDockerfile, goodMakefile}
+	good := infraInput{goodInfraDoc, goodDockerfile, goodMakefile, nil}
 	swap := func(s, old, repl string) string {
 		old, repl = ticks(old), ticks(repl)
 		if strings.Count(s, old) != 1 {
@@ -1227,14 +1250,15 @@ func TestInfraMatchesCode(t *testing.T) {
 		return strings.Replace(s, old, repl, 1)
 	}
 	doc := func(old, repl string) infraInput {
-		return infraInput{swap(goodInfraDoc, old, repl), goodDockerfile, goodMakefile}
+		return infraInput{swap(goodInfraDoc, old, repl), goodDockerfile, goodMakefile, nil}
 	}
 	docker := func(old, repl string) infraInput {
-		return infraInput{goodInfraDoc, swap(goodDockerfile, old, repl), goodMakefile}
+		return infraInput{goodInfraDoc, swap(goodDockerfile, old, repl), goodMakefile, nil}
 	}
 	mk := func(old, repl string) infraInput {
-		return infraInput{goodInfraDoc, goodDockerfile, swap(goodMakefile, old, repl)}
+		return infraInput{goodInfraDoc, goodDockerfile, swap(goodMakefile, old, repl), nil}
 	}
+	const app = "- ^APP_ENV=production^ is set"
 	// stale is the guard's worst-case hidden value set: one of each kind.
 	const stale = "UID 1000, USER 1000, demo-old:prod, alpine:latest, golang:1.20-alpine, ENTRYPOINT [\"/app/bin/demo\"], go build -o bin/demo ./cmd/app, make deploy"
 
@@ -1249,22 +1273,25 @@ func TestInfraMatchesCode(t *testing.T) {
 		"table outside Makefile section":         doc("| ^GET /health^ | Always 200 |", "| ^GET /health^ | Always 200 |\n| ^DATABASE_URL^ | ^postgres://h:5432/db^ |"),
 		"ellipsis span in order":                 doc("^migrate … up^", "^migrate … up^ and ^sh … migrate^"),
 		"urls, volumes and ports are not images": doc("The container runs", "See ^https://h.example:8443/x^, ^demo-photos:/srv/data^, ^postgres://u@h:5432/db^. The container runs"),
-		"checklist names a host-only target":     doc("- ^APP_ENV=production^ is set", "- ^APP_ENV=production^ is set\n- Run ^clean^ and ^make build^"),
+		"checklist names a host-only target":     approving(doc(app, app+"\n- Run ^clean^ and ^make build^"), "Run clean and make build"),
 		"checklist item emphasis and wrapping":   doc("how this is done is not decided yet", "how this is done\n  is **not decided yet**"),
 		"checklist item hidden comment":          doc("(see [Release](#release))", "(see [Release](#release))<!-- run migrate on the host -->"),
-		"checklist names a longer word": {swap(goodInfraDoc, "- ^APP_ENV=production^ is set", "- ^APP_ENV=production^ is set\n- No cleanup or clean-all step exists"),
-			goodDockerfile, swap(goodMakefile, "\trm -rf $(BIN_DIR)\n", "\t$(DEV_EXEC) rm -rf $(BIN_DIR)\n")},
+		"checklist trailing comment procedure":   doc("- Container runs as UID 4242\n", "- Container runs as UID 4242\n<!-- Before switching traffic, apply the pending SQL files in order against the production database using psql. -->\n"),
+		"checklist item in a comment":            doc("- Container runs as UID 4242\n", "- Container runs as UID 4242\n- <!-- apply the SQL files with psql -->\n"),
+		"checklist names a longer word": approving(infraInput{swap(goodInfraDoc, app, app+"\n- No cleanup or clean-all step exists"),
+			goodDockerfile, swap(goodMakefile, "\trm -rf $(BIN_DIR)\n", "\t$(DEV_EXEC) rm -rf $(BIN_DIR)\n"), nil}, "No cleanup or clean-all step exists"),
 	}
 
 	bad := map[string]infraInput{
-		"UID in prose":                        doc("The container runs as UID 4242.", "The container runs as UID 1000."),
-		"UID in fence":                        doc("Run as UID 4242, GID 4243", "Run as UID 1000, GID 4243"),
-		"GID in fence":                        doc("GID 4243", "GID 1000"),
-		"USER in fence":                       doc("USER 4242:4243", "USER 1000"),
-		"USER gid in fence":                   doc("USER 4242:4243", "USER 4242:1000"),
-		"UID in code span":                    doc("The container runs", "The container (^UID 1000^) runs"),
-		"UID in table cell":                   doc("run inside the dev app container", "run as UID 1000"),
-		"UID in checklist":                    doc("Container runs as UID 4242", "Container runs as UID 1000"),
+		"UID in prose":      doc("The container runs as UID 4242.", "The container runs as UID 1000."),
+		"UID in fence":      doc("Run as UID 4242, GID 4243", "Run as UID 1000, GID 4243"),
+		"GID in fence":      doc("GID 4243", "GID 1000"),
+		"USER in fence":     doc("USER 4242:4243", "USER 1000"),
+		"USER gid in fence": doc("USER 4242:4243", "USER 4242:1000"),
+		"UID in code span":  doc("The container runs", "The container (^UID 1000^) runs"),
+		"UID in table cell": doc("run inside the dev app container", "run as UID 1000"),
+		"UID in checklist": {swap(goodInfraDoc, "Container runs as UID 4242", "Container runs as UID 1000"), goodDockerfile, goodMakefile,
+			[]checklistItem{fixtureChecklist[0], fixtureChecklist[1], {text: "Container runs as UID 1000"}}},
 		"UID in indented code":                doc("The container runs", "    UID 1000\n\nThe container runs"),
 		"UID split into a code span":          doc("Container runs as UID 4242", "Container runs as UID ^1000^"),
 		"UID split by emphasis":               doc("Container runs as UID 4242", "Container runs as UID **1000**"),
@@ -1304,7 +1331,7 @@ func TestInfraMatchesCode(t *testing.T) {
 		"runtime binary path moved":           doc("binary at /app/demo", "binary at /app/bin/demo"),
 		"runtime binary path in prose":        doc("The container runs", "The binary is /app/bin/demo. The container runs"),
 		"runtime binary path in span":         doc("The container runs", "The binary is ^/app/other^. The container runs"),
-		"runtime binary path only in comment": {swap(swap(goodInfraDoc, "  binary at /app/demo\n", ""), "The container runs", "<!-- binary at /app/demo --> The container runs"), goodDockerfile, goodMakefile},
+		"runtime binary path only in comment": {swap(swap(goodInfraDoc, "  binary at /app/demo\n", ""), "The container runs", "<!-- binary at /app/demo --> The container runs"), goodDockerfile, goodMakefile, nil},
 		"runtime binary path not stated":      doc("  binary at /app/demo\n", ""),
 		"runtime WORKDIR stale":               doc("  WORKDIR /app\n", "  WORKDIR /srv\n"),
 		"code runtime WORKDIR changed":        docker("WORKDIR /app\n", "WORKDIR /srv\n"),
@@ -1323,15 +1350,25 @@ func TestInfraMatchesCode(t *testing.T) {
 		"target only in a comment":            doc("| ^make clean^ | ^rm -rf ./out^ |", "<!-- | ^make clean^ | ^rm -rf ./out^ | -->"),
 		"target only in a heading":            doc("| ^make clean^ | ^rm -rf ./out^ |", "### ^make clean^"),
 		"no Makefile section":                 doc("## Makefile", "## Make"),
-		"dev-only target in checklist":        doc("- ^APP_ENV=production^ is set", "- ^APP_ENV=production^ is set\n- Run ^make migrate-up^"),
-		"dev-only target without make":        doc("- ^APP_ENV=production^ is set", "- ^APP_ENV=production^ is set\n- For rollback, use ^migrate-up^"),
-		"dev-only target in prose, no make":   doc("- ^APP_ENV=production^ is set", "- ^APP_ENV=production^ is set\n- Run migrate-up first"),
-		"dev-only target split from make":     doc("- ^APP_ENV=production^ is set", "- ^APP_ENV=production^ is set\n- Run make ^migrate-up^"),
-		"code compose after a setup command": {swap(goodInfraDoc, "- ^APP_ENV=production^ is set", "- ^APP_ENV=production^ is set\n- Run ^clean^"),
-			goodDockerfile, swap(goodMakefile, "\trm -rf $(BIN_DIR)\n", "\tcd . && docker compose run app rm -rf $(BIN_DIR)\n")},
-		"code docker-compose binary": {swap(goodInfraDoc, "- ^APP_ENV=production^ is set", "- ^APP_ENV=production^ is set\n- Run ^clean^"),
-			goodDockerfile, swap(goodMakefile, "\trm -rf $(BIN_DIR)\n", "\tFOO=1 docker-compose run app rm -rf $(BIN_DIR)\n")},
-		"dev-only target with a first-line @":    doc("- ^APP_ENV=production^ is set", "- ^APP_ENV=production^ is set\n- Run ^make migrate-new^"),
+		"dev-only target in checklist":        approving(doc(app, app+"\n- Run ^make migrate-up^"), "Run make migrate-up"),
+		"dev-only target without make":        approving(doc(app, app+"\n- For rollback, use ^migrate-up^"), "For rollback, use migrate-up"),
+		"dev-only target in prose, no make":   approving(doc(app, app+"\n- Run migrate-up first"), "Run migrate-up first"),
+		"dev-only target split from make":     approving(doc(app, app+"\n- Run make ^migrate-up^"), "Run make migrate-up"),
+		"code compose after a setup command": approving(infraInput{swap(goodInfraDoc, app, app+"\n- Run ^clean^"),
+			goodDockerfile, swap(goodMakefile, "\trm -rf $(BIN_DIR)\n", "\tcd . && docker compose run app rm -rf $(BIN_DIR)\n"), nil}, "Run clean"),
+		"code docker-compose binary": approving(infraInput{swap(goodInfraDoc, app, app+"\n- Run ^clean^"),
+			goodDockerfile, swap(goodMakefile, "\trm -rf $(BIN_DIR)\n", "\tFOO=1 docker-compose run app rm -rf $(BIN_DIR)\n"), nil}, "Run clean"),
+		"dev-only target with a first-line @":    approving(doc(app, app+"\n- Run ^make migrate-new^"), "Run make migrate-new"),
+		"checklist adds a psql procedure":        doc("- Container runs as UID 4242", "- Before switching traffic, apply the pending SQL files in order against the production database using psql.\n- Container runs as UID 4242"),
+		"checklist adds a trailing bullet":       doc("- Container runs as UID 4242\n", "- Container runs as UID 4242\n- Restart the load balancer after deploying\n"),
+		"checklist adds a leading bullet":        doc(app, "- Back up the database\n"+app),
+		"checklist rewords an item":              doc("Container runs as UID 4242", "Container usually runs as UID 4242"),
+		"checklist removes an item":              doc(app+"\n", ""),
+		"checklist reorders items":               {swap(swap(goodInfraDoc, app+"\n", ""), "- Container runs as UID 4242\n", "- Container runs as UID 4242\n"+app+"\n"), goodDockerfile, goodMakefile, nil},
+		"checklist item link added":              doc("- Container runs as UID 4242", "- Container runs as [UID 4242](#uid)"),
+		"checklist text outside the list":        doc("- Container runs as UID 4242\n", "- Container runs as UID 4242\n\nThen apply the SQL files with psql.\n"),
+		"checklist second list":                  doc("- Container runs as UID 4242\n", "- Container runs as UID 4242\n\n1. Apply the SQL files with psql\n"),
+		"checklist nested item":                  doc("- Container runs as UID 4242\n", "- Container runs as UID 4242\n  - apply the SQL files with psql\n"),
 		"checklist gives a process":              doc("how this is done is not decided yet", "run the migrate tool"),
 		"checklist adds a host procedure":        doc("- Container runs as UID 4242", "- Then apply migrations on the host with the migrate tool\n- Container runs as UID 4242"),
 		"checklist adds a command beside it":     doc("- Container runs as UID 4242", "- Run ^migrate -path db/migrations up^ against production\n- Container runs as UID 4242"),
@@ -1375,24 +1412,24 @@ func TestInfraMatchesCode(t *testing.T) {
 		"variable-defined target undocumented":   doc("| ^make gen.txt^ | ^touch gen.txt^ |\n", ""),
 		"code variable-defined target added":     mk("GEN := gen.txt", "GEN := gen.txt more.txt"),
 		"code variable target renamed":           mk("GEN := gen.txt", "GEN := gen2.txt"),
-		"code target made dev-only": {swap(goodInfraDoc, "- ^APP_ENV=production^ is set", "- ^APP_ENV=production^ is set\n- Run ^make clean^"),
-			goodDockerfile, swap(goodMakefile, "\trm -rf $(BIN_DIR)\n", "\t$(DEV_EXEC) rm -rf $(BIN_DIR)\n")},
+		"code target made dev-only": approving(infraInput{swap(goodInfraDoc, app, app+"\n- Run ^make clean^"),
+			goodDockerfile, swap(goodMakefile, "\trm -rf $(BIN_DIR)\n", "\t$(DEV_EXEC) rm -rf $(BIN_DIR)\n"), nil}, "Run make clean"),
 		"Dockerfile without USER":     docker("USER 4242:4243\n", ""),
-		"Dockerfile without FROM":     {goodInfraDoc, "USER 1\n", goodMakefile},
+		"Dockerfile without FROM":     {goodInfraDoc, "USER 1\n", goodMakefile, nil},
 		"Dockerfile shell ENTRYPOINT": docker(`ENTRYPOINT ["./demo"]`, "ENTRYPOINT ./demo"),
-		"Makefile without targets":    {goodInfraDoc, goodDockerfile, "APP_NAME := demo\n"},
+		"Makefile without targets":    {goodInfraDoc, goodDockerfile, "APP_NAME := demo\n", nil},
 	}
 
 	t.Run("good fixture", func(t *testing.T) {
 		t.Parallel()
-		if err := checkInfraCode(good.doc, good.dockerfile, good.makefile); err != nil {
+		if err := good.check(); err != nil {
 			t.Fatalf("good fixture rejected: %v", err)
 		}
 	})
 	for name, in := range alsoGood {
 		t.Run("good/"+name, func(t *testing.T) {
 			t.Parallel()
-			if err := checkInfraCode(in.doc, in.dockerfile, in.makefile); err != nil {
+			if err := in.check(); err != nil {
 				t.Errorf("good fixture rejected: %v", err)
 			}
 		})
@@ -1400,8 +1437,12 @@ func TestInfraMatchesCode(t *testing.T) {
 	for name, in := range bad {
 		t.Run("bad/"+name, func(t *testing.T) {
 			t.Parallel()
-			if err := checkInfraCode(in.doc, in.dockerfile, in.makefile); err == nil {
+			if err := in.check(); err == nil {
 				t.Error("check passed, want failure")
+			} else if in.checklist != nil && strings.Contains(err.Error(), "approvedChecklist") {
+				// A fixture that approves its own checklist item must fail on
+				// another rule, not on the approved list.
+				t.Errorf("fixture failed on the checklist it approves: %v", err)
 			}
 		})
 	}
@@ -1416,9 +1457,12 @@ func TestInfraMatchesCode(t *testing.T) {
 			{docker("USER 4242:4243", "USER 5000:4243"), []string{"4242", "5000"}},
 			{mk("APP_NAME := demo", "APP_NAME := other"), []string{"demo:prod", "other:prod"}},
 			{mk("BIN_DIR  := ./out", "BIN_DIR  := ./dist"), []string{"./out/demo", "./dist/demo"}},
+			{bad["checklist adds a psql procedure"], []string{"Before switching traffic, apply the pending SQL files in order against the production database using psql.", "update approvedChecklist", "docs/05-infrastructure.md"}},
+			{bad["checklist rewords an item"], []string{"Container usually runs as UID 4242", "Container runs as UID 4242", "update approvedChecklist"}},
+			{bad["checklist removes an item"], []string{"missing approved item", "update approvedChecklist"}},
 		}
 		for _, c := range cases {
-			err := checkInfraCode(c.in.doc, c.in.dockerfile, c.in.makefile)
+			err := c.in.check()
 			if err == nil {
 				t.Fatalf("check passed, want failure naming %v", c.want)
 			}
@@ -1440,7 +1484,7 @@ func TestInfraMatchesCode(t *testing.T) {
 			return string(b)
 		}
 		realDoc, realDockerfile, realMakefile := read("05-infrastructure.md"), read("../Dockerfile"), read("../Makefile")
-		if err := checkInfraCode(realDoc, realDockerfile, realMakefile); err != nil {
+		if err := checkInfraCode(realDoc, realDockerfile, realMakefile, approvedChecklist); err != nil {
 			t.Errorf("05-infrastructure.md disagrees with ../Dockerfile and ../Makefile: %v", err)
 		}
 	})
