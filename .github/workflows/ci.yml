@@ -63,8 +63,38 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Fetch DaisyUI bundles
+      - name: Fetch and verify DaisyUI bundles
         run: make daisyui-install
+      - name: Check failed DaisyUI installs preserve both bundles
+        shell: bash
+        env:
+          LC_ALL: C
+        run: |
+          bundles=(web/static/css/daisyui.mjs web/static/css/daisyui-theme.mjs)
+          snapshot() {
+            sha256sum "${bundles[@]}" || return 1
+            # Detect premature publication even when the replacement has identical bytes.
+            stat -c '%i %y %n' "${bundles[@]}"
+          }
+          installed=$(snapshot)
+
+          expect_install_failure() {
+            local expected=$1 output
+            shift
+            if output=$(make --silent daisyui-install "$@" 2>&1); then
+              printf '%s\n' "$output" 'DaisyUI install unexpectedly succeeded' >&2
+              return 1
+            fi
+            printf '%s\n' "$output"
+            grep -Eq "$expected" <<< "$output"
+            if [[ $(snapshot) != "$installed" ]]; then
+              echo 'Failed DaisyUI install changed the installed bundles' >&2
+              return 1
+            fi
+          }
+
+          expect_install_failure '^curl: \(22\) The requested URL returned error: 404$' DAISYUI_VERSION=v0.0.0-no-such-release
+          expect_install_failure '^daisyui-theme\.mjs: FAILED$' DAISYUI_THEME_SHA256="$(printf '%064d' 0)"
       - name: Build production image
         run: docker build -t light-party:ci .
       - name: Build dev image
