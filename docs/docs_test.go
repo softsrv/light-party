@@ -4267,8 +4267,12 @@ func TestDocsMatchCodeBadFixtures(t *testing.T) {
 // ── docs/05-infrastructure.md against the Dockerfile and the Makefile ──────
 
 var (
-	uidRe      = regexp.MustCompile(`\b(UID|GID)\s*[:=]?\s*(\d+)`)
-	userRe     = regexp.MustCompile(`\bUSER\s+(\d+)(?::(\d+))?`)
+	uidRe  = regexp.MustCompile(`(?i)\b(UID|GID)\s*[:=]?\s*(\d+)`)
+	userRe = regexp.MustCompile(`(?i)\bUSER\s+(\d+)(?::(\d+))?`)
+	// idPairRe finds a numeric uid:gid pair by its shape alone, so a pair
+	// with no UID, GID or USER keyword (`65532:65532`, `--user 1000:1000`)
+	// is checked too; idPairs drops a pair that is part of a larger token.
+	idPairRe   = regexp.MustCompile(`\d+:\d+`)
 	entryRe    = regexp.MustCompile(`\bENTRYPOINT\s*(\[[^\]]*\])`)
 	buildOutRe = regexp.MustCompile(`\bgo build\b.*?\s-o\s+(\S+)`)
 	// imageRefRe matches an image reference repo:tag as a whole word: a
@@ -4475,6 +4479,28 @@ func visible(nodes []ast.Node, src []byte) []string {
 		out = append(out, e.text)
 	}
 	return out
+}
+
+// idPairs returns each numeric uid:gid pair in s that stands as its own
+// token: a pair inside a host:port, version, time or longer colon list
+// (h:5432, 1.2:3, 1:2:3) is not a user ID.
+func idPairs(s string) []string {
+	var out []string
+	for _, r := range idPairRe.FindAllStringIndex(s, -1) {
+		if r[0] > 0 && (strings.ContainsRune(".:/@-", rune(s[r[0]-1])) || isWordByte(s[r[0]-1])) {
+			continue
+		}
+		if r[1] < len(s) && (s[r[1]] == ':' || isWordByte(s[r[1]]) ||
+			s[r[1]] == '.' && r[1]+1 < len(s) && isWordByte(s[r[1]+1])) {
+			continue
+		}
+		out = append(out, s[r[0]:r[1]])
+	}
+	return out
+}
+
+func isWordByte(b byte) bool {
+	return b == '_' || b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z'
 }
 
 // makeCommands returns the targets of the `make <target>` commands in e. A
@@ -4920,7 +4946,7 @@ func checkInfraCode(doc, dockerfile, makefile string, checklist []checklistItem)
 		e := en.text
 		for _, u := range uidRe.FindAllStringSubmatch(e, -1) {
 			want := d.uid
-			if u[1] == "GID" {
+			if strings.EqualFold(u[1], "GID") {
 				want = d.gid
 			}
 			if u[2] != want {
@@ -4930,6 +4956,11 @@ func checkInfraCode(doc, dockerfile, makefile string, checklist []checklistItem)
 		for _, u := range userRe.FindAllStringSubmatch(e, -1) {
 			if u[1] != d.uid || (u[2] != "" && u[2] != d.gid) {
 				bad("doc says USER %s:%s, the Dockerfile USER is %s:%s", u[1], u[2], d.uid, d.gid)
+			}
+		}
+		for _, pr := range idPairs(e) {
+			if pr != d.uid+":"+d.gid {
+				bad("doc says user %s, the Dockerfile USER is %s:%s", pr, d.uid, d.gid)
 			}
 		}
 		// Every image reference is owned by one file: a repository the
@@ -5246,17 +5277,19 @@ func TestInfraMatchesCode(t *testing.T) {
 		"table outside Makefile section":         doc("| ^GET /health^ | Always 200 |", "| ^GET /health^ | Always 200 |\n| ^DATABASE_URL^ | ^postgres://h:5432/db^ |"),
 		"ellipsis span in order":                 doc("^migrate … up^", "^migrate … up^ and ^sh … migrate^"),
 		"urls, volumes and ports are not images": doc("The container runs", "See ^https://h.example:8443/x^, ^demo-photos:/srv/data^, ^postgres://u@h:5432/db^. The container runs"),
-		"checklist names a host-only target":     approving(doc(app, app+"\n- Run ^clean^ and ^make build^"), "Run clean and make build"),
-		"checklist item emphasis and wrapping":   doc("how this is done is not decided yet", "how this is done\n  is **not decided yet**"),
-		"checklist item hidden comment":          doc("(see [Release](#release))", "(see [Release](#release))<!-- run migrate on the host -->"),
-		"checklist trailing comment procedure":   doc("- Container runs as UID 4242\n", "- Container runs as UID 4242\n<!-- Before switching traffic, apply the pending SQL files in order against the production database using psql. -->\n"),
-		"checklist item in a comment":            doc("- Container runs as UID 4242\n", "- Container runs as UID 4242\n- <!-- apply the SQL files with psql -->\n"),
-		"checklist then a multi-line comment":    doc("- Container runs as UID 4242\n", "- Container runs as UID 4242\n\n<!--\nBefore switching traffic, apply the SQL with psql.\n-->\n"),
-		"comment between checklist items":        doc(app+"\n", app+"\n<!-- apply the SQL with psql -->\n"),
-		"comment after a bullet on its line":     doc("- Container runs as UID 4242\n", "- Container runs as UID 4242 <!-- apply the SQL with psql -->\n"),
-		"comment mid-paragraph":                  doc("The container runs as UID 4242.", "The container runs <!-- as UID 1000 --> as UID 4242."),
-		"comment opens a correct paragraph":      doc("The container runs as UID 4242.", "<!-- UID 1000 --> The container runs as UID 4242."),
-		"comment then an accurate heading-like":  doc("The container runs as UID 4242.", "<!-- UID 1000 --> ## The container runs as UID 4242."),
+		"colon numbers inside a token are not user IDs": doc("The container runs",
+			"See ^127.0.0.1:8080^, ^[::1]:8080^, ^1.2:3^, ^1:2:3^ and ^0x10:20^. The container runs"),
+		"checklist names a host-only target":    approving(doc(app, app+"\n- Run ^clean^ and ^make build^"), "Run clean and make build"),
+		"checklist item emphasis and wrapping":  doc("how this is done is not decided yet", "how this is done\n  is **not decided yet**"),
+		"checklist item hidden comment":         doc("(see [Release](#release))", "(see [Release](#release))<!-- run migrate on the host -->"),
+		"checklist trailing comment procedure":  doc("- Container runs as UID 4242\n", "- Container runs as UID 4242\n<!-- Before switching traffic, apply the pending SQL files in order against the production database using psql. -->\n"),
+		"checklist item in a comment":           doc("- Container runs as UID 4242\n", "- Container runs as UID 4242\n- <!-- apply the SQL files with psql -->\n"),
+		"checklist then a multi-line comment":   doc("- Container runs as UID 4242\n", "- Container runs as UID 4242\n\n<!--\nBefore switching traffic, apply the SQL with psql.\n-->\n"),
+		"comment between checklist items":       doc(app+"\n", app+"\n<!-- apply the SQL with psql -->\n"),
+		"comment after a bullet on its line":    doc("- Container runs as UID 4242\n", "- Container runs as UID 4242 <!-- apply the SQL with psql -->\n"),
+		"comment mid-paragraph":                 doc("The container runs as UID 4242.", "The container runs <!-- as UID 1000 --> as UID 4242."),
+		"comment opens a correct paragraph":     doc("The container runs as UID 4242.", "<!-- UID 1000 --> The container runs as UID 4242."),
+		"comment then an accurate heading-like": doc("The container runs as UID 4242.", "<!-- UID 1000 --> ## The container runs as UID 4242."),
 		"checklist names a longer word": approving(infraInput{swap(goodInfraDoc, app, app+"\n- No cleanup or clean-all step exists"),
 			goodDockerfile, swap(goodMakefile, "\trm -rf $(BIN_DIR)\n", "\t$(DEV_EXEC) rm -rf $(BIN_DIR)\n"), nil}, "No cleanup or clean-all step exists"),
 	}
@@ -5267,8 +5300,18 @@ func TestInfraMatchesCode(t *testing.T) {
 		"GID in fence":      doc("GID 4243", "GID 1000"),
 		"USER in fence":     doc("USER 4242:4243", "USER 1000"),
 		"USER gid in fence": doc("USER 4242:4243", "USER 4242:1000"),
-		"UID in code span":  doc("The container runs", "The container (^UID 1000^) runs"),
-		"UID in table cell": doc("run inside the dev app container", "run as UID 1000"),
+		// A uid:gid pair is a user ID by its shape, with or without a
+		// keyword, in a fence, a code span, prose or a table cell.
+		"bare uid:gid in fence":        doc("  USER 4242:4243\n", "  USER 4242:4243\n  Run as 1000:1000\n"),
+		"bare uid:gid in code span":    doc("The container runs", "The container (^1000:1000^) runs"),
+		"bare uid:gid in prose":        doc("The container runs", "It runs as 1000:1000. The container runs"),
+		"bare uid:gid in table cell":   doc("run inside the dev app container", "run as 1000:1000"),
+		"bare uid:gid gid only stale":  doc("The container runs", "The container (^4242:1000^) runs"),
+		"bare uid:gid via --user":      doc("The container runs", "Use ^docker run --user 1000:4243^. The container runs"),
+		"lowercase uid in prose":       doc("The container runs", "It runs as uid 1000. The container runs"),
+		"code USER changed, bare pair": {swap(goodInfraDoc, "  USER 4242:4243\n", "  Run as 4242:4243\n"), swap(goodDockerfile, "USER 4242:4243", "USER 4242:5000"), goodMakefile, nil},
+		"UID in code span":             doc("The container runs", "The container (^UID 1000^) runs"),
+		"UID in table cell":            doc("run inside the dev app container", "run as UID 1000"),
 		"UID in checklist": {swap(goodInfraDoc, "Container runs as UID 4242", "Container runs as UID 1000"), goodDockerfile, goodMakefile,
 			[]checklistItem{fixtureChecklist[0], fixtureChecklist[1], {text: "Container runs as UID 1000"}}},
 		"UID in indented code":                doc("The container runs", "    UID 1000\n\nThe container runs"),
@@ -5473,6 +5516,12 @@ func TestInfraMatchesCode(t *testing.T) {
 			{bad["UID split into a code span"], []string{"doc says UID", "1000", "4242"}, []string{"approvedChecklist"}},
 			{bad["UID split by emphasis"], []string{"doc says UID", "1000", "4242"}, []string{"approvedChecklist"}},
 			{bad["UID split across a line break"], []string{"doc says UID", "1000", "4242"}, []string{"approvedChecklist"}},
+			// A bare uid:gid pair fails on the pair rule itself, naming
+			// the doc pair and the Dockerfile USER.
+			{bad["bare uid:gid in fence"], []string{"doc says user 1000:1000", "4242:4243"}, []string{"approvedChecklist"}},
+			{bad["bare uid:gid in code span"], []string{"doc says user 1000:1000", "4242:4243"}, []string{"approvedChecklist"}},
+			{bad["bare uid:gid gid only stale"], []string{"doc says user 4242:1000", "4242:4243"}, nil},
+			{bad["code USER changed, bare pair"], []string{"doc says user 4242:4243", "4242:5000"}, nil},
 			// A comment hides the binary path; the fixture fails on the
 			// missing path, not on raw HTML.
 			{bad["runtime binary path only in comment"], []string{"does not state the runtime binary path /app/demo"}, []string{"raw HTML"}},
