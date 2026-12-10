@@ -148,8 +148,8 @@ AuthService
 UserService
   ├── GetByID(ctx, id) → (User, error)
   ├── ListSessions(ctx, userID) → ([]Session, error)
-  └── RevokeSession(ctx, userID, tokenID, rawRefreshToken) → (Session, current, error)
-  DeleteAccount(ctx, userID) → error
+  ├── RevokeSession(ctx, userID, tokenID, rawRefreshToken) → (Session, bool, error)
+  └── DeleteAccount(ctx, userID) → error
 ```
 
 ### `PhotoService`
@@ -161,7 +161,7 @@ PhotoService
   Open(ctx, userID, photoID) → (Photo, reader, error)
 ```
 
-Services receive a `*db.Queries` instance (or a DB transaction factory) via constructor injection. They never accept raw `http.Request` objects — they work only with typed Go values.
+Services receive repository dependencies via constructor injection and map database rows to `app.User`, `app.Session`, and `app.Photo` before returning them to the HTTP layer. Middleware uses `UserService.GetByID` for authenticated requests. The `RevokeSession` boolean tells the handler whether to clear the auth cookies; the token hash stays inside the service. Services never accept raw `http.Request` objects.
 
 ---
 
