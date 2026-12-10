@@ -2,6 +2,8 @@ module github.com/softsrv/light-party
 
 go 1.27
 
+toolchain go1.27.5
+
 require (
 	github.com/dop251/goja v0.0.0-20250630131328-58d95d85e994
 	github.com/golang-jwt/jwt/v5 v5.2.1

@@ -160,7 +160,12 @@ db/migrations/
   000003_create_password_reset_tokens.down.sql
   000004_create_email_verification_codes.up.sql
   000004_create_email_verification_codes.down.sql
-  …
+  000005_refresh_token_no_rotation.up.sql
+  000005_refresh_token_no_rotation.down.sql
+  000006_email_verification_link.up.sql
+  000006_email_verification_link.down.sql
+  000007_drop_refresh_token_sweep_trigger.up.sql
+  000007_drop_refresh_token_sweep_trigger.down.sql
   000008_create_photos.up.sql
   000008_create_photos.down.sql
   000009_create_designs.up.sql
@@ -185,17 +190,26 @@ Each migration pair is atomic. `up` must be reversible by its corresponding `dow
 version: "2"
 sql:
   - engine: "postgresql"
-    queries: "db/queries/"
-    schema: "db/migrations/"
+    queries: "queries/"
+    schema: "migrations/"
     gen:
       go:
         package: "db"
-        out: "internal/db"
-        sql_driver: "pgx/v5"
+        out: "../internal/db"
+        sql_package: "pgx/v5"
         emit_json_tags: true
         emit_prepared_queries: false
         emit_interface: true
         emit_exact_table_names: false
+        emit_empty_slices: true
+        overrides:
+          - db_type: "uuid"
+            go_type: "github.com/google/uuid.UUID"
+          - db_type: "inet"
+            go_type:
+              import: "net/netip"
+              type: "Addr"
+              pointer: true
 ```
 
 Query files in `db/queries/` use sqlc annotations:

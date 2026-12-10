@@ -23,7 +23,7 @@ Request
 [SecurityHeaders]  — security headers / CSP
   │
   ▼
-[BodyLimit]        — cap request body at 1 MiB via http.MaxBytesReader
+[BodyLimit]        — cap request body at 1 MiB via http.MaxBytesReader (POST /photos: photo cap + 1 MiB)
   │
   ▼
 [Router]           — dispatch to handler
@@ -35,10 +35,13 @@ Request
 [Auth] (route-specific) — validate JWT; attach user to context; 401 on failure
   │
   ▼
+[RequireEmailVerified] (route-specific) — 403 / redirect to /verify-email until the email is verified
+  │
+  ▼
 Handler
 ```
 
-There is no global CSRF middleware — CSRF is mitigated by `SameSite=Lax` cookies plus same-origin posts. `RateLimit` and `Auth` are applied per-route (not globally): rate limits wrap only the specific auth endpoints, and auth wraps only protected routes so public routes (login, register, health) are never blocked by missing tokens.
+There is no global CSRF middleware — CSRF is mitigated by `SameSite=Lax` cookies plus same-origin posts. `RateLimit` and `Auth` are applied per-route (not globally): rate limits wrap only the specific endpoints that need them (the auth POSTs and `POST /photos`), and auth wraps only protected routes so public routes (login, register, health) are never blocked by missing tokens.
 
 ---
 
@@ -48,39 +51,46 @@ There is no global CSRF middleware — CSRF is mitigated by `SameSite=Lax` cooki
 Public routes (no auth middleware):
   GET  /                          → redirect to /login or /dashboard
   GET  /login                     → render login page
-  POST /auth/login                → process login (rate limited)
+  POST /auth/login [rate 5/15min per IP]                → process login
   GET  /register                  → render registration page
-  POST /auth/register             → process registration (rate limited)
+  POST /auth/register [rate 3/hour per IP]              → process registration
   GET  /forgot-password           → render forgot-password form
-  POST /auth/forgot-password      → request reset email (rate limited)
+  POST /auth/forgot-password [rate 10/hour per IP]      → request reset email
   GET  /reset-password            → render reset-password form (token in query param)
-  POST /auth/reset-password       → complete password reset (rate limited)
+  POST /auth/reset-password [rate 5/hour per IP]        → complete password reset
   GET  /verify-email              → render "check your email" / verification status page
   GET  /auth/verify-email         → consume verification link token; auto-login; redirect
-  POST /auth/refresh              → issue new access token, reuse refresh token (rate limited)
+  POST /auth/refresh [rate 10/minute per refresh token] → issue new access token, reuse refresh token
 
   GET  /health                    → liveness check (always 200)
   GET  /ready                     → readiness check (200 if DB reachable, else 503)
 
-  GET  /static/...                → serve embedded static assets (CSS, JS)
+  GET  /static/                   → serve embedded static assets (CSS, JS) under this prefix
 
-Protected routes (auth middleware applied):
+Authenticated routes (authMW: valid JWT, any email state):
   POST /auth/logout               → revoke refresh token; clear cookies; redirect /login
+  POST /auth/resend-verification  → email a fresh verification link
 
+Verified routes (verifiedMW: valid JWT plus RequireEmailVerified):
   GET  /auth/sessions             → list active sessions for current user
   DELETE /auth/sessions/{id}      → revoke a specific session
 
-Verified account required:
-  GET  /dashboard                 → house photo gallery
+  GET  /profile                   → render profile page
+  POST /profile/change-password   → change password
+  POST /profile/delete            → delete account and its photos; clear cookies; HX-Redirect /login
+
   GET  /catalog                   → built-in light catalog page (reads internal/catalog)
-  POST /photos                    → upload a photo
-  GET  /photos/{id}               → serve an owned photo
-  DELETE /photos/{id}             → delete an owned photo and its designs
+  GET  /dashboard                 → photo dashboard: upload form and the user's photo gallery
+  POST /photos [rate 30/hour per IP]                    → upload one photo; the limiter runs before authMW, see Photo upload
+  GET  /photos/{id}               → stream the owner's photo bytes; 404 for anyone else's
+  DELETE /photos/{id}             → delete the owner's photo and its designs; re-render the gallery
   GET  /photos/{id}/designs       → list designs for an owned photo
   POST /photos/{id}/designs       → create a named design; 303 to its editor
   GET  /designs/{id}              → reopen an owned design and its saved layout
   PUT  /designs/{id}              → replace an owned design's light placements
 ```
+
+An unverified user on a verified route gets `403` plus `HX-Redirect: /verify-email` for an HTMX request, and a `303` to `/verify-email` otherwise.
 
 ---
 
@@ -89,7 +99,7 @@ Verified account required:
 Handlers are intentionally thin. Each handler:
 
 1. Parses and validates HTTP input (form values, path params, cookies)
-2. Calls exactly one service method
+2. Calls the service method (or methods) that do the work
 3. Renders a response (HTML template, HTMX fragment, or redirect)
 
 **What handlers must not do:**
@@ -124,14 +134,26 @@ Handlers are intentionally thin. Each handler:
 | `HandleListSessions` | GET | `/auth/sessions` | Render session list for current user |
 | `HandleRevokeSession` | DELETE | `/auth/sessions/{id}` | Revoke session; return updated list fragment |
 
-### `handlers/photos.go`
+### `handlers/profile.go`
+
+Method names are the real ones in code.
 
 | Handler | Method | Path | Description |
 |---|---|---|---|
-| `Dashboard` | GET | `/dashboard` | Render the current user's photo gallery |
-| `Upload` | POST | `/photos` | Upload a photo and update the gallery |
-| `Serve` | GET | `/photos/{id}` | Stream one of the current user's photos |
-| `Delete` | DELETE | `/photos/{id}` | Delete the photo and cascade to its designs |
+| `ProfilePage` | GET | `/profile` | Render the profile page |
+| `ChangePassword` | POST | `/profile/change-password` | Call `AuthService.ChangePassword`; success flash fragment |
+| `DeleteAccount` | POST | `/profile/delete` | Call `UserService.DeleteAccount`; clear cookies; `HX-Redirect: /login` |
+
+### `handlers/photos.go`
+
+Method names are the real ones in code.
+
+| Handler | Method | Path | Description |
+|---|---|---|---|
+| `Dashboard` | GET | `/dashboard` | Call `PhotoService.List`; render the dashboard with the gallery |
+| `Upload` | POST | `/photos` | Stream the first `photo` file part to `PhotoService.Upload`; re-render the gallery (see Photo upload) |
+| `Serve` | GET | `/photos/{id}` | Call `PhotoService.Open`; stream bytes with the stored content type; 404 for a malformed or foreign ID |
+| `Delete` | DELETE | `/photos/{id}` | Call `PhotoService.Delete`; the photo's designs cascade away; re-render the gallery |
 
 ### `handlers/designs.go`
 
@@ -186,7 +208,9 @@ AuthService
   ├── RequestPasswordReset(ctx, email) → error
   ├── CompletePasswordReset(ctx, rawToken, newPassword) → error
   ├── VerifyEmail(ctx, rawToken, deviceMeta) → (TokenResult, error)     // link token; auto-login
-  └── ResendVerification(ctx, userID) → error
+  ├── ChangePassword(ctx, userID, currentPassword, newPassword) → error
+  ├── ResendVerification(ctx, userID) → error
+  └── Shutdown()                                                         // wait for in-flight email goroutines
 ```
 
 ### `UserService`
@@ -196,7 +220,7 @@ UserService
   ├── GetByID(ctx, id) → (User, error)
   ├── ListSessions(ctx, userID) → ([]Session, error)
   ├── RevokeSession(ctx, userID, tokenID, rawRefreshToken) → (Session, bool, error)
-  └── DeleteAccount(ctx, userID) → error
+  └── DeleteAccount(ctx, userID) → error                                  // rows cascade; photo blobs removed afterwards
 ```
 
 ### `PhotoService`
@@ -206,6 +230,8 @@ PhotoService
   Upload(ctx, userID, reader) → (Photo, error)
   List(ctx, userID) → ([]Photo, error)
   Open(ctx, userID, photoID) → (Photo, reader, error)
+  Delete(ctx, userID, photoID) → error
+  MaxBytes() → int64
 ```
 
 ### `DesignService`
@@ -233,29 +259,127 @@ The app is server-rendered first. HTMX is used for partial swaps and form submis
 
 | Scenario | Status | Response |
 |---|---|---|
-| HTMX form validation failure | 422 | HTML fragment with error messages; swapped into form (the JSON layout PUT is not an HTMX form) |
-| Auth failure (expired token) | 401 | `HX-Trigger: token-expired` header |
-| Auth failure (no token) | 401 | `HX-Redirect: /login` |
+| Validation failure | 422 | HTML fragment with error messages; swapped into form (the JSON layout PUT is not an HTMX form) |
+| Auth failure (expired token) | 401 | `HX-Trigger: token-expired` and `HX-Redirect: /login` (HTMX request); `303` to `/login` otherwise |
+| Auth failure (no or invalid token) | 401 | `HX-Redirect: /login` (HTMX request); `303` to `/login` otherwise |
+| Email not verified | 403 | `HX-Redirect: /verify-email` (HTMX request); `303` to `/verify-email` otherwise |
 | Rate limited | 429 | `Retry-After` header + error fragment |
 | Server error | 500 | Error fragment or `HX-Reswap: innerHTML` |
 
 ### Token Expiry Handling (Client-Side)
 
-The base template includes a small JS block:
+The listener lives in `web/static/js/app.js`, which `web/templates/base.html` loads. It is not inline in the template:
 
 ```js
-document.body.addEventListener('token-expired', async () => {
-  const res = await fetch('/auth/refresh', { method: 'POST' });
-  if (res.ok) {
-    // Retry the original HTMX request
-    htmx.trigger(document.body, 'retry-request');
-  } else {
+// When the server fires the token-expired event, attempt a silent refresh.
+// If the refresh succeeds, replay the original request.
+// If it fails, redirect to login.
+document.body.addEventListener('token-expired', async function () {
+  try {
+    var res = await fetch('/auth/refresh', { method: 'POST' });
+    if (res.ok) {
+      // Replay by re-triggering HTMX on the active element.
+      var active = document.querySelector('[hx-trigger]');
+      if (active) htmx.trigger(active, 'retry');
+    } else {
+      window.location.href = '/login';
+    }
+  } catch (_) {
     window.location.href = '/login';
   }
 });
 ```
 
-This keeps the retry logic in one place and out of individual handlers.
+What happens today, traced through the code. The expired-token path in `internal/http/middleware/auth.go` sets `HX-Trigger: token-expired` and then answers like any other 401, which for an HTMX request also carries `HX-Redirect: /login`:
+
+```
+HTMX request, access token expired
+  │
+  ▼
+Authenticate: ValidateAccessToken → ErrTokenExpired
+  │  sets HX-Trigger: token-expired
+  ▼
+respondUnauthorized (HTMX request)
+  │  sets HX-Redirect: /login; status 401
+  ▼
+htmx handles the response headers, in this order
+  ├─ HX-Trigger  → fires `token-expired`; the app.js listener starts fetch POST /auth/refresh
+  └─ HX-Redirect → location.href = /login, at once
+        │
+        ▼
+   the browser leaves for /login while the refresh fetch is still in flight
+        │
+        ▼
+   if the fetch resolves first (res.ok):
+     htmx.trigger(document.querySelector('[hx-trigger]'), 'retry')
+       → the only element with an hx-trigger attribute is the sessions div
+         (hx-trigger="load") in web/templates/profile.html, which does not
+         listen for `retry`, so no request is replayed
+   if it fails or throws: location.href = /login (already there)
+
+Non-HTMX request: 303 to /login; the HX-Trigger header is ignored (no htmx).
+```
+
+So an expired access token sends the user to `/login`; the refresh and retry the listener attempts do not rescue the original request. This is a known defect, out of scope for this docs change: the listener describes the intended flow, and the code does not deliver it yet.
+
+---
+
+## Photo upload
+
+`POST /photos` stores one photo per request. Code: `internal/http/handlers/photos.go` (HTTP side) and `internal/app/photo_service.go` (`PhotoService.Upload`). The sentinel errors are declared in `internal/app/errors.go`.
+
+Before the handler runs, the request passes `uploadRL` (30 per hour per client IP), then `authMW` and `RequireEmailVerified`. The body limit for this one route is the photo cap plus 1 MiB of multipart framing, set in `internal/http/router.go`. The handler asks for a 2-minute read deadline (`uploadReadTimeout`) through `http.NewResponseController` and ignores the error. The router's `middleware.Logging` writer exposes neither `SetReadDeadline` nor `Unwrap`, so through the real router the call fails and the upload stays under the server's 10-second `ReadTimeout` set in `cmd/app/main.go`. The handler then reads the multipart body as a stream (never buffered in memory or on disk) and hands the first file part named `photo` to the service.
+
+```
+Handler: no multipart body, or no `photo` file part → 400 "Choose a photo to upload."
+Handler: reading the next multipart part fails ───→ that error, mapped below
+         (a body-limit error is 413, any other is 500)
+  │
+  ▼
+PhotoService.Upload(ctx, userID, part)
+  │
+  ├─ CountPhotosByUserID
+  │    query fails ─────────────────────────────────→ "count photos" error (500)
+  │    count ≥ MaxPerUser ─────────────────────────→ ErrPhotoLimitReached
+  │
+  ├─ sniff the first 512 bytes (http.DetectContentType)
+  │    reading them fails (not EOF) ───────────────→ "read photo" error
+  │         (a wrapped body-limit error is 413, any other is 500)
+  │    not image/jpeg, image/png or image/webp ────→ ErrPhotoUnsupported
+  │
+  ├─ key = users/<uid>/<uuidv7><ext>      (.jpg .png .webp from the sniffed type, never the client's)
+  │    uuid.NewV7 fails ───────────────────────────→ "generate photo id" error (500)
+  │
+  ├─ blobs.Put(key, LimitReader(MaxBytes+1))
+  │    body-limit error (*http.MaxBytesError) ─────→ ErrPhotoTooLarge
+  │    any other store error ──────────────────────→ "store photo" error (500)
+  │
+  ├─ bytes read > MaxBytes
+  │    deleteBlob(key) ────────────────────────────→ ErrPhotoTooLarge
+  │
+  ├─ CreatePhoto row (id, user, key, content type, size)
+  │    insert fails: deleteBlob(key) ──────────────→ "record photo" error (500)
+  │
+  └─ success ──────────────────────────────────────→ app.Photo
+
+deleteBlob logs a warning when the delete fails and never fails the upload;
+an orphaned blob is harmless, the row is the source of truth.
+
+ErrPhotoNotFound is not an Upload outcome: PhotoService.Open and Delete return it.
+```
+
+The handler maps the outcome to a response:
+
+| Outcome | Status | Message |
+|---|---|---|
+| No `photo` file in the request | 400 | Choose a photo to upload. |
+| `ErrPhotoTooLarge`, or any error wrapping `*http.MaxBytesError` (a multipart or sniff read past the body limit) | 413 | That photo is too large. The limit is N MB. |
+| `ErrPhotoUnsupported` | 415 | Photos must be JPEG, PNG, or WebP images. |
+| `ErrPhotoLimitReached` | 409 | You've reached the photo limit. Delete a photo to upload another. |
+| Any other error (`count photos`, `read photo`, `generate photo id`, `store photo`, `record photo`, a failed multipart read) | 500 (logged) | Upload failed. Please try again. |
+| Success | 200 gallery fragment (HTMX) or `303` to `/dashboard` | |
+
+Each outcome except the redirect then lists the user's photos and renders the `partials/photo-gallery.html` fragment with the message inline. For an HTMX request the status of that fragment is sent as 200, so the browser sees a normal swap and the inline message, not an error response. If listing the photos fails, the handler logs it and answers a plain-text `500 Internal Server Error` instead, with no fragment, before that rewrite, so an HTMX request gets the 500 too. The vendored `web/static/js/htmx.min.js` fires `htmx:response:error` on any 4xx or 5xx and skips the swap only for 204 and 304 (`noSwap`), so it may still swap that plain-text body.
 
 ---
 
@@ -266,7 +390,8 @@ All templates use Go's `html/template`. Auto-escaping is always active. Template
 ```
 web/templates/
   base.html                   — root layout: <html>, nav, theme switcher, script tags
-  dashboard.html              — authenticated landing view
+  dashboard.html              — photo dashboard: upload form and the user's photo gallery
+  profile.html                — profile: change password, active sessions, delete account
   auth/
     login.html                — login form (email + password)
     register.html             — registration form
@@ -279,6 +404,7 @@ web/templates/
   partials/
     error.html                — inline error message fragment (for HTMX swaps)
     flash.html                — success/info flash message fragment
+    photo-gallery.html        — photo gallery with delete buttons (for initial load + HTMX swaps)
     session-list.html         — full session list (for initial load + HTMX swaps)
     light-picker.html         — catalog lights the editor drags or selects, one button per light
 ```
