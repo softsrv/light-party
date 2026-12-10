@@ -2882,6 +2882,7 @@ func routerFacts(fsys fs.FS) ([]routeFact, error) {
 	// ownerOf names the type or function a handler expression belongs to.
 	var ownerOfSel func(s *goast.SelectorExpr) string
 
+	var serveMuxes int // http.NewServeMux calls; muxes also holds aliases
 	var (
 		muxes    = map[any]bool{}
 		authVars = map[any]bool{}
@@ -2947,6 +2948,7 @@ func routerFacts(fsys fs.FS) ([]routeFact, error) {
 		case *goast.CallExpr:
 			if sel, ok := pkgSelector(rhs.Fun, httpName); ok && sel == "NewServeMux" {
 				muxes[id.Obj] = true
+				serveMuxes++
 			}
 			if sel, ok := pkgSelector(rhs.Fun, handlersName); ok && strings.HasPrefix(sel, "New") {
 				ctors[id.Obj] = strings.TrimPrefix(sel, "New")
@@ -2982,8 +2984,57 @@ func routerFacts(fsys fs.FS) ([]routeFact, error) {
 	if walkErr != nil {
 		return nil, walkErr
 	}
-	if len(muxes) != 1 {
-		return nil, fmt.Errorf("router.go builds %d ServeMux values; want exactly one", len(muxes))
+	if serveMuxes != 1 {
+		return nil, fmt.Errorf("router.go builds %d ServeMux values; want exactly one", serveMuxes)
+	}
+	// Aliases of the mux (routes := mux, routes = mux, var routes = mux)
+	// register on the same production mux, so their routes count too. Grow
+	// the set to a fixed point: an alias of an alias is an alias.
+	for grown := true; grown; {
+		grown = false
+		addAlias := func(lhs goast.Expr, rhs goast.Expr) {
+			l, ok := lhs.(*goast.Ident)
+			if !ok || l.Obj == nil || muxes[l.Obj] {
+				return
+			}
+			for {
+				switch v := rhs.(type) {
+				case *goast.ParenExpr:
+					rhs = v.X
+					continue
+				case *goast.StarExpr:
+					rhs = v.X
+					continue
+				case *goast.UnaryExpr:
+					if v.Op == token.AND {
+						rhs = v.X
+						continue
+					}
+				}
+				break
+			}
+			if r, ok := rhs.(*goast.Ident); ok && r.Obj != nil && muxes[r.Obj] {
+				muxes[l.Obj] = true
+				grown = true
+			}
+		}
+		goast.Inspect(rf.ast, func(n goast.Node) bool {
+			switch s := n.(type) {
+			case *goast.AssignStmt:
+				if len(s.Lhs) == len(s.Rhs) {
+					for i := range s.Lhs {
+						addAlias(s.Lhs[i], s.Rhs[i])
+					}
+				}
+			case *goast.ValueSpec:
+				if len(s.Names) == len(s.Values) {
+					for i := range s.Names {
+						addAlias(s.Names[i], s.Values[i])
+					}
+				}
+			}
+			return true
+		})
 	}
 
 	goast.Inspect(rf.ast, func(n goast.Node) bool {
@@ -3078,6 +3129,12 @@ func routerFacts(fsys fs.FS) ([]routeFact, error) {
 var (
 	rateLimitedRe = regexp.MustCompile(`(?i)\brate limited\b`)
 	figureRe      = regexp.MustCompile(`(?:^|[^A-Za-z0-9/])(\d+/[A-Za-z0-9]+)`)
+	// rateMarkRe is the one form a limited route's mark takes: the words
+	// "rate limited" directly followed by the figure.
+	rateMarkRe = regexp.MustCompile(`(?i)\brate limited (\d+/[A-Za-z0-9]+)`)
+	// negationRe finds wording that turns a mark around ("not rate limited,
+	// previously 30/hour"); a limited route's line must hold none of it.
+	negationRe = regexp.MustCompile(`(?i)\b(not|never|no|none|without|unlimited|previously|formerly|isn't|wasn't|no longer)\b`)
 )
 
 // docRoute is one route line of the Router Layout fence.
@@ -3198,8 +3255,9 @@ func checkRoutes(doc string, fsys fs.FS) error {
 			for _, m := range figureRe.FindAllStringSubmatch(hit[0].line, -1) {
 				figs = append(figs, m[1])
 			}
-			if !limited || len(figs) != 1 || figs[0] != r.figure {
-				return fmt.Errorf("route %q must say \"rate limited %s\"; line: %q", r.pattern, r.figure, strings.TrimSpace(hit[0].line))
+			marks := rateMarkRe.FindAllStringSubmatch(hit[0].line, -1)
+			if !limited || len(figs) != 1 || len(marks) != 1 || marks[0][1] != r.figure || negationRe.MatchString(hit[0].line) {
+				return fmt.Errorf("route %q must say \"rate limited %s\", with no negation; line: %q", r.pattern, r.figure, strings.TrimSpace(hit[0].line))
 			}
 		}
 	}
@@ -3250,18 +3308,21 @@ func TestRoutes(t *testing.T) {
 		"photo line with a wrong figure":    revert(t, real, "rate limited 30/hour per IP", "rate limited 3/hour per IP"),
 		"login line with a wrong figure":    revert(t, real, "(rate limited 5/15min)", "(rate limited 5/hour)"),
 		"rate mark on an unlimited route":   revert(t, real, "→ render login page", "→ render login page (rate limited)"),
+		"photo line says not rate limited":  revert(t, real, "(rate limited 30/hour per IP, runs before authMW", "(not rate limited, previously 30/hour per IP, runs before authMW"),
+		"figure apart from the rate mark":   revert(t, real, "(rate limited 30/hour per IP, runs before authMW", "(rate limited, previously 30/hour per IP, runs before authMW"),
+		"login line negated":                revert(t, real, "(rate limited 5/15min)", "(no longer rate limited 5/15min)"),
 		"route line removed":                revert(t, real, "  DELETE /photos/{id}             → delete the owner's photo; re-render the gallery\n", ""),
 		"verify-email page line removed":    revert(t, real, "  GET  /verify-email              → render \"check your email\" / verification status page\n", ""),
 		"route moved to the public group":   revert(t, revert(t, real, "  GET  /profile                   → render profile page\n", ""), "  GET  /health ", "  GET  /profile                   → render profile page\n  GET  /health "),
 		"path only as a longer path":        revert(t, real, "  GET  /verify-email              → render", "  GET  /verify-emails             → render"),
-		"static line as a prefix":           revert(t, real, "  GET  /static/...  ", "  GET  /static/x/...  "),
+		"static line as a prefix":           revert(t, real, "  GET  /static/   ", "  GET  /static/x/ "),
 		"root route line removed":           revert(t, real, "  GET  /                          → redirect to /login or /dashboard\n", ""),
 		"method changed":                    revert(t, real, "  DELETE /photos/{id} ", "  GET    /photos/{id} "),
 		"duplicate route line":              revert(t, real, "  GET  /health ", "  GET  /ready                     → dup\n  GET  /health "),
 		"extra route not registered":        revert(t, real, "  GET  /health ", "  GET  /nope                      → x\n  GET  /health "),
-		"verified route in authMW group":    revert(t, real, "Verified routes (verifiedMW = authMW + RequireEmailVerified):", "Authenticated again (authMW):"),
-		"group names two classes":           revert(t, real, "Verified routes (verifiedMW = authMW + RequireEmailVerified):", "Verified routes (verifiedMW, Public):"),
-		"group names no class":              revert(t, real, "Verified routes (verifiedMW = authMW + RequireEmailVerified):", "Verified routes:"),
+		"verified route in authMW group":    revert(t, real, "Verified routes (verifiedMW: valid JWT plus RequireEmailVerified):", "Authenticated again (authMW):"),
+		"group names two classes":           revert(t, real, "Verified routes (verifiedMW: valid JWT plus RequireEmailVerified):", "Verified routes (verifiedMW, Public):"),
+		"group names no class":              revert(t, real, "Verified routes (verifiedMW: valid JWT plus RequireEmailVerified):", "Verified routes:"),
 		"authMW route under verified group": revert(t, real, "Authenticated routes (authMW: valid JWT, any email state):", "Authenticated routes (verifiedMW):"),
 		"route lines only in a comment":     "# H\n\n## " + "Router Layout (`internal/http/router.go`)" + "\n\n<!--\n" + line(real) + "-->\n",
 	} {
@@ -3303,6 +3364,26 @@ func TestRoutes(t *testing.T) {
 			t.Errorf("%s: check passed, want failure", name)
 		}
 	}
+	// A route registered through an alias of the mux reaches production, so
+	// the guard sees it: as a fact, and as a route the doc fails to list.
+	for name, fsys := range map[string]fs.FS{
+		"alias by :=":         mod(same, same+"\n\troutes := mux\n\troutes.HandleFunc(\"GET /new\", handlers.HandleLiveness)"),
+		"alias by var":        mod(same, same+"\n\tvar routes = mux\n\troutes.HandleFunc(\"GET /new\", handlers.HandleLiveness)"),
+		"alias of an alias":   mod(same, same+"\n\tr1 := mux\n\tr2 := (r1)\n\tr2.Handle(\"GET /new\", verifiedMW(http.HandlerFunc(photoH.Dashboard)))"),
+		"alias by assignment": mod(same, same+"\n\tvar routes *http.ServeMux\n\troutes = mux\n\troutes.HandleFunc(\"GET /new\", handlers.HandleLiveness)"),
+	} {
+		got, err := routerFacts(fsys)
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if len(got) != 27 {
+			t.Errorf("%s: router.go has %d routes; want 27 with the aliased one", name, len(got))
+		}
+		if err := checkRoutes(real, fsys); err == nil {
+			t.Errorf("%s: check passed, want failure", name)
+		}
+	}
 }
 
 // ── Claims 3.6, 3.7: handler rows and the expired-token error row ───────────
@@ -3328,10 +3409,30 @@ func tableCells(line string) ([]string, bool) {
 	return cells, !sep
 }
 
-// tableRows returns, for each paragraph under nodes, its table rows tagged
-// with the nearest preceding heading of any level in nodes ("" before the
-// first). Only rendered paragraph text counts: comments, fences and headings
-// hold no rows.
+// isDelimiterRow reports whether line is a table delimiter row ("|---|:-:|")
+// and how many columns it declares.
+func isDelimiterRow(line string) (int, bool) {
+	l := strings.TrimSpace(line)
+	if len(l) < 2 || l[0] != '|' || l[len(l)-1] != '|' {
+		return 0, false
+	}
+	parts := strings.Split(l[1:len(l)-1], "|")
+	for _, c := range parts {
+		if !delimiterCellRe.MatchString(strings.TrimSpace(c)) {
+			return 0, false
+		}
+	}
+	return len(parts), true
+}
+
+var delimiterCellRe = regexp.MustCompile(`^:?-+:?$`)
+
+// tableRows returns the body rows of each table under nodes, tagged with the
+// nearest preceding heading of any level in nodes ("" before the first). A
+// table is what a reader sees rendered as one: a header row directly followed
+// by a delimiter row of the same column count, then its body rows. Pipe lines
+// with no delimiter render as paragraph text and hold no rows; so do
+// comments, fences and headings.
 type tableRow struct {
 	cells   []string
 	heading string
@@ -3345,10 +3446,24 @@ func tableRows(nodes []ast.Node, src []byte) []tableRow {
 		case *ast.Heading:
 			heading = strings.TrimSpace(textOf(t, src))
 		case *ast.Paragraph:
-			for _, l := range paragraphLines(t, src) {
-				if cells, ok := tableCells(l); ok {
-					out = append(out, tableRow{cells: cells, heading: heading})
+			lines := paragraphLines(t, src)
+			inTable := false
+			for i, l := range lines {
+				if !inTable {
+					cols, isDelim := isDelimiterRow(l)
+					if isDelim && i > 0 {
+						if head, ok := tableCells(lines[i-1]); ok && len(head) == cols {
+							inTable = true
+						}
+					}
+					continue
 				}
+				cells, ok := tableCells(l)
+				if !ok {
+					inTable = false
+					continue
+				}
+				out = append(out, tableRow{cells: cells, heading: heading})
 			}
 		}
 	}
@@ -3491,6 +3606,9 @@ func TestHandlerRows(t *testing.T) {
 		"handler name wrong":                     revert(t, real, "| `ChangePassword` | POST |", "| `ChangePw` | POST |"),
 		"handlers section in a comment":          "# H\n\n## Handler Responsibilities (`internal/http/handlers/`)\n\n<!--\n" + real + "-->\n",
 		"heading missing":                        "# H\n\nText.\n",
+		"photos table delimiter removed":         revert(t, real, "| Handler | Method | Path | Description |\n|---|---|---|---|\n| `Dashboard` |", "| Handler | Method | Path | Description |\n| `Dashboard` |"),
+		"photos table delimiter of wrong width":  revert(t, real, "| Handler | Method | Path | Description |\n|---|---|---|---|\n| `Dashboard` |", "| Handler | Method | Path | Description |\n|---|---|\n| `Dashboard` |"),
+		"photos table header removed":            revert(t, real, "| Handler | Method | Path | Description |\n|---|---|---|---|\n| `Dashboard` |", "|---|---|---|---|\n| `Dashboard` |"),
 	} {
 		if err := checkHandlerRows(doc, root); err == nil {
 			t.Errorf("%s: check passed, want failure", name)
@@ -3555,6 +3673,8 @@ func TestErrorRow(t *testing.T) {
 		"row twice":                     doc(row + "\n" + row),
 		"row only in a comment":         doc("<!-- " + row + " -->"),
 		"row in a fence":                doc("\n```\n" + row + "\n```\n"),
+		"table delimiter removed":       revert(t, real, "| Scenario | Status | Response |\n|---|---|---|\n", "| Scenario | Status | Response |\n"),
+		"table delimiter malformed":     revert(t, real, "| Scenario | Status | Response |\n|---|---|---|\n", "| Scenario | Status | Response |\n|---|x|---|\n"),
 	} {
 		if err := checkErrorRow(d); err == nil {
 			t.Errorf("%s: check passed, want failure", name)
@@ -3815,9 +3935,12 @@ func serviceMethods(fsys fs.FS) (map[string][]string, error) {
 var serviceNames = []string{"AuthService", "UserService", "PhotoService"}
 
 // checkServiceMethods requires, for each service type, the one fenced block
-// under its "### <Service>" heading in "## Service Layer" to name every
-// exported method of that type as a whole identifier. A method of another
-// service, or a method name inside a longer identifier, does not count.
+// under its "### <Service>" heading in "## Service Layer" to list every
+// exported method of that type: a line of the block whose first identifier,
+// after indentation and tree drawing (├── └── │), is the method name followed
+// by "(". A method only mentioned in prose inside the fence, a method of
+// another service, or a method name inside a longer identifier, does not
+// count.
 func checkServiceMethods(doc string, fsys fs.FS) error {
 	methods, err := serviceMethods(fsys)
 	if err != nil {
@@ -3841,19 +3964,27 @@ func checkServiceMethods(doc string, fsys fs.FS) error {
 		if len(fences) != 1 {
 			return fmt.Errorf("%s holds %d fenced blocks; want exactly one", svc, len(fences))
 		}
-		block := strings.Join(fenceLines(fences[0], p.src), "\n")
+		listed := map[string]bool{}
+		for _, l := range fenceLines(fences[0], p.src) {
+			if m := serviceEntryRe.FindStringSubmatch(l); m != nil {
+				listed[m[1]] = true
+			}
+		}
 		var missing []string
 		for _, m := range want {
-			if !hasToken(block, m) {
+			if !listed[m] {
 				missing = append(missing, m)
 			}
 		}
 		if len(missing) > 0 {
-			return fmt.Errorf("%s block lacks %s", svc, strings.Join(missing, ", "))
+			return fmt.Errorf("%s block does not list %s as a method entry", svc, strings.Join(missing, ", "))
 		}
 	}
 	return nil
 }
+
+// serviceEntryRe matches one method entry line of a service block.
+var serviceEntryRe = regexp.MustCompile(`^[\s├└│─]*([A-Za-z_][A-Za-z0-9_]*)\(`)
 
 // treePaths reads the box-free indented tree of the Template Organization
 // fence: the first line is the root dir, a line ending its first field in "/"
@@ -3957,6 +4088,8 @@ func TestServiceMethods(t *testing.T) {
 		"Delete only under another service":         revert(t, revert(t, real, "  Delete(ctx, userID, photoID) → error\n", ""), "  Open(ctx, userID, photoID)", "  Open(ctx, userID, photoID)"),
 		"service block in a comment":                revert(t, real, "### `PhotoService`", "<!--\n### `PhotoService`\n-->\n### `PhotoSvc`"),
 		"block removed":                             revert(t, real, "### `UserService`", "### `UserSvc`"),
+		"Delete only mentioned in a note":           revert(t, real, "  Delete(ctx, userID, photoID) → error\n", "  Delete is not listed here\n"),
+		"Delete only in a trailing comment":         revert(t, real, "  Delete(ctx, userID, photoID) → error\n", "  MaxBytes2() → int64 // Delete(ctx, userID, photoID)\n"),
 	} {
 		if err := checkServiceMethods(doc, root); err == nil {
 			t.Errorf("%s: check passed, want failure", name)
@@ -4024,8 +4157,9 @@ func TestTemplates(t *testing.T) {
 
 // TestDocsMatchCodeBadFixtures is claim 3.10: each new check rejects a doc
 // that holds its facts only where a reader does not see them as content: in
-// an HTML comment, a heading, an empty list item, a second (wrong) section,
-// or an inline comment inside a table row.
+// an HTML comment, a heading (every line of the section as a heading), an
+// empty list item, a second (wrong) section, or an inline comment inside a
+// table row.
 func TestDocsMatchCodeBadFixtures(t *testing.T) {
 	t.Parallel()
 
@@ -4061,6 +4195,16 @@ func TestDocsMatchCodeBadFixtures(t *testing.T) {
 		}
 		content := rest[:end]
 		before, after := real[:i], rest[end:]
+		// Every line of the section turned into a heading below it: the
+		// facts stay in the section, but only as labels, never as content.
+		var headingOnly strings.Builder
+		for _, l := range strings.Split(content, "\n") {
+			if strings.TrimSpace(l) == "" {
+				headingOnly.WriteString("\n")
+				continue
+			}
+			headingOnly.WriteString("###### " + strings.TrimSpace(l) + "\n\n")
+		}
 		if err := c.run(real); err != nil {
 			t.Fatalf("%s: control: %v", c.name, err)
 		}
@@ -4068,6 +4212,7 @@ func TestDocsMatchCodeBadFixtures(t *testing.T) {
 			"all content in an HTML comment":   before + prefix + "<!--\n" + strings.ReplaceAll(content, "-->", "") + "-->\n" + after,
 			"content in a block quote":         before + prefix + "> " + strings.ReplaceAll(strings.TrimRight(content, "\n"), "\n", "\n> ") + "\n" + after,
 			"content in an empty list item":    before + prefix + "-\n" + after,
+			"content only in headings":         before + prefix + "\n" + headingOnly.String() + after,
 			"section emptied":                  before + prefix + "\nText.\n\n" + after,
 			"content under the wrong heading":  before + strings.Repeat("#", c.level) + " Elsewhere\n" + content + after,
 			"content moved to a later section": before + prefix + "\nText.\n\n" + after + "\n" + strings.Repeat("#", c.level) + " Extra\n\n" + content,

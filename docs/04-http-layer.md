@@ -65,13 +65,13 @@ Public routes (no auth middleware):
   GET  /health                    → liveness check (always 200)
   GET  /ready                     → readiness check (200 if DB reachable, else 503)
 
-  GET  /static/...                → serve embedded static assets (CSS, JS)
+  GET  /static/                   → serve embedded static assets (CSS, JS) under this prefix
 
 Authenticated routes (authMW: valid JWT, any email state):
   POST /auth/logout               → revoke refresh token; clear cookies; redirect /login
-  POST /auth/resend-verification  → send a fresh verification code (no router-level rate limit)
+  POST /auth/resend-verification  → email a fresh verification link (no router-level rate limit)
 
-Verified routes (verifiedMW = authMW + RequireEmailVerified):
+Verified routes (verifiedMW: valid JWT plus RequireEmailVerified):
   GET  /auth/sessions             → list active sessions for current user
   DELETE /auth/sessions/{id}      → revoke a specific session
 
@@ -290,20 +290,27 @@ So an expired access token sends the user to `/login`; the refresh and retry the
 
 `POST /photos` stores one photo per request. Code: `internal/http/handlers/photos.go` (HTTP side) and `internal/app/photo_service.go` (`PhotoService.Upload`). The sentinel errors are declared in `internal/app/errors.go`.
 
-Before the handler runs, the request passes `uploadRL` (30 per hour per client IP), then `authMW` and `RequireEmailVerified`. The body limit for this one route is the photo cap plus 1 MiB of multipart framing, set in `internal/http/router.go`. The handler extends the read deadline to 2 minutes, reads the multipart body as a stream (never buffered in memory or on disk) and hands the first file part named `photo` to the service.
+Before the handler runs, the request passes `uploadRL` (30 per hour per client IP), then `authMW` and `RequireEmailVerified`. The body limit for this one route is the photo cap plus 1 MiB of multipart framing, set in `internal/http/router.go`. The handler asks for a 2-minute read deadline (`uploadReadTimeout`) through `http.NewResponseController` and ignores the error. The router's `middleware.Logging` writer exposes neither `SetReadDeadline` nor `Unwrap`, so through the real router the call fails and the upload stays under the server's 10-second `ReadTimeout` set in `cmd/app/main.go`. The handler then reads the multipart body as a stream (never buffered in memory or on disk) and hands the first file part named `photo` to the service.
 
 ```
 Handler: no multipart body, or no `photo` file part → 400 "Choose a photo to upload."
+Handler: reading the next multipart part fails ───→ that error, mapped below
+         (a body-limit error is 413, any other is 500)
   │
   ▼
 PhotoService.Upload(ctx, userID, part)
   │
-  ├─ CountPhotosByUserID ≥ MaxPerUser ─────────────→ ErrPhotoLimitReached
+  ├─ CountPhotosByUserID
+  │    query fails ─────────────────────────────────→ "count photos" error (500)
+  │    count ≥ MaxPerUser ─────────────────────────→ ErrPhotoLimitReached
   │
   ├─ sniff the first 512 bytes (http.DetectContentType)
+  │    reading them fails (not EOF) ───────────────→ "read photo" error
+  │         (a wrapped body-limit error is 413, any other is 500)
   │    not image/jpeg, image/png or image/webp ────→ ErrPhotoUnsupported
   │
   ├─ key = users/<uid>/<uuidv7><ext>      (.jpg .png .webp from the sniffed type, never the client's)
+  │    uuid.NewV7 fails ───────────────────────────→ "generate photo id" error (500)
   │
   ├─ blobs.Put(key, LimitReader(MaxBytes+1))
   │    body-limit error (*http.MaxBytesError) ─────→ ErrPhotoTooLarge
@@ -328,13 +335,13 @@ The handler maps the outcome to a response:
 | Outcome | Status | Message |
 |---|---|---|
 | No `photo` file in the request | 400 | Choose a photo to upload. |
-| `ErrPhotoTooLarge` or `*http.MaxBytesError` | 413 | That photo is too large. The limit is N MB. |
+| `ErrPhotoTooLarge`, or any error wrapping `*http.MaxBytesError` (a multipart or sniff read past the body limit) | 413 | That photo is too large. The limit is N MB. |
 | `ErrPhotoUnsupported` | 415 | Photos must be JPEG, PNG, or WebP images. |
 | `ErrPhotoLimitReached` | 409 | You've reached the photo limit. Delete a photo to upload another. |
-| Any other error | 500 (logged) | Upload failed. Please try again. |
+| Any other error (`count photos`, `read photo`, `generate photo id`, `store photo`, `record photo`, a failed multipart read) | 500 (logged) | Upload failed. Please try again. |
 | Success | 200 gallery fragment (HTMX) or `303` to `/dashboard` | |
 
-Each outcome except the redirect renders the `partials/photo-gallery.html` fragment with the message inline. For an HTMX request the status is sent as 200, because HTMX only swaps 2xx responses.
+Each outcome except the redirect then lists the user's photos and renders the `partials/photo-gallery.html` fragment with the message inline. For an HTMX request the status of that fragment is sent as 200, so the browser sees a normal swap and the inline message, not an error response. If listing the photos fails, the handler logs it and answers a plain-text `500 Internal Server Error` instead, with no fragment, before that rewrite, so an HTMX request gets the 500 too. The vendored `web/static/js/htmx.min.js` fires `htmx:response:error` on any 4xx or 5xx and skips the swap only for 204 and 304 (`noSwap`), so it may still swap that plain-text body.
 
 ---
 
