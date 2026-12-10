@@ -24,6 +24,9 @@ var (
 	ErrDesignNotFound          = errors.New("design not found")
 	ErrDesignInvalid           = errors.New("invalid design")
 	ErrDesignPlacementsInvalid = errors.New("invalid layout")
+	// ErrDesignSubmissionReused means a create form's submission key was
+	// already spent on a design with a different name.
+	ErrDesignSubmissionReused = errors.New("design form already used")
 )
 
 // RateLimitedError is returned when an operation is attempted too frequently.

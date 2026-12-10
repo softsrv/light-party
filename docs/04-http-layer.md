@@ -136,8 +136,8 @@ Handlers are intentionally thin. Each handler:
 
 | Handler | Method | Path | Description |
 |---|---|---|---|
-| `List` | GET | `/photos/{id}/designs` | List this photo's designs and render a create form |
-| `Create` | POST | `/photos/{id}/designs` | Accept URL-encoded `name` and `submission_key`; redirect with 303 to the new or replayed design |
+| `List` | GET | `/photos/{id}/designs` | List this photo's designs and render a create form with a fresh submission key; sent with `Cache-Control: no-store` so Back reloads a fresh form |
+| `Create` | POST | `/photos/{id}/designs` | Accept URL-encoded `name` and `submission_key`; redirect with 303 to the new design, or to the original on a replay of the same key and name. A spent key with a different name gets 409 and the list re-rendered with an "already used" message and a fresh form |
 | `Editor` | GET | `/designs/{id}` | Render the design name and a read-only overlay of saved placements on the uncropped photo |
 | `SavePlacements` | PUT | `/designs/{id}` | Replace the full layout; return 204 on success |
 
@@ -191,7 +191,7 @@ UserService
 
 ### `DesignService`
 
-`List(ctx, userID, photoID)`, `Create(ctx, userID, photoID, submissionKey, name)`, `Get(ctx, userID, designID)`, and `SavePlacements(ctx, userID, designID, layout)` scope each operation to the current user. Create trims and validates the name (at most 100 Unicode code points) and returns the original design on a form replay. Save validates the complete layout before issuing a single owner-scoped update with a database deadline; it does not retry on failure.
+`List(ctx, userID, photoID)`, `Create(ctx, userID, photoID, submissionKey, name)`, `Get(ctx, userID, designID)`, and `SavePlacements(ctx, userID, designID, layout)` scope each operation to the current user. Create trims and validates the name (at most 100 Unicode code points) and returns the original design on a replay of the same form (same key and name); a spent key with a different name returns `ErrDesignSubmissionReused` and creates nothing. Save validates the complete layout before issuing a single owner-scoped update with a database deadline; it does not retry on failure.
 
 Services receive a `*db.Queries` instance (or a DB transaction factory) via constructor injection. They never accept raw `http.Request` objects — they work only with typed Go values.
 

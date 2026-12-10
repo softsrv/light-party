@@ -17,6 +17,7 @@
     {{else}}
     <p class="text-base-content/70">No designs yet.</p>
     {{end}}
+    {{if .Error}}{{template "partials/error.html" .}}{{end}}
     <form action="/photos/{{.PhotoID}}/designs" method="post" class="space-y-3">
       <input type="hidden" name="submission_key" value="{{.SubmissionKey}}" />
       <label for="design-name" class="block">Design name</label>

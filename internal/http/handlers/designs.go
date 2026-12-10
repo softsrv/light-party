@@ -30,6 +30,7 @@ type designListPage struct {
 	PhotoID       uuid.UUID
 	Designs       []db.Design
 	SubmissionKey uuid.UUID
+	Error         string
 }
 
 type designEditorPage struct {
@@ -69,13 +70,24 @@ func (h *DesignHandler) List(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	designs, err := h.designs.List(r.Context(), user.ID, id)
+	h.renderList(w, r, user, id, http.StatusOK, "")
+}
+
+// designFormReusedMessage is shown when a create form's spent submission key
+// arrives with a different name (for example a form restored by browser Back).
+const designFormReusedMessage = "That form was already used to create a design. Nothing new was created; enter the name again in this fresh form."
+
+// renderList renders the photo's designs with a freshly minted submission key.
+// The page is never cached, so Back reloads it with a new key.
+func (h *DesignHandler) renderList(w http.ResponseWriter, r *http.Request, user db.User, photoID uuid.UUID, status int, formError string) {
+	designs, err := h.designs.List(r.Context(), user.ID, photoID)
 	if err != nil {
 		writeDesignError(w, r, err)
 		return
 	}
-	h.renderer.Page(w, http.StatusOK, "designs/list.html", designListPage{
-		User: user, PhotoID: id, Designs: designs, SubmissionKey: uuid.New(),
+	w.Header().Set("Cache-Control", "no-store")
+	h.renderer.Page(w, status, "designs/list.html", designListPage{
+		User: user, PhotoID: photoID, Designs: designs, SubmissionKey: uuid.New(), Error: formError,
 	})
 }
 
@@ -104,6 +116,10 @@ func (h *DesignHandler) Create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	design, err := h.designs.Create(r.Context(), user.ID, id, key, r.PostForm.Get("name"))
+	if errors.Is(err, app.ErrDesignSubmissionReused) {
+		h.renderList(w, r, user, id, http.StatusConflict, designFormReusedMessage)
+		return
+	}
 	if err != nil {
 		writeDesignError(w, r, err)
 		return

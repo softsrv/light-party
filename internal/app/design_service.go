@@ -68,8 +68,10 @@ func normalizeDesignName(name string) (string, error) {
 	return name, nil
 }
 
-// Create adds a design to an owned photo. Replaying a submission key returns
-// the existing design for that photo, leaving its name and layout unchanged.
+// Create adds a design to an owned photo. Replaying a submission key with the
+// same name returns the existing design, leaving its name and layout unchanged.
+// Reusing a spent key with a different name returns ErrDesignSubmissionReused
+// and creates nothing, so a stale form never silently opens the old design.
 func (s *DesignService) Create(ctx context.Context, userID, photoID, submissionKey uuid.UUID, name string) (db.Design, error) {
 	name, err := normalizeDesignName(name)
 	if err != nil || submissionKey == uuid.Nil {
@@ -90,7 +92,19 @@ func (s *DesignService) Create(ctx context.Context, userID, photoID, submissionK
 	if err != nil {
 		return db.Design{}, fmt.Errorf("create design: %w", err)
 	}
+	if err := checkReplay(design, name); err != nil {
+		return db.Design{}, err
+	}
 	return design, nil
+}
+
+// checkReplay accepts the row CreateDesign returned only when it carries the
+// submitted name: a new insert always does, and so does a replay of the same form.
+func checkReplay(design db.Design, name string) error {
+	if design.Name != name {
+		return ErrDesignSubmissionReused
+	}
+	return nil
 }
 
 // Get returns an owned design, or ErrDesignNotFound if it is missing or foreign.

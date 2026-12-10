@@ -246,6 +246,55 @@ func TestIntegration_DesignCreateReplay(t *testing.T) {
 	requireDesignResponse(t, designRequest(fresh, http.MethodGet, location, token, ""), http.StatusOK, "Window lights")
 }
 
+// A spent key resubmitted with a different name (a Back-restored form) must
+// fail visibly, never open the earlier design as if the new one were created.
+func TestIntegration_DesignCreateReusedKey(t *testing.T) {
+	e := newDesignRouteEnv(t)
+	router := e.router(t)
+	owner, token := e.user(t, true)
+	photo := e.photo(t, owner)
+	listPath := "/photos/" + photo.ID.String() + "/designs"
+	listResp := designRequest(router, http.MethodGet, listPath, token, "")
+	list := requireDesignResponse(t, listResp, http.StatusOK)
+	if got := listResp.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("list Cache-Control = %q, want no-store", got)
+	}
+	formA := designForm(t, list, "Garage A")
+	locationA := designEditorLocation(t, designRequest(router, http.MethodPost, listPath, token, formA))
+
+	formB := designForm(t, list, "Porch B")
+	w := designRequest(router, http.MethodPost, listPath, token, formB)
+	body := requireDesignResponse(t, w, http.StatusConflict, "already used", "Garage A")
+	if loc := w.Header().Get("Location"); loc != "" {
+		t.Fatalf("reused key redirected to %q", loc)
+	}
+	if got := w.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("conflict Cache-Control = %q, want no-store", got)
+	}
+	spentKey := designKeyInput.FindStringSubmatch(list)[1]
+	if fresh := designKeyInput.FindStringSubmatch(body); fresh == nil || fresh[1] == spentKey {
+		t.Fatal("conflict page must offer a fresh submission key")
+	}
+	e.requireDesignCount(t, photo.ID, 1)
+	var namedA, namedB int
+	if err := e.pool.QueryRow(t.Context(),
+		`SELECT count(*) FILTER (WHERE name = 'Garage A'), count(*) FILTER (WHERE name = 'Porch B') FROM designs WHERE photo_id = $1`,
+		photo.ID).Scan(&namedA, &namedB); err != nil {
+		t.Fatal(err)
+	}
+	if namedA != 1 || namedB != 0 {
+		t.Fatalf("designs named A=%d B=%d, want 1 and 0", namedA, namedB)
+	}
+
+	// The fresh form on the conflict page creates B.
+	locationB := designEditorLocation(t, designRequest(router, http.MethodPost, listPath, token, designForm(t, body, "Porch B")))
+	if locationB == locationA {
+		t.Fatal("fresh form after conflict reopened design A")
+	}
+	requireDesignResponse(t, designRequest(router, http.MethodGet, locationB, token, ""), http.StatusOK, "Porch B")
+	e.requireDesignCount(t, photo.ID, 2)
+}
+
 func TestIntegration_DesignRouteVerification(t *testing.T) {
 	e := newDesignRouteEnv(t)
 	router := e.router(t)

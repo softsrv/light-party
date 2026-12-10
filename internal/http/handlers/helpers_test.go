@@ -40,7 +40,7 @@ var testTemplateFS = fstest.MapFS{
 		`{{define "content"}}verify{{end}}`,
 	)},
 	"templates/designs/list.html": &fstest.MapFile{Data: []byte(
-		`{{define "content"}}designs:{{len .Designs}}{{end}}`,
+		`{{define "content"}}designs:{{len .Designs}} key:{{.SubmissionKey}} error:{{.Error}}{{end}}`,
 	)},
 	"templates/designs/editor.html": &fstest.MapFile{Data: []byte(
 		`{{define "content"}}design:{{.Design.Name}}{{end}}`,

@@ -33,6 +33,54 @@ func (s placementSaveStub) SavePlacements(ctx context.Context, userID, designID 
 	return s.save(ctx, userID, designID, layout)
 }
 
+type createListStub struct {
+	unusedDesignMethods
+	createErr error
+}
+
+func (s createListStub) List(context.Context, uuid.UUID, uuid.UUID) ([]db.Design, error) {
+	return []db.Design{{ID: uuid.New(), Name: "Roof line"}}, nil
+}
+
+func (s createListStub) Create(context.Context, uuid.UUID, uuid.UUID, uuid.UUID, string) (db.Design, error) {
+	return db.Design{}, s.createErr
+}
+
+func (s createListStub) SavePlacements(context.Context, uuid.UUID, uuid.UUID, []app.Placement) error {
+	return nil
+}
+
+func TestDesignListNoStore(t *testing.T) {
+	userID, photoID := uuid.New(), uuid.New()
+	h := handlers.NewDesignHandler(createListStub{}, newTestRenderer(t))
+	protected, req := authedRequest(t, h.List, userID, http.MethodGet, "/photos/"+photoID.String()+"/designs")
+	req.SetPathValue("id", photoID.String())
+	w := httptest.NewRecorder()
+	protected.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" || !strings.Contains(w.Body.String(), "designs:1") {
+		t.Fatalf("got %d Cache-Control=%q body %q", w.Code, w.Header().Get("Cache-Control"), w.Body)
+	}
+}
+
+func TestDesignCreateReusedSubmission(t *testing.T) {
+	userID, photoID := uuid.New(), uuid.New()
+	spent := uuid.New()
+	h := handlers.NewDesignHandler(createListStub{createErr: app.ErrDesignSubmissionReused}, newTestRenderer(t))
+	protected, req := authedRequest(t, h.Create, userID, http.MethodPost, "/photos/"+photoID.String()+"/designs")
+	req.SetPathValue("id", photoID.String())
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Body = io.NopCloser(strings.NewReader("name=Porch&submission_key=" + spent.String()))
+	w := httptest.NewRecorder()
+	protected.ServeHTTP(w, req)
+	body := w.Body.String()
+	if w.Code != http.StatusConflict || w.Header().Get("Location") != "" || w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("got %d Location=%q Cache-Control=%q", w.Code, w.Header().Get("Location"), w.Header().Get("Cache-Control"))
+	}
+	if !strings.Contains(body, "already used") || !strings.Contains(body, "designs:1") || strings.Contains(body, "key:"+spent.String()) {
+		t.Fatalf("conflict page must re-render the list with a fresh key and a visible message; body %q", body)
+	}
+}
+
 func TestSavePlacementsRequest(t *testing.T) {
 	const valid = `{"placements":[{"light_id":"test","x1":0,"y1":0,"x2":1,"y2":1}]}`
 	for _, tc := range []struct {

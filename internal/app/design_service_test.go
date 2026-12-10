@@ -62,6 +62,58 @@ func TestSavePlacementsEmptyArray(t *testing.T) {
 	}
 }
 
+type createQuerier struct {
+	DesignQuerier
+	stored db.Design
+}
+
+// CreateDesign mimics the ON CONFLICT replay: a spent key returns the stored row.
+func (q createQuerier) CreateDesign(_ context.Context, args db.CreateDesignParams) (db.Design, error) {
+	if q.stored.SubmissionKey == args.SubmissionKey {
+		return q.stored, nil
+	}
+	return db.Design{ID: uuid.New(), Name: args.Name, SubmissionKey: args.SubmissionKey}, nil
+}
+
+func TestCreateDesignReplay(t *testing.T) {
+	spent := uuid.New()
+	stored := db.Design{ID: uuid.New(), Name: "Roof line", SubmissionKey: spent}
+	for _, tc := range []struct {
+		caseName string
+		key      uuid.UUID
+		name     string
+		wantErr  error
+		wantID   uuid.UUID
+	}{
+		{caseName: "fresh key creates", key: uuid.New(), name: "Porch"},
+		{caseName: "same key same name replays", key: spent, name: "Roof line", wantID: stored.ID},
+		{caseName: "same key same name after trimming replays", key: spent, name: "  Roof line\n", wantID: stored.ID},
+		{caseName: "same key different name refused", key: spent, name: "Porch", wantErr: ErrDesignSubmissionReused},
+		{caseName: "same key name differing in case refused", key: spent, name: "roof line", wantErr: ErrDesignSubmissionReused},
+		{caseName: "same key name extending old refused", key: spent, name: "Roof line 2", wantErr: ErrDesignSubmissionReused},
+	} {
+		t.Run(tc.caseName, func(t *testing.T) {
+			svc := NewDesignService(createQuerier{stored: stored})
+			got, err := svc.Create(t.Context(), uuid.New(), uuid.New(), tc.key, tc.name)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("err = %v, want %v", err, tc.wantErr)
+			}
+			if tc.wantErr != nil {
+				if got.ID != uuid.Nil {
+					t.Fatalf("refused create returned design %+v", got)
+				}
+				return
+			}
+			if tc.wantID != uuid.Nil && got.ID != tc.wantID {
+				t.Fatalf("replay returned %s, want %s", got.ID, tc.wantID)
+			}
+			if tc.wantID == uuid.Nil && (got.ID == stored.ID || got.Name != tc.name) {
+				t.Fatalf("fresh create returned %+v", got)
+			}
+		})
+	}
+}
+
 func TestNormalizeDesignName(t *testing.T) {
 	longest := strings.Repeat("屋", MaxDesignNameLength)
 	for _, tc := range []struct {
