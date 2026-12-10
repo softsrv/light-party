@@ -208,6 +208,67 @@ func TestAuthPageTemplatesFormContract(t *testing.T) {
 	}
 }
 
+var verificationStates = []struct {
+	name, heading, message, action string
+	data                           map[string]any
+}{
+	{"default", "Check your inbox", "We sent a verification link to your email address. Click the link to activate your account. It expires in 24 hours.", "resend", map[string]any{"Resent": false}},
+	{"resent", "Check your inbox", "A new verification link has been sent to your email address.", "", map[string]any{"Resent": true}},
+	{"invalid", "Link invalid or already used", "This verification link is not valid. Log in to request a new one.", "login", map[string]any{"Error": true}},
+	{"expired", "Link expired", "Your verification link has expired. Log in to request a new one.", "login", map[string]any{"Expired": true}},
+	{"retry singular", "Too many requests", "You can request a new link in 1 minute.", "", map[string]any{"RetryAfter": 1, "Resent": false}},
+	{"retry before resent", "Too many requests", "You can request a new link in 2 minutes.", "", map[string]any{"RetryAfter": 2, "Resent": true}},
+}
+
+func TestAuthPageTemplatesVerification(t *testing.T) {
+	renderer := productionRenderer(t)
+	for _, tc := range verificationStates {
+		t.Run(tc.name, func(t *testing.T) {
+			output := renderPage(t, renderer, "auth/verify-email.html", tc.data)
+			main := shellElement(t, output, "main")
+			assertAuthHeading(t, output, main, tc.heading)
+			paragraph := shellElement(t, main, "p")
+			text := regexp.MustCompile(`<[^>]+>`).ReplaceAllString(paragraph, "")
+			if got := strings.Join(strings.Fields(text), " "); got != tc.message {
+				t.Errorf("verification message = %q, want %q", got, tc.message)
+			}
+			assertAuthAttrs(t, authTag(t, main, "svg"), map[string]string{"aria-hidden": "true", "focusable": "false"}, "tabindex")
+			if strings.ContainsAny(main, "⏳⏰⚠✉") {
+				t.Error("verification state still displays an emoji")
+			}
+
+			switch tc.action {
+			case "login":
+				assertAuthAttrs(t, authTag(t, main, "a"), map[string]string{"href": "/login"})
+				assertContains(t, shellElement(t, main, "a"), ">Log in</a>")
+				assertNoVerificationControls(t, main, "form|button|input")
+			case "resend":
+				form := shellElement(t, main, "form")
+				assertAuthAttrs(t, authTag(t, main, "form"), map[string]string{"method": "post", "action": "/auth/resend-verification"})
+				assertAuthAttrs(t, authTag(t, main, "button"), map[string]string{"type": "submit"}, "formaction", "formmethod", "disabled")
+				assertContains(t, form, ">Resend link</button>")
+				assertNoVerificationControls(t, main, "a|input")
+				for _, tag := range authTags(main, `[a-z][a-z0-9-]*`) {
+					for name := range authAttrs(tag) {
+						if strings.HasPrefix(name, "hx-") || strings.HasPrefix(name, "data-hx-") {
+							t.Errorf("the plain resend action must not have an HTMX attribute: %s", tag)
+						}
+					}
+				}
+			default:
+				assertNoVerificationControls(t, main, "a|form|button|input")
+			}
+		})
+	}
+}
+
+func assertNoVerificationControls(t *testing.T, main, names string) {
+	t.Helper()
+	if tags := authTags(main, names); len(tags) > 0 {
+		t.Errorf("unexpected verification controls: %v", tags)
+	}
+}
+
 func assertAuthAttrs(t *testing.T, tag string, want map[string]string, absent ...string) {
 	t.Helper()
 	attrs := authAttrs(tag)
