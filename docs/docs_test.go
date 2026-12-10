@@ -3569,3 +3569,214 @@ func TestErrorRow(t *testing.T) {
 		t.Error("row only in a heading: check passed, want failure")
 	}
 }
+
+// ── Claim 3.5: the Token Expiry section draws what the code does ────────────
+
+const tokenExpiryHeading = "Token Expiry Handling (Client-Side)"
+
+// listenerBlock returns the lines of the token-expired listener in app.js: the
+// run of "//" comment lines directly above the addEventListener line, that
+// line, and the lines down to the closing "});" at column 0, each trimmed.
+func listenerBlock(js string) ([]string, error) {
+	lines := strings.Split(strings.ReplaceAll(js, "\r\n", "\n"), "\n")
+	start := -1
+	for i, l := range lines {
+		if strings.Contains(l, "addEventListener('token-expired'") {
+			if start >= 0 {
+				return nil, errors.New("app.js has more than one token-expired listener")
+			}
+			start = i
+		}
+	}
+	if start < 0 {
+		return nil, errors.New("app.js has no token-expired listener")
+	}
+	first := start
+	for first > 0 && strings.HasPrefix(strings.TrimSpace(lines[first-1]), "//") {
+		first--
+	}
+	for end := start; end < len(lines); end++ {
+		if lines[end] == "});" {
+			var out []string
+			for _, l := range lines[first : end+1] {
+				out = append(out, strings.TrimSpace(l))
+			}
+			return out, nil
+		}
+	}
+	return nil, errors.New("app.js token-expired listener has no closing \"});\"")
+}
+
+// hxTriggerValues returns every hx-trigger attribute value in the .html files
+// under web/templates of fsys, keyed by file.
+func hxTriggerValues(fsys fs.FS) (map[string][]string, error) {
+	re := regexp.MustCompile(`hx-trigger\s*=\s*"([^"]*)"`)
+	out := map[string][]string{}
+	err := walkFiles(fsys, "web/templates", func(p string) {
+		if !strings.HasSuffix(p, ".html") {
+			return
+		}
+		b, err := fs.ReadFile(fsys, p)
+		if err != nil {
+			return
+		}
+		for _, m := range re.FindAllStringSubmatch(string(b), -1) {
+			out[p] = append(out[p], m[1])
+		}
+	})
+	return out, err
+}
+
+// checkTokenExpiry requires the "### Token Expiry Handling (Client-Side)"
+// section to hold exactly one js fence equal, line for line after trimming,
+// to the token-expired listener of web/static/js/app.js (comments included);
+// to mention HX-Redirect, /auth/refresh and the known-defect, out-of-scope
+// statement in text a reader sees outside that fence; never to call the
+// listener a "base template" block or say the refresh replays the request;
+// and the facts it draws must hold in the code: auth.go sets both headers,
+// and no hx-trigger in web/templates responds to retry.
+func checkTokenExpiry(doc string, fsys fs.FS) error {
+	jsb, err := fs.ReadFile(fsys, "web/static/js/app.js")
+	if err != nil {
+		return err
+	}
+	want, err := listenerBlock(string(jsb))
+	if err != nil {
+		return err
+	}
+	p := parse(doc)
+	body, err := section(blocks(p), p.src, 3, tokenExpiryHeading)
+	if err != nil {
+		return err
+	}
+	var jsFences []*ast.FencedCodeBlock
+	var prose strings.Builder
+	for _, n := range body {
+		if f, ok := n.(*ast.FencedCodeBlock); ok {
+			if string(f.Language(p.src)) == "js" {
+				jsFences = append(jsFences, f)
+				continue
+			}
+			prose.WriteString(strings.Join(fenceLines(f, p.src), "\n") + "\n")
+			continue
+		}
+		prose.WriteString(contentOf(n, p.src) + "\n")
+	}
+	if len(jsFences) != 1 {
+		return fmt.Errorf("Token Expiry holds %d js fences; want exactly one", len(jsFences))
+	}
+	var got []string
+	for _, l := range fenceLines(jsFences[0], p.src) {
+		got = append(got, strings.TrimSpace(l))
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		return fmt.Errorf("Token Expiry js fence differs from the app.js listener:\n got: %q\nwant: %q", got, want)
+	}
+	text := prose.String()
+	lower := strings.ToLower(text)
+	for _, need := range []string{"HX-Redirect", "/auth/refresh", "web/static/js/app.js", "web/templates/profile.html"} {
+		if !strings.Contains(text, need) {
+			return fmt.Errorf("Token Expiry does not mention %q", need)
+		}
+	}
+	plain := strings.Join(strings.Fields(strings.ReplaceAll(lower, "`", "")), " ")
+	for _, need := range []string{"known defect", "out of scope", "does not listen for retry"} {
+		if !strings.Contains(plain, need) {
+			return fmt.Errorf("Token Expiry does not say %q", need)
+		}
+	}
+	for _, bad := range []string{"base template", "replays the original request", "replays the request", "retries the request"} {
+		if strings.Contains(plain, bad) {
+			return fmt.Errorf("Token Expiry says %q, which the code does not do", bad)
+		}
+	}
+
+	auth, err := fs.ReadFile(fsys, "internal/http/middleware/auth.go")
+	if err != nil {
+		return err
+	}
+	for _, need := range []string{`"HX-Trigger", "token-expired"`, `"HX-Redirect", "/login"`} {
+		if !strings.Contains(string(auth), need) {
+			return fmt.Errorf("middleware/auth.go no longer has %s: the Token Expiry drawing is stale", need)
+		}
+	}
+	triggers, err := hxTriggerValues(fsys)
+	if err != nil {
+		return err
+	}
+	if len(triggers) != 1 || len(triggers["web/templates/profile.html"]) != 1 || triggers["web/templates/profile.html"][0] != "load" {
+		return fmt.Errorf("hx-trigger attributes in web/templates are %v; the drawing expects only hx-trigger=\"load\" in profile.html", triggers)
+	}
+	return nil
+}
+
+func TestTokenExpiry(t *testing.T) {
+	t.Parallel()
+
+	root := os.DirFS("..")
+	real := readRepo(t, "docs/04-http-layer.md")
+	if err := checkTokenExpiry(real, root); err != nil {
+		t.Fatalf("docs/04-http-layer.md: %v", err)
+	}
+	for name, doc := range map[string]string{
+		"comment lines dropped from the fence": revert(t, real, "// When the server fires the token-expired event, attempt a silent refresh.\n", ""),
+		"fence line changed":                   revert(t, real, "fetch('/auth/refresh', { method: 'POST' })", "fetch('/auth/refresh', { method: 'GET' })"),
+		"retry-request event":                  revert(t, real, "htmx.trigger(active, 'retry')", "htmx.trigger(document.body, 'retry-request')"),
+		"fence line removed":                   revert(t, real, "  } catch (_) {\n", ""),
+		"base template wording":                revert(t, real, "It is not inline in the template:", "It is the base template block:"),
+		"refresh replays claim":                revert(t, real, "do not rescue the original request.", "do not rescue the original request; the refresh replays the request."),
+		"known defect dropped":                 revert(t, real, "This is a known defect, out of scope for this docs change: the listener", "The listener"),
+		"out of scope dropped":                 revert(t, real, "known defect, out of scope for this docs change", "known defect"),
+		"HX-Redirect dropped":                  strings.ReplaceAll(real, "HX-Redirect", "HX-Other"),
+		"retry reaches nothing dropped":        revert(t, real, "which does not\n         listen for `retry`, so no request is replayed", "so no request is replayed"),
+	} {
+		if err := checkTokenExpiry(doc, root); err == nil {
+			t.Errorf("%s: check passed, want failure", name)
+		}
+	}
+	// The section's prose, fence and diagram only in a comment do not count.
+	if err := checkTokenExpiry("# H\n\n### Token Expiry Handling (Client-Side)\n\n<!--\n"+real+"-->\n", root); err == nil {
+		t.Error("section only in a comment: check passed, want failure")
+	}
+	if err := checkTokenExpiry(revert(t, real, "### Token Expiry Handling (Client-Side)", "### Elsewhere"), root); err == nil {
+		t.Error("heading missing: check passed, want failure")
+	}
+
+	// Code changes under the drawing fail it.
+	read := func(rel string) []byte {
+		b, err := os.ReadFile(filepath.Join("..", rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	fsWith := func(rel, old, repl string) fs.FS {
+		m := fstest.MapFS{}
+		for _, r := range []string{"web/static/js/app.js", "internal/http/middleware/auth.go", "web/templates/profile.html", "web/templates/base.html"} {
+			m[r] = &fstest.MapFile{Data: read(r)}
+		}
+		if old != "" {
+			s := string(m[rel].Data)
+			if strings.Count(s, old) != 1 {
+				t.Fatalf("want one %q in %s", old, rel)
+			}
+			m[rel] = &fstest.MapFile{Data: []byte(strings.Replace(s, old, repl, 1))}
+		}
+		return m
+	}
+	if err := checkTokenExpiry(real, fsWith("", "", "")); err != nil {
+		t.Fatalf("control: %v", err)
+	}
+	for name, fsys := range map[string]fs.FS{
+		"app.js listener changed":      fsWith("web/static/js/app.js", "{ method: 'POST' }", "{ method: 'PUT' }"),
+		"app.js comment changed":       fsWith("web/static/js/app.js", "attempt a silent refresh.", "attempt a refresh."),
+		"auth.go stops the redirect":   fsWith("internal/http/middleware/auth.go", `"HX-Redirect", "/login"`, `"X-Other", "/login"`),
+		"auth.go stops the trigger":    fsWith("internal/http/middleware/auth.go", `"HX-Trigger", "token-expired"`, `"HX-Trigger", "expired"`),
+		"a new hx-trigger element":     fsWith("web/templates/profile.html", `hx-trigger="load"`, `hx-trigger="load, retry"`),
+		"a second hx-trigger template": fsWith("web/templates/base.html", "<body", `<body hx-trigger="retry"`),
+	} {
+		if err := checkTokenExpiry(real, fsys); err == nil {
+			t.Errorf("%s: check passed, want failure", name)
+		}
+	}
+}
