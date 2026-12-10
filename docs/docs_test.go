@@ -434,8 +434,76 @@ type entry struct {
 	spans [][2]int
 }
 
-// collector gathers the entries a reader sees in a document. Headings, HTML
-// blocks and raw HTML (comments) contribute nothing.
+// htmlCommentRe matches one HTML comment; an unclosed one runs to the end.
+var htmlCommentRe = regexp.MustCompile(`(?s)<!--.*?(?:-->|$)`)
+
+// lineOf returns the 1-based line of byte offset off in src.
+func lineOf(src []byte, off int) int {
+	return 1 + strings.Count(string(src[:min(off, len(src))]), "\n")
+}
+
+// checkNoRawHTML fails every HTML block and inline raw HTML under top,
+// headings and table cells included, that is not only HTML comments. A
+// reader sees rendered HTML that the collector cannot read, so the doc may
+// hold comments only.
+func checkNoRawHTML(top []ast.Node, src []byte, bad func(string, ...any)) {
+	report := func(start int, raw string) {
+		bad("doc line %d holds raw HTML %q; docs/05 may hold HTML comments only, write the text as Markdown", lineOf(src, start), strings.TrimSpace(raw))
+	}
+	for _, n := range top {
+		_ = ast.Walk(n, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
+			if !entering {
+				return ast.WalkContinue, nil
+			}
+			switch t := n.(type) {
+			case *ast.HTMLBlock:
+				var b strings.Builder
+				start := -1
+				lines := t.Lines()
+				for i := 0; i < lines.Len(); i++ {
+					seg := lines.At(i)
+					if start < 0 {
+						start = seg.Start
+					}
+					b.Write(seg.Value(src))
+				}
+				if t.HasClosure() {
+					if start < 0 {
+						start = t.ClosureLine.Start
+					}
+					closure := t.ClosureLine
+					b.Write(closure.Value(src))
+				}
+				if start < 0 {
+					return ast.WalkContinue, nil
+				}
+				if rest := htmlCommentRe.ReplaceAllString(b.String(), ""); strings.TrimSpace(rest) != "" {
+					report(start, b.String())
+				}
+			case *ast.RawHTML:
+				segs := t.Segments
+				if segs.Len() == 0 {
+					return ast.WalkContinue, nil
+				}
+				var b strings.Builder
+				for i := 0; i < segs.Len(); i++ {
+					seg := segs.At(i)
+					b.Write(seg.Value(src))
+				}
+				raw := b.String()
+				if !strings.HasPrefix(raw, "<!--") || !strings.HasSuffix(raw, "-->") {
+					report(segs.At(0).Start, raw)
+				}
+			}
+			return ast.WalkContinue, nil
+		})
+	}
+}
+
+// collector gathers the entries a reader sees in a document. Headings
+// contribute nothing; HTML blocks and raw HTML contribute nothing either,
+// and checkNoRawHTML fails any that is not only comments, so only comments
+// reach the collector.
 type collector struct {
 	src []byte
 	out []entry
@@ -875,6 +943,7 @@ func checkInfraCode(doc, dockerfile, makefile string, checklist []checklistItem)
 
 	p := parse(doc)
 	top := blocks(p)
+	checkNoRawHTML(top, p.src, bad)
 	entries := visibleEntries(top, p.src)
 
 	makeImages := map[string]bool{}
@@ -1265,7 +1334,7 @@ func TestInfraMatchesCode(t *testing.T) {
 	alsoGood := map[string]infraInput{
 		"stale values only in an html comment": doc("## Makefile\n", "<!--\n"+stale+"\n| ^make deploy^ | ^x^ |\n-->\n\n## Makefile\n"),
 		"stale values only in a heading":       doc("## Makefile\n", "### "+stale+"\n\n## Makefile\n"),
-		"stale values in an inline comment":    doc("The container runs", "<!-- "+stale+" --> The container runs"),
+		"stale values in an inline comment":    doc("The container runs", "The <!-- "+stale+" --> container runs"),
 		"a target row only in a comment before the table": doc("| Target | Command / Behavior |",
 			"<!-- | ^make deploy^ | ^x^ | -->\n\n| Target | Command / Behavior |"),
 		"make and bash spans adjacent":           doc("^make^. No ^bash^ scripts.", "^make^ ^bash^ scripts."),
@@ -1331,7 +1400,7 @@ func TestInfraMatchesCode(t *testing.T) {
 		"runtime binary path moved":           doc("binary at /app/demo", "binary at /app/bin/demo"),
 		"runtime binary path in prose":        doc("The container runs", "The binary is /app/bin/demo. The container runs"),
 		"runtime binary path in span":         doc("The container runs", "The binary is ^/app/other^. The container runs"),
-		"runtime binary path only in comment": {swap(swap(goodInfraDoc, "  binary at /app/demo\n", ""), "The container runs", "<!-- binary at /app/demo --> The container runs"), goodDockerfile, goodMakefile, nil},
+		"runtime binary path only in comment": {swap(swap(goodInfraDoc, "  binary at /app/demo\n", ""), "The container runs", "The <!-- binary at /app/demo --> container runs"), goodDockerfile, goodMakefile, nil},
 		"runtime binary path not stated":      doc("  binary at /app/demo\n", ""),
 		"runtime WORKDIR stale":               doc("  WORKDIR /app\n", "  WORKDIR /srv\n"),
 		"code runtime WORKDIR changed":        docker("WORKDIR /app\n", "WORKDIR /srv\n"),
