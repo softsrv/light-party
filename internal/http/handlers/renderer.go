@@ -25,6 +25,19 @@ func NewTemplateRenderer(base *template.Template, fsys fs.FS, pageDir string) *T
 	return &TemplateRenderer{base: base, fsys: fsys, pageDir: pageDir}
 }
 
+// LoadTemplateRenderer loads the shared layout and partials used by the app.
+// A missing or invalid base is fatal; a partial error is reported separately
+// so startup can retain its existing warning behavior.
+func LoadTemplateRenderer(fsys fs.FS) (renderer *TemplateRenderer, baseErr, partialErr error) {
+	const pageDir = "templates"
+	base, err := template.ParseFS(fsys, pageDir+"/base.html")
+	if err != nil {
+		return nil, err, nil
+	}
+	_, partialErr = base.ParseFS(fsys, pageDir+"/partials/*.html")
+	return NewTemplateRenderer(base, fsys, pageDir), nil, partialErr
+}
+
 // Page clones the base template, parses the given page file into the clone, and
 // executes "base.html" so that the page's {{define "content"}} overrides the block.
 // pagePath is relative to pageDir (e.g. "auth/login.html").

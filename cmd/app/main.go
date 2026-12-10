@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"html/template"
 	"log/slog"
 	"net/http"
 	"os"
@@ -90,20 +89,14 @@ func main() {
 	designSvc := app.NewDesignService(queries)
 
 	// ── Templates ─────────────────────────────────────────────────────────────
-	// Build a base template containing only the layout and shared partials.
-	// Page templates are NOT loaded here — the TemplateRenderer clones this
-	// base and parses the page-specific file per-request, preventing the
-	// {{define "content"}} global-overwrite gotcha in Go's template engine.
-	baseTmpl, err := template.ParseFS(web.FS, "templates/base.html")
-	if err != nil {
-		slog.Error("parse base template", "error", err)
+	renderer, baseErr, partialErr := handlers.LoadTemplateRenderer(web.FS)
+	if baseErr != nil {
+		slog.Error("parse base template", "error", baseErr)
 		os.Exit(1)
 	}
-	if _, parseErr := baseTmpl.ParseFS(web.FS, "templates/partials/*.html"); parseErr != nil {
-		slog.Warn("parse partial templates", "error", parseErr)
+	if partialErr != nil {
+		slog.Warn("parse partial templates", "error", partialErr)
 	}
-
-	renderer := handlers.NewTemplateRenderer(baseTmpl, web.FS, "templates")
 
 	// ── Background context (token cleanup + rate-limiter sweepers) ────────────
 	// cleanupCtx is cancelled after the HTTP server drains, giving background

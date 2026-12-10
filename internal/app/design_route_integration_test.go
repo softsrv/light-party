@@ -3,7 +3,6 @@
 package app_test
 
 import (
-	"html/template"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -49,16 +48,15 @@ func newDesignRouteEnv(t *testing.T) designRouteEnv {
 
 func (e designRouteEnv) router(t *testing.T) http.Handler {
 	t.Helper()
-	// Like main, parse the shared layout and partials; the renderer loads pages per request.
-	base, err := template.ParseFS(web.FS, "templates/base.html", "templates/partials/*.html")
-	if err != nil {
-		t.Fatal(err)
+	renderer, baseErr, partialErr := handlers.LoadTemplateRenderer(web.FS)
+	if baseErr != nil || partialErr != nil {
+		t.Fatalf("load production templates: base=%v partials=%v", baseErr, partialErr)
 	}
 	return internalhttp.NewRouter(t.Context(), internalhttp.RouterConfig{
 		Queries: e.queries, Pool: e.pool,
 		PhotoSvc:  app.NewPhotoService(e.queries, e.blobs, app.PhotoServiceConfig{MaxBytes: 5 << 20, MaxPerUser: 10}),
 		DesignSvc: app.NewDesignService(e.queries),
-		Renderer:  handlers.NewTemplateRenderer(base, web.FS, "templates"),
+		Renderer:  renderer,
 		JWTSecret: designTestJWTSecret,
 	})
 }
