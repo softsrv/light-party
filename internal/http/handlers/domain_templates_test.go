@@ -40,7 +40,29 @@ func TestDomainModelTemplates(t *testing.T) {
 	})
 	t.Run("dashboard", func(t *testing.T) {
 		output := renderPage(t, renderer, "dashboard.html", map[string]any{"User": user, "MaxMB": int64(10), "Photos": []app.Photo{}})
-		assertContains(t, output, "member@example.com", "No photos yet. Upload one to get started.")
+		main := shellElement(t, output, "main")
+		assertContains(t, shellElement(t, main, "h1"), `>Welcome back</h1>`)
+		assertContains(t, main, `>member@example.com</p>`)
+		photos := shellElement(t, main, "section")
+		assertContains(t, shellElement(t, photos, "h2"), `>Your house photos</h2>`)
+		assertContains(t, photos, "JPEG, PNG, or WebP up to 10 MB.", "No photos yet. Upload one to get started.")
+		form := shellElement(t, photos, "form")
+		assertBrowseAttrs(t, form, "form", map[string]string{
+			"action": "/photos", "method": "post", "enctype": "multipart/form-data", "data-reset-on-success": "",
+			"hx-post": "/photos", "hx-encoding": "multipart/form-data", "hx-target": "#photo-gallery", "hx-swap": "outerHTML",
+		})
+		assertBrowseAttrs(t, form, "input", map[string]string{
+			"id": "house-photo", "name": "photo", "type": "file", "accept": "image/jpeg,image/png,image/webp", "required": "",
+		})
+		label := shellElement(t, form, "label")
+		assertBrowseAttrs(t, label, "label", map[string]string{"for": "house-photo"})
+		assertContains(t, label, `>House photo</label>`)
+		button := shellElement(t, form, "button")
+		assertBrowseAttrs(t, button, "button", map[string]string{"type": "submit"})
+		assertContains(t, button, "htmx-indicator", "Upload")
+		if strings.Index(photos, form) >= strings.Index(photos, `id="photo-gallery"`) {
+			t.Error("upload form should precede the gallery")
+		}
 	})
 	t.Run("populated and empty session list", func(t *testing.T) {
 		ip := netip.MustParseAddr("192.0.2.4")
@@ -87,7 +109,7 @@ func TestSharedShell(t *testing.T) {
 		output := renderPage(t, renderer, "dashboard.html", map[string]any{
 			"User": app.User{Email: "member@example.com"}, "MaxMB": int64(10),
 		})
-		nav := assertSharedShell(t, output, "Dashboard", "max-w-3xl", "member@example.com")
+		nav := assertSharedShell(t, output, "Dashboard", "max-w-5xl", "member@example.com")
 		for _, link := range []struct{ path, label string }{{"/dashboard", "Dashboard"}, {"/catalog", "Catalog"}} {
 			if !regexp.MustCompile(`<a\s[^>]*\bhref="` + link.path + `"[^>]*>` + link.label + `</a>`).MatchString(nav) {
 				t.Errorf("missing %s navigation link to %s", link.label, link.path)
@@ -385,6 +407,32 @@ func shellElement(t *testing.T, output, tag string) string {
 	}
 	t.Fatalf("no complete <%s> element in %s", tag, output)
 	return ""
+}
+
+// browseAttrs reads the first opening tag of this kind in a scoped template fragment.
+// The templates use double-quoted values and bare boolean attributes.
+func browseAttrs(t *testing.T, fragment, tag string) map[string]string {
+	t.Helper()
+	open := regexp.MustCompile(`<` + tag + `(?:\s[^>]*|/?)>`).FindString(fragment)
+	if open == "" {
+		t.Fatalf("no <%s> tag in %s", tag, fragment)
+	}
+	attrs := make(map[string]string)
+	pattern := regexp.MustCompile(`\s+([\w-]+)(?:="([^"]*)")?`)
+	for _, match := range pattern.FindAllStringSubmatch(open, -1) {
+		attrs[match[1]] = match[2]
+	}
+	return attrs
+}
+
+func assertBrowseAttrs(t *testing.T, fragment, tag string, want map[string]string) {
+	t.Helper()
+	attrs := browseAttrs(t, fragment, tag)
+	for name, value := range want {
+		if got, ok := attrs[name]; !ok || got != value {
+			t.Errorf("<%s> %s = %q (present: %v), want %q", tag, name, got, ok, value)
+		}
+	}
 }
 
 func renderPage(t *testing.T, renderer *handlers.TemplateRenderer, page string, data any) string {

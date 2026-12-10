@@ -1,39 +1,40 @@
 {{define "title"}}Dashboard{{end}}
 
-{{define "width"}}max-w-3xl{{end}}
+{{define "width"}}max-w-5xl{{end}}
 
 {{define "content"}}
-<div class="space-y-6">
-  <div class="card bg-base-100 shadow-xl">
-    <div class="card-body">
-      <h2 class="card-title">Welcome back</h2>
-      <p class="text-base-content/70">{{.User.Email}}</p>
-    </div>
-  </div>
+<div class="space-y-8">
+  <header>
+    <h1 class="text-3xl font-bold tracking-tight">Welcome back</h1>
+    <p class="mt-2 wrap-break-word text-base-content/70">{{.User.Email}}</p>
+  </header>
 
-  <div class="card bg-base-100 shadow-xl">
-    <div class="card-body space-y-4">
-      <div>
-        <h2 class="card-title">Your house photos</h2>
-        <p class="text-sm text-base-content/70">
-          Upload a photo of the outside of your house to plan your holiday lights. JPEG, PNG, or WebP up to {{.MaxMB}} MB.
-        </p>
+  <section aria-labelledby="house-photos-heading" class="space-y-4">
+    <div>
+      <h2 id="house-photos-heading" class="text-xl font-semibold">Your house photos</h2>
+      <p id="photo-upload-help" class="mt-1 text-sm text-base-content/70">
+        Upload a photo of the outside of your house to plan your holiday lights. JPEG, PNG, or WebP up to {{.MaxMB}} MB.
+      </p>
+    </div>
+
+    <form data-reset-on-success action="/photos" method="post" enctype="multipart/form-data"
+          hx-post="/photos" hx-encoding="multipart/form-data"
+          hx-target="#photo-gallery" hx-swap="outerHTML"
+          class="rounded-box border border-dashed border-base-300 bg-base-100 p-4 sm:p-6">
+      <div class="fieldset w-full">
+        <label for="house-photo" class="label text-base-content">House photo</label>
+        <div class="flex flex-col gap-3 sm:flex-row">
+          <input id="house-photo" type="file" name="photo" accept="image/jpeg,image/png,image/webp" required
+                 aria-describedby="photo-upload-help" class="file-input file-input-bordered w-full min-w-0 sm:flex-1" />
+          <button type="submit" class="btn btn-primary">
+            <span class="loading loading-spinner loading-sm htmx-indicator" aria-hidden="true"></span>
+            Upload
+          </button>
+        </div>
       </div>
+    </form>
 
-      <form data-reset-on-success action="/photos" method="post" enctype="multipart/form-data"
-            hx-post="/photos" hx-encoding="multipart/form-data"
-            hx-target="#photo-gallery" hx-swap="outerHTML"
-            class="flex flex-col gap-3 sm:flex-row sm:items-center">
-        <input type="file" name="photo" accept="image/jpeg,image/png,image/webp" required
-               class="file-input file-input-bordered w-full sm:flex-1" />
-        <button type="submit" class="btn btn-primary">
-          <span class="loading loading-spinner loading-sm htmx-indicator"></span>
-          Upload
-        </button>
-      </form>
-
-      {{template "partials/photo-gallery.html" .}}
-    </div>
-  </div>
+    {{template "partials/photo-gallery.html" .}}
+  </section>
 </div>
 {{end}}
