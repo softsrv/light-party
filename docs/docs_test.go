@@ -4021,3 +4021,61 @@ func TestTemplates(t *testing.T) {
 		t.Error("new template without a doc line: check passed, want failure")
 	}
 }
+
+// TestDocsMatchCodeBadFixtures is claim 3.10: each new check rejects a doc
+// that holds its facts only where a reader does not see them as content: in
+// an HTML comment, a heading, an empty list item, a second (wrong) section,
+// or an inline comment inside a table row.
+func TestDocsMatchCodeBadFixtures(t *testing.T) {
+	t.Parallel()
+
+	root := os.DirFS("..")
+	real := readRepo(t, "docs/04-http-layer.md")
+	type check struct {
+		name  string
+		level int
+		head  string // heading text as written in the doc
+		run   func(doc string) error
+	}
+	checks := []check{
+		{"routes", 2, "Router Layout (`internal/http/router.go`)", func(d string) error { return checkRoutes(d, root) }},
+		{"handler rows", 2, "Handler Responsibilities (`internal/http/handlers/`)", func(d string) error { return checkHandlerRows(d, root) }},
+		{"error row", 3, "Error Responses", checkErrorRow},
+		{"token expiry", 3, "Token Expiry Handling (Client-Side)", func(d string) error { return checkTokenExpiry(d, root) }},
+		{"service methods", 2, "Service Layer (`internal/app/`)", func(d string) error { return checkServiceMethods(d, root) }},
+		{"templates", 2, "Template Organization (`web/templates/`)", func(d string) error { return checkTemplates(d, root) }},
+		{"upload section", 2, "Photo upload", func(d string) error { return checkUploadSection(d, root) }},
+	}
+	for _, c := range checks {
+		prefix := strings.Repeat("#", c.level) + " " + c.head + "\n"
+		i := strings.Index(real, prefix)
+		if i < 0 {
+			t.Fatalf("%s: heading %q not found", c.name, prefix)
+		}
+		rest := real[i+len(prefix):]
+		// The section runs to the next heading of the same or a higher level.
+		end := len(rest)
+		for _, m := range regexp.MustCompile(`(?m)^#{1,`+strconv.Itoa(c.level)+`} `).FindAllStringIndex(rest, -1) {
+			end = m[0]
+			break
+		}
+		content := rest[:end]
+		before, after := real[:i], rest[end:]
+		if err := c.run(real); err != nil {
+			t.Fatalf("%s: control: %v", c.name, err)
+		}
+		for name, doc := range map[string]string{
+			"all content in an HTML comment":   before + prefix + "<!--\n" + strings.ReplaceAll(content, "-->", "") + "-->\n" + after,
+			"content in a block quote":         before + prefix + "> " + strings.ReplaceAll(strings.TrimRight(content, "\n"), "\n", "\n> ") + "\n" + after,
+			"content in an empty list item":    before + prefix + "-\n" + after,
+			"section emptied":                  before + prefix + "\nText.\n\n" + after,
+			"content under the wrong heading":  before + strings.Repeat("#", c.level) + " Elsewhere\n" + content + after,
+			"content moved to a later section": before + prefix + "\nText.\n\n" + after + "\n" + strings.Repeat("#", c.level) + " Extra\n\n" + content,
+			"duplicate heading":                real + "\n" + prefix + "\nText.\n",
+		} {
+			if err := c.run(doc); err == nil {
+				t.Errorf("%s / %s: check passed, want failure", c.name, name)
+			}
+		}
+	}
+}
