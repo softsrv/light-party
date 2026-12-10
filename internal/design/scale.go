@@ -12,6 +12,11 @@ import (
 const (
 	Feet   = "ft"
 	Metres = "m"
+
+	MinReferenceLength = 0.000001
+	MaxReferenceLength = 1_000_000_000
+	MaxPhotoDimension  = 1_000_000
+	metresPerFoot      = 0.3048
 )
 
 var (
@@ -43,25 +48,32 @@ type Measurement struct {
 	Strands int64   `json:"strands"`
 }
 
-// ValidateReference accepts nil as unset. A supplied reference must have
-// positive dimensions, a positive real length and a nonzero span on the photo.
+// ValidateReference accepts nil as unset and otherwise checks the scalar
+// bounds and that the drawn line spans at least one natural photo pixel.
 func ValidateReference(ref *Reference) error {
+	_, err := referencePixels(ref)
+	return err
+}
+
+func referencePixels(ref *Reference) (float64, error) {
 	if ref == nil {
-		return nil
+		return 0, nil
 	}
 	switch {
 	case ref.Unit != Feet && ref.Unit != Metres:
-		return fmt.Errorf("%w: choose feet or metres", ErrInvalidReference)
-	case !(ref.Length > 0) || math.IsInf(ref.Length, 0):
-		return fmt.Errorf("%w: enter a positive finite length", ErrInvalidReference)
-	case ref.PhotoW <= 0 || ref.PhotoH <= 0:
-		return fmt.Errorf("%w: photo dimensions must be positive", ErrInvalidReference)
+		return 0, fmt.Errorf("%w: choose feet or metres", ErrInvalidReference)
+	case !(ref.Length >= MinReferenceLength && ref.Length <= MaxReferenceLength):
+		return 0, fmt.Errorf("%w: enter a length between %f and %d", ErrInvalidReference, MinReferenceLength, MaxReferenceLength)
+	case ref.PhotoW < 1 || ref.PhotoW > MaxPhotoDimension || ref.PhotoH < 1 || ref.PhotoH > MaxPhotoDimension:
+		return 0, fmt.Errorf("%w: photo width and height must each be between 1 and %d pixels", ErrInvalidReference, MaxPhotoDimension)
 	case !ref.Segment.valid():
-		return fmt.Errorf("%w: endpoints must be on the photo", ErrInvalidReference)
-	case ref.X1 == ref.X2 && ref.Y1 == ref.Y2:
-		return fmt.Errorf("%w: draw a line with two different endpoints", ErrInvalidReference)
+		return 0, fmt.Errorf("%w: endpoints must be on the photo", ErrInvalidReference)
 	}
-	return nil
+	pixels := ref.Segment.pixels(ref.PhotoW, ref.PhotoH)
+	if pixels < 1 {
+		return 0, fmt.Errorf("%w: draw a line at least one photo pixel long", ErrInvalidReference)
+	}
+	return pixels, nil
 }
 
 func (s Segment) valid() bool {
@@ -80,27 +92,41 @@ func MeasureRun(ref *Reference, run Segment, light catalog.Light) (*Measurement,
 	if ref == nil {
 		return nil, nil
 	}
-	if err := ValidateReference(ref); err != nil {
+	refPixels, err := referencePixels(ref)
+	if err != nil {
 		return nil, err
 	}
 	if !run.valid() || light.LengthFt <= 0 {
 		return nil, ErrInvalidRun
 	}
-	return measure(ref, run, light.LengthFt)
-}
-
-func measure(ref *Reference, run Segment, strandFeet int) (*Measurement, error) {
-	if run.X1 == run.X2 && run.Y1 == run.Y2 {
+	runPixels := run.pixels(ref.PhotoW, ref.PhotoH)
+	if runPixels == 0 {
 		return &Measurement{Unit: ref.Unit}, nil
 	}
-	strandLength := float64(strandFeet)
+	length := (runPixels / refPixels) * ref.Length
+	if runPixels/refPixels < 0x1p-1022 {
+		// Avoid rounding the pixel ratio to subnormal precision before
+		// multiplying by the real length. The final length may still underflow.
+		length = runPixels * (ref.Length / refPixels)
+	}
+	strandLength := float64(light.LengthFt)
 	if ref.Unit == Metres {
-		strandLength *= 0.3048
+		strandLength *= metresPerFoot
 	}
-	length := (run.pixels(ref.PhotoW, ref.PhotoH) / ref.Segment.pixels(ref.PhotoW, ref.PhotoH)) * ref.Length
-	count := math.Ceil(length / strandLength)
-	if !(length > 0) || math.IsInf(length, 0) || count >= 0x1p63 {
-		return nil, ErrInvalidRun
+	// Even a diagonal across the largest photo with the maximum reference
+	// length per pixel needs fewer than 2^53 one-foot strands (in either unit).
+	return &Measurement{Length: length, Unit: ref.Unit, Strands: wholeStrands(length / strandLength)}, nil
+}
+
+// wholeStrands counts a positive run, whose floating-point ratio may have
+// underflowed. Snap only near positive integers, not near zero.
+func wholeStrands(ratio float64) int64 {
+	nearest := math.Round(ratio)
+	if nearest > 0 {
+		ulp := math.Nextafter(nearest, math.Inf(1)) - nearest
+		if math.Abs(ratio-nearest) <= min(4*ulp, 0.125) {
+			ratio = nearest
+		}
 	}
-	return &Measurement{Length: length, Unit: ref.Unit, Strands: int64(count)}, nil
+	return max(1, int64(math.Ceil(ratio)))
 }
