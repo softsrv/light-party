@@ -1,10 +1,19 @@
 package docs_test
 
 import (
+	"errors"
 	"fmt"
+	"go/parser"
+	"go/token"
+	"io/fs"
 	"os"
+	"path"
+	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"testing"
+	"testing/fstest"
 	"unicode"
 
 	"github.com/yuin/goldmark"
@@ -389,5 +398,562 @@ func TestScopeDocs(t *testing.T) {
 				t.Errorf("%s: %v", c.file, err)
 			}
 		})
+	}
+}
+
+// treeConnectorWidth is the width of "├── " and "└── ", and of each indent
+// step ("│   " or "    ") in the Directory Structure tree.
+const treeConnectorWidth = 4
+
+// treeEntry is one path the Directory Structure tree lists.
+type treeEntry struct {
+	path string
+	dir  bool
+}
+
+// parseTree turns the lines of one box-drawing tree into the full repo path
+// of every entry. A line's depth is its prefix width divided by 4, so a file
+// is listed under the directory lines above it, never by basename alone. The
+// root line "." and the "..." placeholder list nothing. A line that is not a
+// tree line, a prefix that is not whole 4-wide steps and a line that skips a
+// level are errors.
+func parseTree(lines []string) ([]treeEntry, error) {
+	var stack []string
+	var out []treeEntry
+	for _, line := range lines {
+		line = strings.TrimRight(line, "\r\n")
+		if strings.TrimSpace(line) == "." || strings.Trim(line, "│ \t") == "" {
+			continue
+		}
+		runes := []rune(line)
+		i := strings.IndexFunc(line, func(r rune) bool { return r == '├' || r == '└' })
+		if i < 0 {
+			return nil, fmt.Errorf("tree line %q has no connector", line)
+		}
+		i = len([]rune(line[:i]))
+		if len(runes) < i+treeConnectorWidth || string(runes[i+1:i+treeConnectorWidth]) != "── " {
+			return nil, fmt.Errorf("tree line %q has a malformed connector", line)
+		}
+		prefix := string(runes[:i])
+		if i%treeConnectorWidth != 0 || strings.Trim(prefix, "│ ") != "" {
+			return nil, fmt.Errorf("tree line %q is misaligned", line)
+		}
+		fields := strings.Fields(string(runes[i+treeConnectorWidth:]))
+		if len(fields) == 0 {
+			return nil, fmt.Errorf("tree line %q names nothing", line)
+		}
+		depth := i / treeConnectorWidth
+		if depth > len(stack) {
+			return nil, fmt.Errorf("tree line %q skips a level", line)
+		}
+		stack = stack[:depth]
+		name := fields[0]
+		if name == "..." {
+			continue
+		}
+		isDir := strings.HasSuffix(name, "/")
+		name = strings.TrimSuffix(name, "/")
+		parts := append(append([]string{}, stack...), name)
+		out = append(out, treeEntry{path: strings.Join(parts, "/"), dir: isDir})
+		if isDir {
+			stack = append(stack, name)
+		}
+	}
+	return out, nil
+}
+
+// walkFiles calls fn with the path of every regular file under dir. A dir
+// that does not exist holds no files.
+func walkFiles(fsys fs.FS, dir string, fn func(p string)) error {
+	return fs.WalkDir(fsys, dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if !d.IsDir() {
+			fn(p)
+		}
+		return nil
+	})
+}
+
+// requiredTreeFiles lists every file the Directory Structure tree must name:
+// the non-test .go files under cmd/ and internal/, every file under
+// web/templates and db/queries, web/embed.go, and the root Dockerfile* and
+// compose* files.
+func requiredTreeFiles(fsys fs.FS) ([]string, error) {
+	req := []string{"web/embed.go"}
+	for _, dir := range []string{"cmd", "internal"} {
+		err := walkFiles(fsys, dir, func(p string) {
+			if strings.HasSuffix(p, ".go") && !strings.HasSuffix(p, "_test.go") {
+				req = append(req, p)
+			}
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	for _, dir := range []string{"web/templates", "db/queries"} {
+		if err := walkFiles(fsys, dir, func(p string) { req = append(req, p) }); err != nil {
+			return nil, err
+		}
+	}
+	root, err := fs.ReadDir(fsys, ".")
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range root {
+		if !e.IsDir() && (strings.HasPrefix(e.Name(), "Dockerfile") || strings.HasPrefix(e.Name(), "compose")) {
+			req = append(req, e.Name())
+		}
+	}
+	sort.Strings(req)
+	return req, nil
+}
+
+// checkDirectoryTree reads the fenced trees directly under
+// "## Directory Structure" in the rendered doc, and requires that every path
+// they list exists in fsys (a directory where it ends in "/") and that every
+// file requiredTreeFiles names is listed at its full path.
+func checkDirectoryTree(doc string, fsys fs.FS) error {
+	p := parse(doc)
+	body, found := section(blocks(p), p.src, 2, "Directory Structure")
+	if !found {
+		return fmt.Errorf("missing heading %q", "## Directory Structure")
+	}
+	listed := map[string]bool{}
+	for _, n := range body {
+		f, ok := n.(*ast.FencedCodeBlock)
+		if !ok {
+			continue
+		}
+		var lines []string
+		for i := 0; i < f.Lines().Len(); i++ {
+			seg := f.Lines().At(i)
+			lines = append(lines, string(seg.Value(p.src)))
+		}
+		entries, err := parseTree(lines)
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			info, err := fs.Stat(fsys, e.path)
+			if err != nil {
+				return fmt.Errorf("tree lists %q, which does not exist: %w", e.path, err)
+			}
+			if info.IsDir() != e.dir {
+				return fmt.Errorf("tree lists %q as a directory=%v, on disk directory=%v", e.path, e.dir, info.IsDir())
+			}
+			listed[e.path] = true
+		}
+	}
+	if len(listed) == 0 {
+		return fmt.Errorf("## Directory Structure holds no tree")
+	}
+	req, err := requiredTreeFiles(fsys)
+	if err != nil {
+		return err
+	}
+	var missing []string
+	for _, f := range req {
+		if !listed[f] {
+			missing = append(missing, f)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("tree does not list: %s", strings.Join(missing, ", "))
+	}
+	return nil
+}
+
+const treeHeading = "# O\n\n## Directory Structure\n\n"
+
+func treeDoc(tree string) string { return treeHeading + "```\n" + tree + "```\n" }
+
+const goodTree = `.
+├── cmd/
+│   └── app/
+│       └── main.go    # bootstrap
+├── internal/
+│   └── app/
+│       └── svc.go
+├── web/
+│   ├── embed.go
+│   └── templates/
+│       ├── a.html
+│       └── auth/
+│           └── b.html
+├── db/
+│   ├── migrations/
+│   │   └── ...
+│   └── queries/
+│       └── q.sql
+├── Dockerfile
+└── compose.dev.yaml
+`
+
+func treeFS() fs.FS {
+	files := []string{
+		"cmd/app/main.go", "cmd/app/main_test.go", "internal/app/svc.go", "internal/app/svc_test.go",
+		"web/embed.go", "web/templates/a.html", "web/templates/auth/b.html", "db/queries/q.sql",
+		"db/migrations/000001_x.up.sql", "Dockerfile", "compose.dev.yaml", "README.md",
+	}
+	m := fstest.MapFS{}
+	for _, f := range files {
+		m[f] = &fstest.MapFile{Data: []byte("x")}
+	}
+	return m
+}
+
+// TestDirectoryTree runs the tree check over fixtures that must fail and
+// over the real docs/01 against the real repo, which must pass.
+func TestDirectoryTree(t *testing.T) {
+	t.Parallel()
+
+	sub := func(old, repl string) string {
+		if !strings.Contains(goodTree, old) {
+			t.Fatalf("fixture text %q not in goodTree", old)
+		}
+		return treeDoc(strings.Replace(goodTree, old, repl, 1))
+	}
+	if err := checkDirectoryTree(treeDoc(goodTree), treeFS()); err != nil {
+		t.Errorf("good fixture rejected: %v", err)
+	}
+
+	bad := map[string]string{
+		"file not listed":               sub("│       ├── a.html\n", ""),
+		"template under dir not listed": sub("│           └── b.html\n", ""),
+		"root compose not listed":       sub("└── compose.dev.yaml\n", "└── README.md\n"),
+		"queries file not listed":       sub("│       └── q.sql\n", ""),
+		"embed.go not listed":           sub("│   ├── embed.go\n", ""),
+		"nonexistent file listed":       sub("│       └── svc.go\n", "│       ├── svc.go\n│       └── queries.sql.go\n"),
+		"file under wrong directory":    sub("│       └── main.go    # bootstrap\n", "│       └── main.go\n│   └── svc.go\n"),
+		"basename in wrong parent":      sub("│       └── svc.go\n", "│       └── main.go\n"),
+		"directory listed as file":      sub("├── internal/\n", "├── internal\n"),
+		"file listed as directory":      sub("├── Dockerfile\n", "├── Dockerfile/\n"),
+		"level skipped":                 sub("│       └── svc.go\n", "│           └── svc.go\n"),
+		"misaligned prefix":             sub("│       └── svc.go\n", "│      └── svc.go\n"),
+		"not a tree line":               sub("│       └── svc.go\n", "svc.go\n"),
+		"connector without name":        sub("│       └── svc.go\n", "│       └── \n"),
+		"tree only in a comment":        treeHeading + "<!--\n```\n" + goodTree + "```\n-->\n",
+		"tree in other section":         "# O\n\n## Other\n\n```\n" + goodTree + "```\n\n## Directory Structure\n\nSee above.\n",
+		"empty fence":                   treeDoc(""),
+		"fence of blank lines":          treeDoc("\n\n"),
+		"only a root line":              treeDoc(".\n"),
+		"tree only under a heading":     treeHeading + "### cmd/\n\n### internal/\n",
+		"empty list item":               treeHeading + "-\n",
+		"tree in indented block":        treeHeading + "    .\n    └── cmd/\n",
+		"tree in html tag block":        treeHeading + "<pre>\n" + goodTree + "</pre>\n",
+		"no heading":                    "# O\n\n```\n" + goodTree + "```\n",
+		"heading in comment":            "# O\n\n<!--\n## Directory Structure\n-->\n```\n" + goodTree + "```\n",
+	}
+	for name, doc := range bad {
+		if err := checkDirectoryTree(doc, treeFS()); err == nil {
+			t.Errorf("%s: check passed, want failure", name)
+		}
+	}
+
+	real, err := os.ReadFile("01-system-overview.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkDirectoryTree(string(real), os.DirFS("..")); err != nil {
+		t.Errorf("01-system-overview.md: %v", err)
+	}
+}
+
+// moduleOf reads the module path from go.mod in fsys.
+func moduleOf(fsys fs.FS) (string, error) {
+	b, err := fs.ReadFile(fsys, "go.mod")
+	if err != nil {
+		return "", err
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if f := strings.Fields(line); len(f) == 2 && f[0] == "module" {
+			return f[1], nil
+		}
+	}
+	return "", errors.New("go.mod has no module line")
+}
+
+// dbImporters returns the directories among dirs whose non-test .go files
+// import <module>/internal/db. Imports are matched by their path, so an alias
+// or a blank or dot import still counts; only the import clauses are parsed.
+func dbImporters(fsys fs.FS, dirs []string) ([]string, error) {
+	mod, err := moduleOf(fsys)
+	if err != nil {
+		return nil, err
+	}
+	want := mod + "/internal/db"
+	var out []string
+	for _, dir := range dirs {
+		entries, err := fs.ReadDir(fsys, dir)
+		if err != nil {
+			return nil, err
+		}
+		fset := token.NewFileSet()
+	files:
+		for _, e := range entries {
+			name := e.Name()
+			if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+				continue
+			}
+			src, err := fs.ReadFile(fsys, path.Join(dir, name))
+			if err != nil {
+				return nil, err
+			}
+			f, err := parser.ParseFile(fset, name, src, parser.ImportsOnly)
+			if err != nil {
+				return nil, err
+			}
+			for _, imp := range f.Imports {
+				if p, err := strconv.Unquote(imp.Path.Value); err == nil && p == want {
+					out = append(out, dir)
+					break files
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+// httpDirs are the packages whose imports of internal/db the Module
+// Boundaries section must account for.
+var httpDirs = []string{"internal/http/handlers", "internal/http/middleware"}
+
+// boundaryUnit is one list item (without its nested lists) or one paragraph
+// outside any list: the span of prose a reader takes as one statement.
+type boundaryUnit struct {
+	text  string
+	spans []string
+}
+
+func unitOf(n ast.Node, src []byte) boundaryUnit {
+	var u boundaryUnit
+	var b strings.Builder
+	_ = ast.Walk(n, func(c ast.Node, entering bool) (ast.WalkStatus, error) {
+		if !entering {
+			return ast.WalkContinue, nil
+		}
+		switch t := c.(type) {
+		case *ast.List:
+			return ast.WalkSkipChildren, nil
+		case *ast.CodeSpan:
+			s := textOf(t, src)
+			u.spans = append(u.spans, s)
+			b.WriteString(s)
+			return ast.WalkSkipChildren, nil
+		case *ast.Text:
+			b.Write(t.Value(src))
+			if t.SoftLineBreak() || t.HardLineBreak() {
+				b.WriteByte(' ')
+			}
+		case *ast.String:
+			b.Write(t.Value)
+		}
+		return ast.WalkContinue, nil
+	})
+	u.text = b.String()
+	return u
+}
+
+func inListItem(n ast.Node) bool {
+	for p := n.Parent(); p != nil; p = p.Parent() {
+		if _, ok := p.(*ast.ListItem); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// boundaryUnits returns each list item and each paragraph outside a list
+// found in nodes. Raw HTML and comments are not units; headings are labels.
+func boundaryUnits(nodes []ast.Node, src []byte) []boundaryUnit {
+	var out []boundaryUnit
+	for _, n := range nodes {
+		_ = ast.Walk(n, func(c ast.Node, entering bool) (ast.WalkStatus, error) {
+			if !entering {
+				return ast.WalkContinue, nil
+			}
+			switch c.(type) {
+			case *ast.Heading:
+				return ast.WalkSkipChildren, nil
+			case *ast.ListItem:
+				out = append(out, unitOf(c, src))
+			case *ast.Paragraph:
+				if !inListItem(c) {
+					out = append(out, unitOf(c, src))
+				}
+			}
+			return ast.WalkContinue, nil
+		})
+	}
+	return out
+}
+
+var (
+	dbTypeSpan = regexp.MustCompile(`^db\.[A-Z][A-Za-z0-9]*$`)
+	typesStay  = regexp.MustCompile(`(?i)\btypes?\s+(stay|stays|remain|remains)(\s+only)?\s+in\s+internal/db`)
+)
+
+// checkModuleBoundaries requires, for each package in importers (the packages
+// that import internal/db), one unit of "## Module Boundaries" that names the
+// package path in a code span and holds a db.<Type> code span, and forbids
+// any unit that says database types stay in internal/db.
+func checkModuleBoundaries(doc string, importers []string) error {
+	if len(importers) == 0 {
+		return errors.New("no package importing internal/db was found: the import scan is broken")
+	}
+	p := parse(doc)
+	body, found := section(blocks(p), p.src, 2, "Module Boundaries")
+	if !found {
+		return fmt.Errorf("missing heading %q", "## Module Boundaries")
+	}
+	units := boundaryUnits(body, p.src)
+	if len(units) == 0 {
+		return errors.New("## Module Boundaries holds no list item or paragraph")
+	}
+	for _, u := range units {
+		if typesStay.MatchString(u.text) {
+			return fmt.Errorf("## Module Boundaries says database types stay in internal/db: %q", strings.TrimSpace(u.text))
+		}
+	}
+	for _, pkg := range importers {
+		if !unitsNamePackageWithDBType(units, pkg) {
+			return fmt.Errorf("## Module Boundaries has no item naming `%s` with a db.<Type> code span", pkg)
+		}
+	}
+	return nil
+}
+
+func unitsNamePackageWithDBType(units []boundaryUnit, pkg string) bool {
+	for _, u := range units {
+		var named, typed bool
+		for _, s := range u.spans {
+			if strings.TrimSuffix(strings.TrimSpace(s), "/") == pkg {
+				named = true
+			}
+			if dbTypeSpan.MatchString(strings.TrimSpace(s)) {
+				typed = true
+			}
+		}
+		if named && typed {
+			return true
+		}
+	}
+	return false
+}
+
+const goodBoundaries = "# O\n\n## Module Boundaries\n\n" +
+	"- **Handlers** are thin.\n" +
+	"- `internal/http/handlers` uses sqlc types directly: `db.User` and `db.Photo`.\n" +
+	"- `internal/http/middleware` uses sqlc types directly, as a `db.User`.\n\n" +
+	"## Next\n\nText.\n"
+
+var boundaryImporters = []string{"internal/http/handlers", "internal/http/middleware"}
+
+func TestModuleBoundaries(t *testing.T) {
+	t.Parallel()
+
+	sub := func(old, repl string) string {
+		if !strings.Contains(goodBoundaries, old) {
+			t.Fatalf("fixture text %q not in goodBoundaries", old)
+		}
+		return strings.Replace(goodBoundaries, old, repl, 1)
+	}
+	handlers := "- `internal/http/handlers` uses sqlc types directly: `db.User` and `db.Photo`.\n"
+	middleware := "- `internal/http/middleware` uses sqlc types directly, as a `db.User`.\n"
+
+	good := map[string]string{
+		"list items":                 goodBoundaries,
+		"paragraph":                  "# O\n\n## Module Boundaries\n\n`internal/http/handlers` and `internal/http/middleware` use sqlc types directly: `db.User`.\n",
+		"trailing slash and wrapped": sub(handlers, "- `internal/http/handlers/` uses sqlc\n  types directly: `db.Photo`.\n"),
+		"nested item holds both":     sub(middleware, "- Others:\n  - `internal/http/middleware` uses `db.User`.\n"),
+	}
+	for name, doc := range good {
+		if err := checkModuleBoundaries(doc, boundaryImporters); err != nil {
+			t.Errorf("%s: good fixture rejected: %v", name, err)
+		}
+	}
+
+	oldBullet := "- **Domain types** flow upward; database types stay in `internal/db/`.\n"
+	bad := map[string]string{
+		"old bullet kept next to correct ones":    sub(handlers, handlers+oldBullet),
+		"old bullet as paragraph":                 sub(handlers, handlers+"\n"+oldBullet[2:]+"\n"),
+		"old bullet worded sqlc types remain":     sub(handlers, handlers+"- sqlc types remain only in `internal/db`.\n"),
+		"old bullet wrapped across lines":         sub(handlers, handlers+"- Database types stay\n  in `internal/db/`.\n"),
+		"package in unrelated bullet":             sub(handlers, "- `internal/http/handlers` are thin.\n- Types are `db.User`.\n"),
+		"db type in a different bullet":           sub(middleware, "- `internal/http/middleware` uses sqlc types directly.\n- Other: `db.User`.\n"),
+		"package named without code span":         sub(handlers, "- internal/http/handlers uses sqlc types directly: `db.User`.\n"),
+		"db type without code span":               sub(handlers, "- `internal/http/handlers` uses db.User directly.\n"),
+		"db type not a type name":                 sub(handlers, "- `internal/http/handlers` uses `db.` and `db.user` and `mydb.User`.\n"),
+		"nested item holds the type, parent does": sub(middleware, "- `internal/http/middleware` uses:\n  - `db.User`\n"),
+		"item only in a comment":                  sub(handlers, "<!-- - `internal/http/handlers` uses `db.User`. -->\n"),
+		"item only in a fence":                    sub(handlers, "```\n- `internal/http/handlers` uses `db.User`.\n```\n"),
+		"item only under a heading":               sub(handlers, "### `internal/http/handlers` `db.User`\n"),
+		"item in another section":                 sub(handlers, "") + "\n## Other\n\n- `internal/http/handlers` uses `db.User`.\n",
+		"empty list item":                         sub(handlers, "-\n"),
+		"no section":                              "# O\n\n## Other\n\n" + handlers + middleware,
+		"empty section":                           "# O\n\n## Module Boundaries\n\n## Next\n\nText.\n",
+		"heading in comment":                      "# O\n\n<!--\n## Module Boundaries\n-->\n" + handlers + middleware,
+	}
+	for name, doc := range bad {
+		if err := checkModuleBoundaries(doc, boundaryImporters); err == nil {
+			t.Errorf("%s: check passed, want failure", name)
+		}
+	}
+	if err := checkModuleBoundaries(goodBoundaries, nil); err == nil {
+		t.Error("no importers: check passed, want failure")
+	}
+	if err := checkModuleBoundaries(goodBoundaries, append([]string{"internal/http/other"}, boundaryImporters...)); err == nil {
+		t.Error("extra importer not named: check passed, want failure")
+	}
+
+	real, err := os.ReadFile("01-system-overview.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	importers, err := dbImporters(os.DirFS(".."), httpDirs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkModuleBoundaries(string(real), importers); err != nil {
+		t.Errorf("01-system-overview.md: %v", err)
+	}
+}
+
+func TestDBImporters(t *testing.T) {
+	t.Parallel()
+
+	file := func(imports string) *fstest.MapFile {
+		return &fstest.MapFile{Data: []byte("package p\n\nimport (\n" + imports + ")\n\nvar _ = 1\n")}
+	}
+	fsys := fstest.MapFS{
+		"go.mod":        {Data: []byte("// c\nmodule example.com/m\n\ngo 1.27\n")},
+		"a/plain.go":    file("\t\"example.com/m/internal/db\"\n"),
+		"b/alias.go":    file("\tstore \"example.com/m/internal/db\"\n"),
+		"c/blank.go":    file("\t_ \"example.com/m/internal/db\"\n"),
+		"d/other.go":    file("\t\"example.com/m/internal/app\"\n\t\"example.com/m/internal/dbx\"\n"),
+		"e/testonly.go": file("\t\"fmt\"\n"),
+		"e/x_test.go":   file("\t\"example.com/m/internal/db\"\n"),
+		"f/comment.go":  {Data: []byte("package p\n\n// import \"example.com/m/internal/db\"\nvar s = \"example.com/m/internal/db\"\n")},
+		"g/sub/deep.go": file("\t\"example.com/m/internal/db\"\n"),
+		"g/shallow.go":  file("\t\"fmt\"\n"),
+		"h/foreign.go":  file("\t\"other.com/x/internal/db\"\n"),
+	}
+	got, err := dbImporters(fsys, []string{"a", "b", "c", "d", "e", "f", "g", "h"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"a", "b", "c"}; strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("dbImporters = %v, want %v", got, want)
+	}
+	if _, err := dbImporters(fsys, []string{"missing"}); err == nil {
+		t.Error("missing dir: want error")
+	}
+	if _, err := dbImporters(fstest.MapFS{}, []string{"a"}); err == nil {
+		t.Error("no go.mod: want error")
 	}
 }
