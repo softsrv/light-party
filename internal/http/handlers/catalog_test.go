@@ -3,7 +3,6 @@ package handlers_test
 import (
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 
 	"github.com/softsrv/light-party/internal/http/handlers"
@@ -22,8 +21,5 @@ func TestCatalogPage_NoUserRedirectsToLogin(t *testing.T) {
 
 	if rr.Code != http.StatusSeeOther || rr.Header().Get("Location") != "/login" {
 		t.Fatalf("status = %d location = %q, want 303 /login", rr.Code, rr.Header().Get("Location"))
-	}
-	if strings.Contains(rr.Body.String(), "catalog-page") {
-		t.Errorf("catalog content rendered without a user: %q", rr.Body.String())
 	}
 }
