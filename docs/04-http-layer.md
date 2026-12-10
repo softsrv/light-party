@@ -51,16 +51,16 @@ There is no global CSRF middleware — CSRF is mitigated by `SameSite=Lax` cooki
 Public routes (no auth middleware):
   GET  /                          → redirect to /login or /dashboard
   GET  /login                     → render login page
-  POST /auth/login                → process login (rate limited 5/15min per IP)
+  POST /auth/login [rate 5/15min per IP]                → process login
   GET  /register                  → render registration page
-  POST /auth/register             → process registration (rate limited 3/hour per IP)
+  POST /auth/register [rate 3/hour per IP]              → process registration
   GET  /forgot-password           → render forgot-password form
-  POST /auth/forgot-password      → request reset email (rate limited 10/hour per IP)
+  POST /auth/forgot-password [rate 10/hour per IP]      → request reset email
   GET  /reset-password            → render reset-password form (token in query param)
-  POST /auth/reset-password       → complete password reset (rate limited 5/hour per IP)
+  POST /auth/reset-password [rate 5/hour per IP]        → complete password reset
   GET  /verify-email              → render "check your email" / verification status page
   GET  /auth/verify-email         → consume verification link token; auto-login; redirect
-  POST /auth/refresh              → issue new access token, reuse refresh token (rate limited 10/minute per refresh token)
+  POST /auth/refresh [rate 10/minute per refresh token] → issue new access token, reuse refresh token
 
   GET  /health                    → liveness check (always 200)
   GET  /ready                     → readiness check (200 if DB reachable, else 503)
@@ -69,7 +69,7 @@ Public routes (no auth middleware):
 
 Authenticated routes (authMW: valid JWT, any email state):
   POST /auth/logout               → revoke refresh token; clear cookies; redirect /login
-  POST /auth/resend-verification  → email a fresh verification link (no router-level rate limit)
+  POST /auth/resend-verification  → email a fresh verification link
 
 Verified routes (verifiedMW: valid JWT plus RequireEmailVerified):
   GET  /auth/sessions             → list active sessions for current user
@@ -80,7 +80,7 @@ Verified routes (verifiedMW: valid JWT plus RequireEmailVerified):
   POST /profile/delete            → delete account and its photos; clear cookies; HX-Redirect /login
 
   GET  /dashboard                 → photo dashboard: upload form and the user's photo gallery
-  POST /photos                    → upload one photo; the limiter runs before authMW, see Photo upload (rate limited 30/hour per IP)
+  POST /photos [rate 30/hour per IP]                    → upload one photo; the limiter runs before authMW, see Photo upload
   GET  /photos/{id}               → stream the owner's photo bytes; 404 for anyone else's
   DELETE /photos/{id}             → delete the owner's photo; re-render the gallery
 ```
