@@ -248,6 +248,37 @@ func TestIntegration_DesignCreateReplay(t *testing.T) {
 	requireDesignResponse(t, designRequest(fresh, http.MethodGet, location, token, ""), http.StatusOK, "Window lights")
 }
 
+func TestIntegration_DesignRouteVerification(t *testing.T) {
+	e := newDesignRouteEnv(t)
+	router := e.router(t)
+	owner, token := e.user(t, false)
+	photo := e.photo(t, owner)
+	seed := createTestDesign(t, t.Context(), app.NewDesignService(e.queries), photo)
+	listPath, editorPath := "/photos/"+photo.ID.String()+"/designs", "/designs/"+seed.ID.String()
+	form := url.Values{"name": {"New design"}, "submission_key": {uuid.NewString()}}.Encode()
+	for _, visitor := range []struct{ name, token, redirect string }{
+		{"signed out", "", "/login"}, {"unverified owner", token, "/verify-email"},
+	} {
+		t.Run(visitor.name, func(t *testing.T) {
+			for _, req := range []struct{ method, path, body string }{
+				{http.MethodGet, listPath, ""}, {http.MethodPost, listPath, form}, {http.MethodGet, editorPath, ""},
+			} {
+				t.Run(req.method+" "+req.path, func(t *testing.T) {
+					w := designRequest(router, req.method, req.path, visitor.token, req.body)
+					body := requireDesignResponse(t, w, http.StatusSeeOther)
+					if got := w.Header().Get("Location"); got != visitor.redirect {
+						t.Fatalf("redirect = %q, want %q", got, visitor.redirect)
+					}
+					if strings.Contains(body, seed.Name) || strings.Contains(body, editorPath) || strings.Contains(body, "Designs for this photo") {
+						t.Fatal("redirect exposed design content")
+					}
+				})
+			}
+			e.requireDesignCount(t, photo.ID, 1)
+		})
+	}
+}
+
 func TestIntegration_DesignFlow(t *testing.T) {
 	e := newDesignRouteEnv(t)
 	router := e.router(t)
