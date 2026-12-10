@@ -18,12 +18,23 @@
   var saveButton = root.querySelector('[data-save]');
   var status = root.querySelector('[data-save-status]');
   var saveUrl = root.getAttribute('data-save-url');
-  var maxPlacements = parseInt(root.getAttribute('data-max-placements'), 10) || 256;
   var pickerItems = Array.prototype.slice.call(root.querySelectorAll('[data-picker-item]'));
+
+  // The cap is the server's (data-max-placements); there is no copy of it
+  // here. A page without a valid cap leaves Save off and says so.
+  var capText = root.getAttribute('data-max-placements') || '';
+  var maxPlacements = /^[1-9][0-9]*$/.test(capText) ? parseInt(capText, 10) : 0;
+  if (!maxPlacements) {
+    saveButton.disabled = true;
+    showStatus('Could not read the light limit. Reload the page.', false);
+    return;
+  }
 
   // The saved layout is the one source the script starts from: marks the
   // server drew are discarded by the first render and redrawn from it.
-  var state = { placements: [], selected: '' };
+  // revision counts layout edits, so a save is acknowledged only for the
+  // layout it sent.
+  var state = { placements: [], selected: '', revision: 0 };
   try {
     state.placements = JSON.parse(root.getAttribute('data-layout') || '[]');
   } catch (_) {
@@ -84,24 +95,20 @@
     status.classList.toggle(status.getAttribute('data-class-error'), !ok);
   }
 
-  // round6 removes float noise from pointer division; it never clamps, so a
-  // point outside the photo stays outside and the server refuses it.
-  function round6(n) {
-    return Math.round(n * 1e6) / 1e6;
-  }
-
+  // place sends the raw fractions of the photo: no rounding or clamping here.
+  // The server alone checks the 0..1 range and rounds what it stores.
   function place(lightId, clientX, clientY) {
     var rect = photo.getBoundingClientRect();
     if (!lightId || rect.width <= 0 || rect.height <= 0) return;
-    var x = round6((clientX - rect.left) / rect.width);
-    var y = round6((clientY - rect.top) / rect.height);
-    if (x < 0 || x > 1 || y < 0 || y > 1) return;
+    var x = (clientX - rect.left) / rect.width;
+    var y = (clientY - rect.top) / rect.height;
     if (state.placements.length >= maxPlacements) {
       showStatus('A design holds at most ' + maxPlacements + ' lights.', false);
       return;
     }
     state.placements.push({ light_id: lightId, x1: x, y1: y, x2: x, y2: y });
-    showStatus('', true);
+    state.revision++;
+    showStatus('Unsaved changes.', true);
     render();
   }
 
@@ -155,6 +162,9 @@
   async function save() {
     var controller = new AbortController();
     var timer = setTimeout(function () { controller.abort(); }, SAVE_TIMEOUT_MS);
+    // The revision this request carries: a 204 counts as saved only if the
+    // layout on screen is still that one.
+    var sentRevision = state.revision;
     saveButton.disabled = true;
     showStatus('Saving…', true);
     try {
@@ -169,7 +179,11 @@
       if (res.type === 'opaqueredirect') {
         showStatus('Your session ended. Sign in again, then press Save.', false);
       } else if (res.status === 204) {
-        showStatus('Saved.', true);
+        if (state.revision === sentRevision) {
+          showStatus('Saved.', true);
+        } else {
+          showStatus('Lights added while saving are not saved yet. Press Save again.', false);
+        }
       } else {
         var text = '';
         try { text = (await res.text()).trim(); } catch (_) { /* fall through to the generic text */ }

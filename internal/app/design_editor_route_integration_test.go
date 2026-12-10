@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -18,7 +19,55 @@ import (
 var (
 	layoutAttr = regexp.MustCompile(`data-layout="([^"]*)"`)
 	scriptTag  = regexp.MustCompile(`<script\b[^>]*>`)
+	anyTag     = regexp.MustCompile(`<[a-zA-Z][^>]*>`)
 )
+
+// attrPattern matches one attribute by its whole name, in any position in a
+// tag, so data-save never matches data-save-url or data-save-status.
+func attrPattern(name string) *regexp.Regexp {
+	return regexp.MustCompile(`\s` + regexp.QuoteMeta(name) + `(?:=("[^"]*"|\S+))?(?:[\s/>])`)
+}
+
+// tagsWithAttr returns every start tag in body carrying the named attribute.
+func tagsWithAttr(body, name string) []string {
+	re := attrPattern(name)
+	var out []string
+	for _, tag := range anyTag.FindAllString(body, -1) {
+		if re.MatchString(tag) {
+			out = append(out, tag)
+		}
+	}
+	return out
+}
+
+// attrValue returns the unquoted value of the named attribute in tag.
+func attrValue(tag, name string) (string, bool) {
+	m := attrPattern(name).FindStringSubmatch(tag)
+	if m == nil {
+		return "", false
+	}
+	return strings.Trim(m[1], `"`), true
+}
+
+func TestAttrPatternMatchesWholeNameInAnyOrder(t *testing.T) {
+	cases := []struct {
+		tag  string
+		want bool
+	}{
+		{`<button data-save>`, true},
+		{`<button type="button" data-save class="btn">`, true},
+		{`<button class="btn" data-save/>`, true},
+		{`<button data-save="">`, true},
+		{`<div data-save-url="/designs/x">`, false},
+		{`<p data-save-status role="status">`, false},
+		{`<button class="data-save">`, false},
+	}
+	for _, c := range cases {
+		if got := attrPattern("data-save").MatchString(c.tag); got != c.want {
+			t.Errorf("data-save in %q = %v, want %v", c.tag, got, c.want)
+		}
+	}
+}
 
 // Claims 1.7 and 1.8: the editor page carries the hooks design-editor.js
 // needs, and a layout saved over PUT is drawn and handed to the script again
@@ -58,18 +107,45 @@ func TestIntegration_DesignEditorPage(t *testing.T) {
 
 	t.Run("hooks", func(t *testing.T) {
 		body := editor(t)
-		if got := strings.Count(body, "data-picker-item"); got != len(all) {
-			t.Fatalf("picker items = %d, want %d catalog lights", got, len(all))
+		items := tagsWithAttr(body, "data-picker-item")
+		if len(items) != len(all) {
+			t.Fatalf("picker items = %d, want %d catalog lights", len(items), len(all))
+		}
+		draggable := map[string]bool{}
+		for _, tag := range items {
+			id, _ := attrValue(tag, "data-light-id")
+			d, _ := attrValue(tag, "draggable")
+			draggable[id] = d == "true"
 		}
 		for _, l := range []catalog.Light{first, last} {
-			if !strings.Contains(body, `data-picker-item data-light-id="`+l.ID+`"`) || !strings.Contains(body, `draggable="true"`) {
+			if !draggable[l.ID] {
 				t.Fatalf("picker is missing draggable light %s", l.ID)
 			}
 		}
-		for _, hook := range []string{`data-save-url="` + path + `"`, "data-save>", `<script src="/static/js/design-editor.js" defer></script>`, "data-overlay"} {
-			if !strings.Contains(body, hook) {
-				t.Errorf("editor is missing %q", hook)
+		roots := tagsWithAttr(body, "data-save-url")
+		if len(roots) != 1 {
+			t.Fatalf("editor roots with data-save-url = %d, want 1", len(roots))
+		}
+		if got, _ := attrValue(roots[0], "data-save-url"); got != path {
+			t.Errorf("data-save-url = %q, want %q", got, path)
+		}
+		if got, _ := attrValue(roots[0], "data-max-placements"); got != strconv.Itoa(app.MaxDesignPlacements) {
+			t.Errorf("data-max-placements = %q, want %d", got, app.MaxDesignPlacements)
+		}
+		if _, ok := attrValue(roots[0], "data-layout"); !ok {
+			t.Error("editor root is missing data-layout")
+		}
+		saves := tagsWithAttr(body, "data-save")
+		if len(saves) != 1 || !strings.HasPrefix(saves[0], "<button") {
+			t.Errorf("Save buttons with data-save = %q, want one button", saves)
+		}
+		for _, hook := range []string{"data-save-status", "data-overlay", "data-photo"} {
+			if len(tagsWithAttr(body, hook)) != 1 {
+				t.Errorf("editor has %d elements with %s, want 1", len(tagsWithAttr(body, hook)), hook)
 			}
+		}
+		if !strings.Contains(body, `<script src="/static/js/design-editor.js" defer></script>`) {
+			t.Error("editor is missing the design-editor.js script tag")
 		}
 		for _, tag := range scriptTag.FindAllString(body, -1) {
 			if !strings.Contains(tag, ` src="`) {
@@ -101,7 +177,7 @@ func TestIntegration_DesignEditorPage(t *testing.T) {
 				t.Errorf("reopened editor is missing %q", want)
 			}
 		}
-		if got := strings.Count(body, "data-picker-item"); got != len(all) {
+		if got := len(tagsWithAttr(body, "data-picker-item")); got != len(all) {
 			t.Fatalf("saved marks changed the picker: %d items, want %d", got, len(all))
 		}
 	})

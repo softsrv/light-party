@@ -147,7 +147,7 @@ Malformed route UUIDs and missing or foreign resources return 404. A rejected cr
 For the layout PUT, send `Content-Type: application/json` and a single JSON object:
 
 ```json
-{"placements":[{"light_id":"roofline","x1":0,"y1":0.25,"x2":1,"y2":0.25}]}
+{"placements":[{"light_id":"c9-warm-white-c9-25ft","x1":0,"y1":0.25,"x2":1,"y2":0.25}]}
 ```
 
 All fields are required. `light_id` must be the ID of a light in the built-in catalog (`internal/catalog`); an unknown ID is refused with 400. Coordinates are finite numbers between 0 and 1 inclusive, measured from the top-left of the full photo; a value outside that range is refused. Accepted coordinates are rounded to four decimals before they are stored. Coincident endpoints render as a dot. The array is ordered and may contain up to 256 placements; `{"placements":[]}` clears it. The request cap is 1 MiB inclusive.
