@@ -2,15 +2,22 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"math"
+	"math/rand/v2"
 	"strings"
 	"testing"
 
 	"github.com/google/uuid"
 
+	"github.com/softsrv/light-party/internal/catalog"
 	"github.com/softsrv/light-party/internal/db"
 )
+
+// validLight is a real catalog ID, so a test fails on the coordinate rule it
+// targets and never on the catalog lookup.
+var validLight = catalog.All()[0].ID
 
 type layoutQuerier struct {
 	DesignQuerier
@@ -31,18 +38,106 @@ func TestSavePlacementsValidation(t *testing.T) {
 		{"NUL in ID", []Placement{{LightID: "x\x00"}}},
 		{"invalid UTF-8", []Placement{{LightID: "\xff"}}},
 		{"ID too long in bytes", []Placement{{LightID: strings.Repeat("é", 65)}}},
-		{"negative x1", []Placement{{LightID: "x", X1: -0.1}}},
-		{"large y1", []Placement{{LightID: "x", Y1: 1.1}}},
-		{"infinite x2", []Placement{{LightID: "x", X2: math.Inf(1)}}},
-		{"NaN y2", []Placement{{LightID: "x", Y2: math.NaN()}}},
+		{"negative x1", []Placement{{LightID: validLight, X1: -0.1}}},
+		{"large y1", []Placement{{LightID: validLight, Y1: 1.1}}},
+		{"infinite x2", []Placement{{LightID: validLight, X2: math.Inf(1)}}},
+		{"NaN y2", []Placement{{LightID: validLight, Y2: math.NaN()}}},
 		{"too many", make([]Placement, MaxDesignPlacements+1)},
+		{"unknown light", []Placement{{LightID: "not-in-catalog", X2: 1, Y2: 1}}},
+		{"unknown light after a valid one", []Placement{{LightID: validLight}, {LightID: "not-in-catalog"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			// A nil update func panics if a refused layout reaches the database.
 			svc := NewDesignService(layoutQuerier{})
 			if err := svc.SavePlacements(t.Context(), uuid.New(), uuid.New(), tc.layout); !errors.Is(err, ErrDesignPlacementsInvalid) {
 				t.Fatalf("got %v, want invalid placements", err)
 			}
 		})
+	}
+}
+
+func captureSave(t *testing.T, layout []Placement) (string, error) {
+	t.Helper()
+	var stored string
+	svc := NewDesignService(layoutQuerier{update: func(_ context.Context, p db.UpdateDesignPlacementsForUserParams) (int64, error) {
+		stored = string(p.Placements)
+		return 1, nil
+	}})
+	err := svc.SavePlacements(t.Context(), uuid.New(), uuid.New(), layout)
+	return stored, err
+}
+
+func TestSavePlacementsAcceptsEveryCatalogLight(t *testing.T) {
+	for _, l := range catalog.All() {
+		stored, err := captureSave(t, []Placement{{LightID: l.ID, X1: 0.1, Y1: 0.2, X2: 0.3, Y2: 0.4}})
+		if err != nil || stored == "" {
+			t.Fatalf("catalog light %q refused: %v", l.ID, err)
+		}
+	}
+}
+
+func TestSavePlacementsCoordinateRange(t *testing.T) {
+	bad := []float64{-1, -1e-9, -0.0001, 1.00004, 1.0001, 2, math.NaN(), math.Inf(1), math.Inf(-1), math.Nextafter(1, 2), math.Nextafter(0, -1)}
+	r := rand.New(rand.NewPCG(1, 2))
+	for range 50 {
+		bad = append(bad, 1+r.Float64()*100, -r.Float64()*100)
+	}
+	good := []float64{0, 1, 0.5, 1e-9, math.Nextafter(1, 0)}
+	for range 50 {
+		good = append(good, r.Float64())
+	}
+	for pos := range 4 {
+		set := func(v float64) []Placement {
+			c := [4]float64{0.5, 0.5, 0.5, 0.5}
+			c[pos] = v
+			return []Placement{{LightID: validLight, X1: c[0], Y1: c[1], X2: c[2], Y2: c[3]}}
+		}
+		for _, v := range bad {
+			if stored, err := captureSave(t, set(v)); !errors.Is(err, ErrDesignPlacementsInvalid) || stored != "" {
+				t.Fatalf("coordinate %d = %v: err %v, stored %q; want refusal and no write", pos, v, err, stored)
+			}
+		}
+		for _, v := range good {
+			if _, err := captureSave(t, set(v)); err != nil {
+				t.Fatalf("coordinate %d = %v refused: %v", pos, v, err)
+			}
+		}
+	}
+}
+
+func TestSavePlacementsRoundsAndKeepsOrder(t *testing.T) {
+	negZero := math.Copysign(0, -1)
+	layout := []Placement{
+		{LightID: catalog.All()[1].ID, X1: 0.9, Y1: 0.12344999, X2: 0.12345001, Y2: 1},
+		{LightID: validLight, X1: negZero, Y1: 0.66666666, X2: 0.00004, Y2: 0.99996},
+		{LightID: catalog.All()[1].ID, X1: 0.5, Y1: 0.5, X2: 0.5, Y2: 0.5},
+	}
+	stored, err := captureSave(t, layout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []Placement
+	if err := json.Unmarshal([]byte(stored), &got); err != nil {
+		t.Fatal(err)
+	}
+	want := []Placement{
+		{LightID: layout[0].LightID, X1: 0.9, Y1: 0.1234, X2: 0.1235, Y2: 1},
+		{LightID: validLight, X1: 0, Y1: 0.6667, X2: 0, Y2: 1},
+		{LightID: layout[2].LightID, X1: 0.5, Y1: 0.5, X2: 0.5, Y2: 0.5},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("stored %d placements, want %d: %s", len(got), len(want), stored)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("placement %d = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+	if strings.Contains(stored, "-0") {
+		t.Errorf("stored layout keeps a negative zero: %s", stored)
+	}
+	if layout[1].Y1 != 0.66666666 {
+		t.Error("SavePlacements mutated the caller's layout")
 	}
 }
 

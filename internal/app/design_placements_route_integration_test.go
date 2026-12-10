@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/softsrv/light-party/internal/app"
+	"github.com/softsrv/light-party/internal/catalog"
 )
 
 // Use a test-owned wire shape to compare the saved JSON independently of the service.
@@ -53,14 +54,15 @@ func TestIntegration_DesignPlacements(t *testing.T) {
 	router := e.router(t)
 	owner, token := e.user(t, true)
 	photo := e.photo(t, owner)
-	initial := []wirePlacement{{"old", 0.25, 0.25, 0.75, 0.75}}
-	layout := []wirePlacement{{"strand", 0, 0.25, 1, 0.75}, {"dot", 0.5, 0.25, 0.5, 0.25}, {"another", 0.75, 0.5, 0.25, 1}}
+	lights := catalog.All()
+	initial := []wirePlacement{{lights[0].ID, 0.25, 0.25, 0.75, 0.75}}
+	layout := []wirePlacement{{lights[1].ID, 0, 0.25, 1, 0.75}, {lights[2].ID, 0.5, 0.25, 0.5, 0.25}, {lights[3].ID, 0.75, 0.5, 0.25, 1}}
 	const mediaType = "application/json"
 
 	fixture := func(t *testing.T) (uuid.UUID, string) {
 		t.Helper()
 		design := createTestDesign(t, t.Context(), app.NewDesignService(e.queries), photo)
-		if _, err := e.pool.Exec(t.Context(), `UPDATE designs SET placements = $1::jsonb WHERE id = $2`, `[ {"light_id":"old","x1":0.25,"y1":0.25,"x2":0.75,"y2":0.75} ]`, design.ID); err != nil {
+		if _, err := e.pool.Exec(t.Context(), `UPDATE designs SET placements = $1::jsonb WHERE id = $2`, fmt.Sprintf(`[ {"light_id":%q,"x1":0.25,"y1":0.25,"x2":0.75,"y2":0.75} ]`, lights[0].ID), design.ID); err != nil {
 			t.Fatal(err)
 		}
 		return design.ID, "/designs/" + design.ID.String()
@@ -122,6 +124,9 @@ func TestIntegration_DesignPlacements(t *testing.T) {
 	t.Run("clear", func(t *testing.T) {
 		id, path := fixture(t)
 		reopen(t, path, 1)
+		// Grow the stored layout to several lights, then clear it.
+		requireDesignResponse(t, putLayout(router, path, token, mediaType, placementBody(t, layout)), http.StatusNoContent)
+		reopen(t, path, 3)
 		requireDesignResponse(t, putLayout(router, path, token, mediaType, `{"placements":[]}`), http.StatusNoContent)
 		requireStored(t, id, []wirePlacement{})
 		reopen(t, path, 0)
@@ -129,6 +134,7 @@ func TestIntegration_DesignPlacements(t *testing.T) {
 
 	t.Run("invalid", func(t *testing.T) {
 		id, path := fixture(t)
+		valid := lights[0].ID
 		for _, tc := range []struct {
 			name, media, body, reason string
 			status                    int
@@ -141,7 +147,12 @@ func TestIntegration_DesignPlacements(t *testing.T) {
 			{"missing coordinate", mediaType, `{"placements":[{"light_id":"x","x1":0,"x2":1,"y2":1}]}`, "requires light_id", 400},
 			{"null coordinate", mediaType, `{"placements":[{"light_id":"x","x1":null,"y1":0,"x2":1,"y2":1}]}`, "requires light_id", 400},
 			{"coordinate type", mediaType, `{"placements":[{"light_id":"x","x1":"0","y1":0,"x2":1,"y2":1}]}`, "numeric", 400},
-			{"out of range", mediaType, `{"placements":[{"light_id":"x","x1":1.01,"y1":0,"x2":1,"y2":1}]}`, "between 0 and 1", 400},
+			{"out of range", mediaType, `{"placements":[{"light_id":"` + valid + `","x1":1.01,"y1":0,"x2":1,"y2":1}]}`, "between 0 and 1", 400},
+			{"negative", mediaType, `{"placements":[{"light_id":"` + valid + `","x1":0,"y1":0,"x2":1,"y2":-0.0001}]}`, "between 0 and 1", 400},
+			{"just over after rounding", mediaType, `{"placements":[{"light_id":"` + valid + `","x1":0,"y1":0,"x2":1.00004,"y2":1}]}`, "between 0 and 1", 400},
+			{"valid then out of range", mediaType, `{"placements":[{"light_id":"` + valid + `","x1":0,"y1":0,"x2":1,"y2":1},{"light_id":"` + valid + `","x1":0,"y1":2,"x2":1,"y2":1}]}`, "placement 2", 400},
+			{"unknown light", mediaType, `{"placements":[{"light_id":"not-in-catalog","x1":0,"y1":0,"x2":1,"y2":1}]}`, "not in the light catalog", 400},
+			{"valid then unknown light", mediaType, `{"placements":[{"light_id":"` + valid + `","x1":0,"y1":0,"x2":1,"y2":1},{"light_id":"legacy","x1":0,"y1":0,"x2":1,"y2":1}]}`, "placement 2", 400},
 			{"bad light", mediaType, `{"placements":[{"light_id":" ","x1":0,"y1":0,"x2":1,"y2":1}]}`, "light_id must be nonblank", 400},
 			{"media", "text/plain", `{"placements":[]}`, "Content-Type application/json", 415},
 		} {
@@ -152,12 +163,20 @@ func TestIntegration_DesignPlacements(t *testing.T) {
 		}
 	})
 
+	t.Run("rounding", func(t *testing.T) {
+		id, path := fixture(t)
+		body := placementBody(t, []wirePlacement{{lights[1].ID, 0.123449, 0.66666666, 0.99996, 0.00004}})
+		requireDesignResponse(t, putLayout(router, path, token, mediaType, body), http.StatusNoContent)
+		requireStored(t, id, []wirePlacement{{lights[1].ID, 0.1234, 0.6667, 1, 0}})
+	})
+
 	t.Run("limits", func(t *testing.T) {
 		id, path := fixture(t)
 		const maxBytes = 1 << 20
 		full := make([]wirePlacement, 256)
 		for i := range full {
-			full[i] = wirePlacement{fmt.Sprintf("light-%d", i), float64(i) / 256, 0, 1, 1}
+			// Thousandths are already at four decimals, so they are stored unchanged.
+			full[i] = wirePlacement{lights[i%len(lights)].ID, float64(i) / 1000, 0, 1, 1}
 		}
 		body := placementBody(t, full)
 		body += strings.Repeat(" ", maxBytes-len(body))
@@ -217,7 +236,7 @@ func TestIntegration_DesignPlacements(t *testing.T) {
 	t.Run("concurrent", func(t *testing.T) {
 		id, path := fixture(t)
 		lock, pid := lockDesign(t, e, id)
-		a, b := layout, []wirePlacement{{"right", 1, 0, 1, 1}, {"left", 0, 0, 0, 1}}
+		a, b := layout, []wirePlacement{{lights[4].ID, 1, 0, 1, 1}, {lights[5].ID, 0, 0, 0, 1}}
 		responses := make(chan *httptest.ResponseRecorder, 2)
 		for _, payload := range [][]wirePlacement{a, b} {
 			body := placementBody(t, payload)
