@@ -1135,6 +1135,21 @@ func isHTMLComment(s string) bool {
 	return strings.HasPrefix(s, "<!--") && i >= len("<!--") && i+len("-->") == len(s)
 }
 
+// onlyHTMLComments reports whether s is made of whole HTML comments and
+// whitespace alone, so it renders nothing: removing every comment leaves no
+// tag and no text. Goldmark keeps adjacent comments on one line in one HTML
+// block, so a block may hold several. An unclosed comment is not whole.
+func onlyHTMLComments(s string) bool {
+	for s = strings.TrimSpace(s); s != ""; s = strings.TrimSpace(s) {
+		i := strings.Index(s, "-->")
+		if !strings.HasPrefix(s, "<!--") || i < len("<!--") {
+			return false
+		}
+		s = s[i+len("-->"):]
+	}
+	return true
+}
+
 // rawHTMLText is the source of an HTML block (its closing line included) or
 // of inline raw HTML; "" for any other node.
 func rawHTMLText(n ast.Node, src []byte) string {
@@ -1631,8 +1646,8 @@ func codeSpans(root ast.Node, src []byte) []string {
 
 // renderedText is everything a reader sees as text: inline text (code spans,
 // headings and autolinks included) and the lines of code blocks. Inline nodes join as rendered (test**containers** reads
-// "testcontainers"); every block starts on a new line. An HTML comment shows
-// nothing and is skipped; any other raw HTML (a <details>/<summary> block, an
+// "testcontainers"); every block starts on a new line. Raw HTML made only of
+// comments (one or several) shows nothing and is skipped; any other raw HTML (a <details>/<summary> block, an
 // inline tag) may show text the guard cannot reliably extract, so it is an
 // error rather than silently skipped.
 func renderedText(root ast.Node, src []byte) (string, error) {
@@ -1647,7 +1662,7 @@ func renderedText(root ast.Node, src []byte) (string, error) {
 		}
 		switch t := c.(type) {
 		case *ast.HTMLBlock, *ast.RawHTML:
-			if s := rawHTMLText(c, src); !isHTMLComment(s) {
+			if s := rawHTMLText(c, src); !onlyHTMLComments(s) {
 				bad = fmt.Errorf("holds raw HTML the guard cannot inspect (only HTML comments are allowed): %q", strings.TrimSpace(s))
 				return ast.WalkStop, nil
 			}
@@ -2403,6 +2418,10 @@ func TestRepoPaths(t *testing.T) {
 		"external link":             "[x](https://example.com/internal/nope.go)\n",
 		"anchor only link":          "[x](#top)\n",
 		"missing path in a comment": "<!-- `docker-compose.test.yml` and [x](nope.md) -->\n",
+		"adjacent comments":         "<!-- keep for reference --> <!-- `docker-compose.test.yml` -->\n",
+		"adjacent comments no gap":  "<!-- a --><!-- `internal/nope/x.go` -->\n",
+		"comment lines in a block":  "<!-- a -->\n<!-- `docker-compose.test.yml` -->\n",
+		"inline adjacent comments":  "Text <!-- a --> <!-- `internal/nope/x.go` --> here.\n",
 		"missing path in a fence":   "```\ndocker-compose.test.yml\ninternal/nope/x.go\n```\n",
 		"missing bare name":         "`router.go` and `main.go`.\n",
 	}
@@ -2430,6 +2449,17 @@ func TestRepoPaths(t *testing.T) {
 		"missing ignore file":    "### `.gitignore`\n",
 		"path in an html block":  "<details>\n<summary>See internal/nope/x.go</summary>\n\n</details>\n",
 		"path in inline html":    "See <code>internal/nope/x.go</code>.\n",
+		"comment then tag":       "<!-- a --> <div>internal/nope/x.go</div>\n",
+		"comment then text":      "<!-- a --> See internal/nope/x.go\n",
+		"comments around text":   "<!-- a --> internal/nope/x.go <!-- b -->\n",
+		"unclosed second":        "<!-- a --> <!-- internal/nope/x.go\n",
+	}
+	// Each comment-only and comment-plus fixture parses to an HTML block, so
+	// it reaches the raw-HTML rule and not some other branch.
+	for _, f := range []string{good["adjacent comments"], good["adjacent comments no gap"], good["comment lines in a block"], bad["comment then tag"], bad["comment then text"], bad["comments around text"], bad["unclosed second"]} {
+		if !hasKind(f, ast.KindHTMLBlock) {
+			t.Errorf("%q: fixture holds no HTML block", f)
+		}
 	}
 	for _, name := range sortedKeys(bad) {
 		if err := checkRepoPaths(bad[name], "docs", fsys); err == nil {
@@ -2633,6 +2663,9 @@ func TestNoPhantomTestInfra(t *testing.T) {
 		"mention only in comment":         "<!-- uses testcontainers-go -->\n",
 		"comment under Integration Tests": "### Integration Tests\n\n<!--\nRun tests with testcontainers-go\n-->\n\nText.\n",
 		"inline comment":                  "Tests use Postgres <!-- not testcontainers-go -->.\n",
+		"adjacent comments":               "<!-- keep for reference --> <!-- testcontainers-go; docker-compose.test.yml -->\n",
+		"adjacent comments no gap":        "<!-- a --><!-- testcontainers-go -->\n",
+		"inline adjacent comments":        "Tests use Postgres <!-- a --> <!-- testcontainers-go -->.\n",
 	}
 	for _, name := range sortedKeys(good) {
 		if err := checkNoPhantomTestInfra(good[name], without); err != nil {
@@ -2664,6 +2697,20 @@ func TestNoPhantomTestInfra(t *testing.T) {
 		"details summary":   "### Integration Tests\n\n<details>\n<summary>Run tests with testcontainers-go</summary>\n\nSteps.\n\n</details>\n",
 		"inline raw HTML":   "Tests use <b>testcontainers</b>-go.\n",
 		"html block":        "<div>testcontainers-go</div>\n",
+		"comment then tag":  "<!-- a --> <b>testcontainers</b>\n",
+		"comment then text": "<!-- a --> uses testcontainers-go\n",
+		"text between":      "<!-- a --> testcontainers-go <!-- b -->\n",
+		"inline then tag":   "Tests use <!-- a --><b>testcontainers</b>.\n",
+	}
+	for _, name := range []string{"adjacent comments", "adjacent comments no gap"} {
+		if !hasKind(good[name], ast.KindHTMLBlock) {
+			t.Errorf("good %s: fixture holds no HTML block", name)
+		}
+	}
+	for _, name := range []string{"comment then tag", "comment then text", "text between"} {
+		if !hasKind(bad[name], ast.KindHTMLBlock) {
+			t.Errorf("bad %s: fixture holds no HTML block", name)
+		}
 	}
 	for _, name := range sortedKeys(bad) {
 		if err := checkNoPhantomTestInfra(bad[name], without); err == nil {
@@ -2685,6 +2732,9 @@ func TestNoPhantomTestInfra(t *testing.T) {
 		}
 		if err := checkNoPhantomTestInfra(real+"\n<!-- Run tests with testcontainers-go -->\n", gomod); err != nil {
 			t.Errorf("%s with testcontainers only in a comment rejected: %v", f, err)
+		}
+		if err := checkNoPhantomTestInfra(real+"\n<!-- keep for reference --> <!-- testcontainers-go; docker-compose.test.yml -->\n", gomod); err != nil {
+			t.Errorf("%s with testcontainers only in adjacent comments rejected: %v", f, err)
 		}
 	}
 }
