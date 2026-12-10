@@ -53,6 +53,7 @@
           <li class="list-decimal list-inside">{{printf "%.6g" $m.Length}} {{$m.Unit}} · {{$m.Strands}} {{if eq $m.Strands 1}}strand{{else}}strands{{end}}</li>{{end}}
         </ol>
       </section>
+      {{template "partials/shopping-list.html" .Shopping}}
       <p class="text-sm text-base-content/70">Drag a light onto the photo, or select one and click the photo, then press Save.</p>
       {{template "partials/light-picker.html" .}}
       <div class="flex items-center gap-4">

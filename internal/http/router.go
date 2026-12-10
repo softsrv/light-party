@@ -24,6 +24,8 @@ type RouterConfig struct {
 	JWTSecret         string
 	Secure            bool // true in production
 	TrustedProxyCount int
+	// AmazonAssociateTag is optional; blank adds no tag to product links.
+	AmazonAssociateTag string
 }
 
 // NewRouter builds and returns the main http.Handler with all routes and middleware.
@@ -37,7 +39,7 @@ func NewRouter(ctx context.Context, cfg RouterConfig) http.Handler {
 	sessH := handlers.NewSessionHandler(cfg.UserSvc, cfg.Renderer, cfg.Secure)
 	profileH := handlers.NewProfileHandler(cfg.AuthSvc, cfg.UserSvc, cfg.Renderer, cfg.Secure)
 	photoH := handlers.NewPhotoHandler(cfg.PhotoSvc, cfg.Renderer)
-	designH := handlers.NewDesignHandler(cfg.DesignSvc, cfg.Renderer)
+	designH := handlers.NewDesignHandler(cfg.DesignSvc, cfg.Renderer).WithAmazonTag(cfg.AmazonAssociateTag)
 	catalogH := handlers.NewCatalogHandler(cfg.Renderer)
 
 	// ── Rate limiters ─────────────────────────────────────────────────────────
@@ -113,6 +115,7 @@ func NewRouter(ctx context.Context, cfg RouterConfig) http.Handler {
 	mux.Handle("GET /designs/{id}", verifiedMW(http.HandlerFunc(designH.Editor)))
 	mux.Handle("PUT /designs/{id}", verifiedMW(http.HandlerFunc(designH.SavePlacements)))
 	mux.Handle("POST /designs/{id}/preview", verifiedMW(http.HandlerFunc(designH.Preview)))
+	mux.Handle("POST /designs/{id}/shopping-list", verifiedMW(http.HandlerFunc(designH.ShoppingList)))
 
 	// ── Global middleware chain ───────────────────────────────────────────────
 	// BodyLimit is innermost so it wraps r.Body before any handler reads it.
