@@ -1,29 +1,49 @@
 {{define "title"}}Designs for this photo{{end}}
 {{define "width"}}max-w-3xl{{end}}
 {{define "content"}}
-<div class="card bg-base-100 shadow-xl">
-  <div class="card-body space-y-4">
-    <a href="/dashboard" class="link link-primary self-start">Back to gallery</a>
-    <h1 class="card-title">Designs for this photo</h1>
+<div class="space-y-6">
+  <header>
+    <a href="/dashboard" class="btn btn-ghost btn-sm -ml-2">
+      <svg aria-hidden="true" class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="m12 19-7-7 7-7M5 12h14" />
+      </svg>
+      Back to gallery
+    </a>
+    <h1 class="mt-2 text-3xl font-bold tracking-tight">Designs for this photo</h1>
+  </header>
+
+  <section aria-label="Existing designs">
     {{if .Designs}}
-    <ul class="space-y-2">
+    <ul class="grid gap-3 sm:grid-cols-2">
       {{range .Designs}}
-      <li class="flex items-center justify-between gap-3 rounded-box bg-base-200 p-3">
-        <span class="min-w-0 break-words">{{.Name}}</span>
-        <a href="/designs/{{.ID}}" class="btn btn-ghost btn-sm" aria-label="Open {{.Name}}">Open</a>
+      <li class="card card-sm card-border bg-base-100 shadow-sm">
+        <div class="card-body flex-row items-center justify-between">
+          <span class="min-w-0 wrap-break-word font-medium">{{.Name}}</span>
+          <a href="/designs/{{.ID}}" class="btn btn-outline btn-sm" aria-label="Open {{.Name}}">Open</a>
+        </div>
       </li>
       {{end}}
     </ul>
     {{else}}
-    <p class="text-base-content/70">No designs yet.</p>
+    <p class="rounded-box bg-base-200 px-4 py-8 text-center text-sm text-base-content/70">No designs yet.</p>
     {{end}}
-    {{if .Error}}{{template "partials/error.html" .}}{{end}}
-    <form action="/photos/{{.PhotoID}}/designs" method="post" class="space-y-3">
-      <input type="hidden" name="submission_key" value="{{.SubmissionKey}}" />
-      <label for="design-name" class="block">Design name</label>
-      <input id="design-name" name="name" type="text" required class="input input-bordered w-full" />
-      <button type="submit" class="btn btn-primary">Create design</button>
-    </form>
-  </div>
+  </section>
+
+  <section aria-labelledby="create-design-heading" class="card card-border bg-base-100 shadow-sm">
+    <div class="card-body gap-4">
+      <h2 id="create-design-heading" class="card-title">Create a design</h2>
+      {{if .Error}}{{template "partials/error.html" .}}{{end}}
+      <form action="/photos/{{.PhotoID}}/designs" method="post">
+        <input type="hidden" name="submission_key" value="{{.SubmissionKey}}" />
+        <div class="fieldset w-full">
+          <label for="design-name" class="label text-base-content">Design name</label>
+          <div class="flex flex-col gap-3 sm:flex-row">
+            <input id="design-name" name="name" type="text" required class="input input-bordered w-full min-w-0 sm:flex-1" />
+            <button type="submit" class="btn btn-primary">Create design</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </section>
 </div>
 {{end}}

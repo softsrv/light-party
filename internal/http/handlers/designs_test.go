@@ -46,11 +46,12 @@ func (s placementSaveStub) SavePlacements(ctx context.Context, userID, designID 
 
 type createListStub struct {
 	unusedDesignMethods
+	designs   []app.Design
 	createErr error
 }
 
 func (s createListStub) List(context.Context, uuid.UUID, uuid.UUID) ([]app.Design, error) {
-	return []app.Design{{ID: uuid.New(), Name: "Roof line"}}, nil
+	return s.designs, nil
 }
 
 func (s createListStub) Create(context.Context, uuid.UUID, uuid.UUID, uuid.UUID, string) (app.Design, error) {
@@ -63,21 +64,56 @@ func (s createListStub) SavePlacements(context.Context, uuid.UUID, uuid.UUID, ap
 
 func TestDesignListNoStore(t *testing.T) {
 	userID, photoID := uuid.New(), uuid.New()
-	h := handlers.NewDesignHandler(createListStub{}, newTestRenderer(t))
-	protected, req := authedRequest(t, h.List, userID, http.MethodGet, "/photos/"+photoID.String()+"/designs")
-	req.SetPathValue("id", photoID.String())
-	w := httptest.NewRecorder()
-	protected.ServeHTTP(w, req)
-	if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" || !strings.Contains(w.Body.String(), "designs:1") {
-		t.Fatalf("got %d Cache-Control=%q body %q", w.Code, w.Header().Get("Cache-Control"), w.Body)
+	photoDesigns := "/photos/" + photoID.String() + "/designs"
+	design := app.Design{ID: uuid.New(), Name: "Roof line"}
+	renderer := productionRenderer(t)
+	for _, tc := range []struct {
+		name    string
+		designs []app.Design
+	}{
+		{name: "populated", designs: []app.Design{design}},
+		{name: "empty"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := handlers.NewDesignHandler(createListStub{designs: tc.designs}, renderer)
+			protected, req := authedRequest(t, h.List, userID, http.MethodGet, photoDesigns)
+			req.SetPathValue("id", photoID.String())
+			w := httptest.NewRecorder()
+			protected.ServeHTTP(w, req)
+			if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("got %d Cache-Control=%q body %q", w.Code, w.Header().Get("Cache-Control"), w.Body)
+			}
+			main := shellElement(t, w.Body.String(), "main")
+			assertContains(t, shellElement(t, main, "h1"), `>Designs for this photo</h1>`)
+			back := shellElement(t, shellElement(t, main, "header"), "a")
+			assertBrowseAttrs(t, back, "a", map[string]string{"href": "/dashboard"})
+			assertContains(t, back, "Back to gallery")
+			assertDesignCreateForm(t, main, photoDesigns)
+			if len(tc.designs) == 0 {
+				assertContains(t, shellElement(t, main, "p"), `>No designs yet.</p>`)
+			} else {
+				assertDesignListCard(t, main, design)
+			}
+		})
 	}
+	t.Run("renders the supplied key", func(t *testing.T) {
+		key := uuid.New()
+		body := renderPage(t, renderer, "designs/list.html", map[string]any{
+			"PhotoID": photoID, "SubmissionKey": key,
+		})
+		if got := assertDesignCreateForm(t, shellElement(t, body, "main"), photoDesigns); got != key {
+			t.Error("create form did not render the supplied submission key")
+		}
+	})
 }
 
 func TestDesignCreateReusedSubmission(t *testing.T) {
 	userID, photoID := uuid.New(), uuid.New()
 	spent := uuid.New()
-	h := handlers.NewDesignHandler(createListStub{createErr: app.ErrDesignSubmissionReused}, newTestRenderer(t))
-	protected, req := authedRequest(t, h.Create, userID, http.MethodPost, "/photos/"+photoID.String()+"/designs")
+	photoDesigns := "/photos/" + photoID.String() + "/designs"
+	design := app.Design{ID: uuid.New(), Name: "Roof line"}
+	h := handlers.NewDesignHandler(createListStub{designs: []app.Design{design}, createErr: app.ErrDesignSubmissionReused}, productionRenderer(t))
+	protected, req := authedRequest(t, h.Create, userID, http.MethodPost, photoDesigns)
 	req.SetPathValue("id", photoID.String())
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Body = io.NopCloser(strings.NewReader("name=Porch&submission_key=" + spent.String()))
@@ -87,9 +123,59 @@ func TestDesignCreateReusedSubmission(t *testing.T) {
 	if w.Code != http.StatusConflict || w.Header().Get("Location") != "" || w.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("got %d Location=%q Cache-Control=%q", w.Code, w.Header().Get("Location"), w.Header().Get("Cache-Control"))
 	}
-	if !strings.Contains(body, "already used") || !strings.Contains(body, "designs:1") || strings.Contains(body, "key:"+spent.String()) {
-		t.Fatalf("conflict page must re-render the list with a fresh key and a visible message; body %q", body)
+	main := shellElement(t, body, "main")
+	assertContains(t, main, `role="alert"`, `<span>That form was already used to create a design.`)
+	assertDesignListCard(t, main, design)
+	if key := assertDesignCreateForm(t, main, photoDesigns); key == spent {
+		t.Fatal("conflict form rendered the spent submission key instead of a fresh one")
 	}
+}
+
+func assertDesignListCard(t *testing.T, main string, design app.Design) {
+	t.Helper()
+	card := shellElement(t, main, "li")
+	assertContains(t, card, ">"+design.Name+"</span>")
+	link := shellElement(t, card, "a")
+	assertBrowseAttrs(t, link, "a", map[string]string{"href": "/designs/" + design.ID.String(), "aria-label": "Open " + design.Name})
+	assertContains(t, link, `>Open</a>`)
+}
+
+func assertDesignCreateForm(t *testing.T, main, action string) uuid.UUID {
+	t.Helper()
+	form := shellElement(t, main, "form")
+	assertBrowseAttrs(t, form, "form", map[string]string{"action": action, "method": "post"})
+	keyField, nameField := designFormInputs(t, form)
+	assertBrowseAttrs(t, keyField, "input", map[string]string{"type": "hidden", "name": "submission_key"})
+	value := browseAttrs(t, keyField, "input")["value"]
+	key, err := uuid.Parse(value)
+	if err != nil || key == uuid.Nil {
+		t.Fatalf("create form needs a nonzero submission key, got %q", value)
+	}
+	assertBrowseAttrs(t, nameField, "input", map[string]string{"id": "design-name", "type": "text", "name": "name", "required": ""})
+	label := shellElement(t, form, "label")
+	assertBrowseAttrs(t, label, "label", map[string]string{"for": "design-name"})
+	assertContains(t, label, `>Design name</label>`)
+	button := shellElement(t, form, "button")
+	assertBrowseAttrs(t, button, "button", map[string]string{"type": "submit"})
+	assertContains(t, button, `>Create design</button>`)
+	return key
+}
+
+func designFormInputs(t *testing.T, form string) (key, name string) {
+	t.Helper()
+	for _, input := range regexp.MustCompile(`<input\s[^>]*>`).FindAllString(form, -1) {
+		attrs := browseAttrs(t, input, "input")
+		if attrs["name"] == "submission_key" {
+			key = input
+		}
+		if attrs["id"] == "design-name" {
+			name = input
+		}
+	}
+	if key == "" || name == "" {
+		t.Fatalf("missing create form inputs: %s", form)
+	}
+	return key, name
 }
 
 func TestSavePlacementsRequest(t *testing.T) {
