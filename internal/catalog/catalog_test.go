@@ -85,6 +85,51 @@ func TestAll_ReferencesExistInTables(t *testing.T) {
 	}
 }
 
+// combo is one (style, colour, bulb size, length) tuple a light stands for.
+type combo struct {
+	Style, Colour, BulbSize string
+	LengthFt                int
+}
+
+// TestAll_EveryCompatibleCombinationExactlyOnce derives the expected set from
+// the tables alone (each style x every colour x that style's own bulb sizes x
+// that style's own lengths) and compares it to All() both ways: a combination
+// missing from the catalog, one listed twice, or one the tables do not offer
+// each fail.
+func TestAll_EveryCompatibleCombinationExactlyOnce(t *testing.T) {
+	want := map[combo]bool{}
+	for _, s := range catalog.Styles() {
+		for _, c := range catalog.Colours() {
+			for _, b := range s.BulbSizes {
+				for _, n := range s.Lengths {
+					want[combo{s.ID, c.ID, b, n}] = true
+				}
+			}
+		}
+	}
+	if len(want) == 0 {
+		t.Fatal("tables offer no combinations")
+	}
+
+	got := map[combo]int{}
+	for _, l := range catalog.All() {
+		got[combo{l.Style, l.Colour, l.BulbSize, l.LengthFt}]++
+	}
+	for k := range want {
+		if n := got[k]; n != 1 {
+			t.Errorf("combination %+v appears %d times, want exactly 1", k, n)
+		}
+	}
+	for k, n := range got {
+		if !want[k] {
+			t.Errorf("combination %+v (%d lights) is not offered by the tables", k, n)
+		}
+	}
+	if len(catalog.All()) != len(want) {
+		t.Errorf("All() has %d lights, want %d", len(catalog.All()), len(want))
+	}
+}
+
 func contains[T comparable](xs []T, x T) bool {
 	for _, v := range xs {
 		if v == x {
