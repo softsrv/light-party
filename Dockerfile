@@ -1,5 +1,7 @@
 # ── Stage 1: Builder ─────────────────────────────────────────────────────────
-FROM golang:1.27-alpine AS builder
+# Keep this Go image in sync with the toolchain directive in go.mod.
+FROM golang:1.27.5-alpine@sha256:373193bcdbf03ded14f4fce730caddd5fd877bebf719d7829c50a75589e45c8d AS builder
+ENV GOTOOLCHAIN=local
 
 WORKDIR /build
 
@@ -22,7 +24,7 @@ RUN apk add --no-cache curl libstdc++ && \
     echo "${TW_HASH}  /usr/local/bin/tailwindcss" | sha256sum -c && \
     chmod +x /usr/local/bin/tailwindcss
 
-# Build Tailwind CSS
+# Build Tailwind CSS using the bundles verified by make daisyui-install in CI.
 COPY web/static/css/app.css ./web/static/css/app.css
 COPY web/static/css/daisyui.mjs ./web/static/css/daisyui.mjs
 COPY web/static/css/daisyui-theme.mjs ./web/static/css/daisyui-theme.mjs
@@ -43,7 +45,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build \
 RUN mkdir -p /build/data/photos
 
 # ── Stage 2: Runtime ─────────────────────────────────────────────────────────
-FROM gcr.io/distroless/static:latest
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 
 WORKDIR /app
 

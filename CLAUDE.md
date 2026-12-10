@@ -20,7 +20,7 @@ make dev-reset        # Stop and DELETE dev volumes (database contents, Go cache
 make run              # Run bare on the host without hot-reload (needs your own Postgres/SMTP)
 make build            # Compile to ./bin/light-party
 make test             # Run unit tests
-make test-integration # Run integration tests (requires Docker; uses testcontainers)
+make test-integration # Run integration tests (needs TEST_DATABASE_URL pointing at a migrated Postgres; tests skip without it)
 make test-cover       # Run tests with HTML coverage report
 make fmt              # gofmt the repo
 make lint             # golangci-lint run
@@ -33,7 +33,7 @@ make migrate-status               # Show current migration version
 make sqlc-generate                # Regenerate internal/db/ from db/queries/
 
 # CSS
-make daisyui-install  # Download DaisyUI .mjs bundles (re-run on DaisyUI upgrades; make dev fetches them if missing)
+make daisyui-install  # Fetch and verify the pinned DaisyUI bundles (requires curl and GNU sha256sum)
 make tailwind         # One-shot CSS build on the host
 
 # Docker
@@ -49,7 +49,7 @@ go test -tags integration ./internal/app/... -run TestAuthServiceIntegration
 
 ### Dev stack (`make dev`)
 
-`compose.dev.yaml` runs three containers: `light-party-postgres` (postgres:17, data in volume `light-party-pgdata`), `light-party-smtp4dev` (SMTP :2525, inbox UI http://localhost:5000), and `light-party-dev` (built from `Dockerfile.dev`: Go 1.27 + air + Tailwind CLI + migrate). The repo is bind-mounted at `/src`; the app container waits for Postgres to be healthy, runs `migrate up`, starts `tailwindcss --watch=always` in the background, then `exec air`. Go/template edits rebuild in ~5s.
+`compose.dev.yaml` runs three containers: `light-party-postgres` (data in volume `light-party-pgdata`), `light-party-smtp4dev` (SMTP :2525, inbox UI http://localhost:5000), and `light-party-dev` (built from `Dockerfile.dev`: Go + air + Tailwind CLI + migrate). Compose records the pinned Postgres and smtp4dev images; the Go patch is set by the `toolchain` directive in `go.mod`. The repo is bind-mounted at `/src`; the app container waits for Postgres to be healthy, runs `migrate up`, starts `tailwindcss --watch=always` in the background, then `exec air`. Go/template edits rebuild in ~5s.
 
 Inside the stack, `DATABASE_URL`/`SMTP_*` are fixed to the container network and ignore `.env`. Other values (`JWT_SECRET`, `PHOTO_*`, `PORT`, and `DEV_POSTGRES_PORT`/`DEV_SMTP_PORT`/`DEV_SMTP_WEB_PORT` for host port mappings) can be overridden from `.env` or the shell, e.g. `PORT=8081 make dev`. No `.env` is required.
 
