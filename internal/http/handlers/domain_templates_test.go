@@ -81,10 +81,44 @@ func TestDomainModelTemplates(t *testing.T) {
 	})
 	t.Run("populated and empty photo gallery", func(t *testing.T) {
 		photo := app.Photo{ID: uuid.New(), ContentType: "image/png", SizeBytes: 12, CreatedAt: created}
-		output := renderPartial(t, renderer, "partials/photo-gallery.html", map[string]any{"Photos": []app.Photo{photo}})
-		assertContains(t, output, "/photos/"+photo.ID.String(), "House photo uploaded Jan 2, 2024", "Jan 2, 2024")
-		output = renderPartial(t, renderer, "partials/photo-gallery.html", map[string]any{"Photos": []app.Photo{}})
-		assertContains(t, output, "No photos yet. Upload one to get started.")
+		for _, tc := range []struct {
+			name   string
+			photos []app.Photo
+			err    string
+		}{
+			{name: "populated", photos: []app.Photo{photo}},
+			{name: "empty"},
+			{name: "inline error", photos: []app.Photo{photo}, err: "Failed to delete photo. Please try again."},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				output := strings.TrimSpace(renderPartial(t, renderer, "partials/photo-gallery.html", map[string]any{
+					"Photos": tc.photos, "Error": tc.err,
+				}))
+				assertPhotoGalleryRoot(t, output)
+				if tc.err != "" {
+					assertContains(t, output, `role="alert"`, `<span>`+tc.err+`</span>`)
+				}
+				if len(tc.photos) == 0 {
+					assertContains(t, shellElement(t, output, "p"), "No photos yet. Upload one to get started.")
+					return
+				}
+				card := shellElement(t, output, "li")
+				photoPath := "/photos/" + photo.ID.String()
+				assertBrowseAttrs(t, card, "img", map[string]string{"src": photoPath, "alt": "House photo uploaded Jan 2, 2024"})
+				assertContains(t, shellElement(t, card, "time"), `>Jan 2, 2024</time>`)
+				link := shellElement(t, card, "a")
+				assertBrowseAttrs(t, link, "a", map[string]string{"href": photoPath + "/designs"})
+				assertContains(t, link, `>Manage designs</a>`)
+				button := shellElement(t, card, "button")
+				assertBrowseAttrs(t, button, "button", map[string]string{
+					"type": "button", "hx-delete": photoPath, "hx-target": "#photo-gallery", "hx-swap": "outerHTML",
+					"hx-confirm": "Delete this photo? Its designs will be deleted too.",
+				})
+				if label := strings.TrimSpace(button[strings.Index(button, ">")+1 : len(button)-len("</button>")]); label != "Delete" {
+					t.Errorf("photo action label = %q, want Delete", label)
+				}
+			})
+		}
 	})
 }
 
@@ -407,6 +441,36 @@ func shellElement(t *testing.T, output, tag string) string {
 	}
 	t.Fatalf("no complete <%s> element in %s", tag, output)
 	return ""
+}
+
+// assertPhotoGalleryRoot checks the boundary of the gallery's div, accounting
+// for nested divs in the alert and card bodies.
+func assertPhotoGalleryRoot(t *testing.T, output string) {
+	t.Helper()
+	divs := regexp.MustCompile(`</?div(?:\s[^>]*|)>`).FindAllStringIndex(output, -1)
+	if len(divs) == 0 || divs[0][0] != 0 {
+		t.Fatalf("gallery fragment does not start with its root div: %s", output)
+	}
+	assertBrowseAttrs(t, output, "div", map[string]string{"id": "photo-gallery"})
+	depth, ids := 0, 0
+	for _, loc := range divs {
+		tag := output[loc[0]:loc[1]]
+		if tag == "</div>" {
+			depth--
+		} else {
+			depth++
+			if browseAttrs(t, tag, "div")["id"] == "photo-gallery" {
+				ids++
+			}
+		}
+		if depth == 0 {
+			if loc[1] != len(output) || ids != 1 {
+				t.Fatalf("expected one complete #photo-gallery root: %s", output)
+			}
+			return
+		}
+	}
+	t.Fatalf("gallery root is not closed: %s", output)
 }
 
 // browseAttrs reads the first opening tag of this kind in a scoped template fragment.
