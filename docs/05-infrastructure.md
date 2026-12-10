@@ -12,39 +12,32 @@ Stage 1: builder
   Purpose: compile the Go binary with all dependencies
   Steps:
     - Copy go.mod / go.sum; download modules (layer cache)
-    - Copy source; run `go build -ldflags="-s -w" -o /app/bin/app ./cmd/app`
+    - Copy source; run `CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /build/bin/app ./cmd/app`
     - Strip debug symbols (-s -w) to reduce binary size
 
 Stage 2: runtime
-  Base:    gcr.io/distroless/static:latest  (or alpine:latest)
+  Base:    gcr.io/distroless/static:latest
   Purpose: minimal attack surface — no shell, no package manager
   Steps:
-    - Create non-root user (UID 1000, GID 1000)
-    - Copy compiled binary from builder stage
-    - Copy web/templates and web/static (if not embedded in binary)
-    - Set USER 1000
+    - Run as distroless's built-in nonroot user (UID 65532, GID 65532); no user is created
+    - WORKDIR /app
+    - Copy compiled binary from builder stage to /app/app
+    - Copy the builder's web/ directory (templates and static files) to /app/web
+    - Copy the builder's empty photo storage directory to /app/data
+    - Set USER 65532:65532
     - EXPOSE 8080
-    - ENTRYPOINT ["/app/bin/app"]
+    - ENTRYPOINT ["./app"]
 ```
 
 **Security properties:**
 - No secrets baked into layers — all config comes from env vars at runtime
-- Non-root execution (UID 1000)
+- Non-root execution (UID 65532)
 - Distroless base has no shell → no exec attacks if container is compromised
-- Build artifacts stay in the builder stage; runtime image contains only the binary
+- Build artifacts stay in the builder stage; runtime image contains only the binary, the web assets and the empty photo storage directory
 
 ### `.dockerignore`
 
-```
-.env*
-.git/
-.gitignore
-*.md
-bin/
-tmp/
-node_modules/
-web/static/css/dist/    # Tailwind output (rebuilt in Docker build)
-```
+The ignore list lives in [`.dockerignore`](../.dockerignore); it keeps `.env` files, `.git/`, build output and local tooling files out of the build context.
 
 ---
 
@@ -57,18 +50,22 @@ All development and deployment workflows are driven by `make`. No `bash` scripts
 | `make dev` | `docker compose -f compose.dev.yaml up --build` — postgres + smtp4dev + app container (migrate up → Tailwind watch + air hot reload) |
 | `make dev-up` / `dev-down` / `dev-logs` / `dev-shell` / `dev-reset` | Detached start / stop / follow logs / shell in app container / stop and delete dev volumes |
 | `make run` | `go run ./cmd/app` — run without live-reload |
-| `make build` | `go build -o bin/app ./cmd/app` |
+| `make build` | `go build -ldflags="-s -w" -o ./bin/light-party ./cmd/app` |
 | `make test` | `go test ./...` |
-| `make fmt` | `gofmt -w .` and `goimports -w .` |
+| `make test-integration` | `go test -tags integration ./...` |
+| `make test-cover` | `go test -coverprofile=coverage.out ./...`, then `go tool cover -html=coverage.out` |
+| `make fmt` | `gofmt -w .` |
 | `make lint` | `golangci-lint run` |
+| `make daisyui-install` | Download `daisyui.mjs` and `daisyui-theme.mjs` into `web/static/css/`; make dev and make dev-up run it first when the DaisyUI bundle is missing |
 | `make tailwind` | One-shot Tailwind CSS build (minified) |
 | `make migrate-up` | `migrate … up`, run inside the dev app container |
 | `make migrate-down` | `migrate … down 1`, run inside the dev app container |
 | `make migrate-create NAME=x` | `migrate create -ext sql -dir db/migrations -seq x`, in a throwaway dev container |
 | `make migrate-status` | `migrate … version`, run inside the dev app container |
-| `make sqlc-generate` | `sqlc generate` |
-| `make docker-build` | `docker build -t app:dev .` |
-| `make prod` | Build production image with `APP_ENV=production` tag |
+| `make sqlc-generate` | `sqlc generate -f db/sqlc.yaml` |
+| `make docker-build` | `docker build -t light-party:dev .` |
+| `make docker-run` | Run the `light-party:dev` image detached with `--env-file .env`, publishing the port (default 8080) and mounting the volume `light-party-photos:/app/data/photos` for photo storage |
+| `make prod` | `docker build -t light-party:prod --build-arg APP_ENV=production .` |
 | `make clean` | `rm -rf bin/ tmp/` |
 
 `.air.toml` is configured to watch `**/*.go`, `web/templates/**`, and rebuild on change.
@@ -211,12 +208,11 @@ Run `go test -coverprofile=coverage.out ./...` then `go tool cover -html=coverag
 
 ```
 # One-time setup
-make migrate-up         # apply DB schema
 make sqlc-generate      # generate DB code
 make tailwind           # initial CSS build
 
 # Day-to-day
-make dev                # hot-reload Go + Tailwind watch (concurrent)
+make dev                # hot-reload Go + Tailwind watch (concurrent); applies DB migrations on start
 
 # Before committing
 make fmt                # format all Go files
@@ -226,7 +222,7 @@ make test-integration   # integration tests (requires Docker)
 
 # Deployment
 make prod               # build production Docker image
-docker run --env-file .env app:prod
+docker run --env-file .env light-party:prod
 ```
 
 ## Production Deployment Checklist
@@ -234,9 +230,9 @@ docker run --env-file .env app:prod
 - `APP_ENV=production` is set
 - `JWT_SECRET` is ≥32 bytes of random data
 - `DATABASE_URL` points to a production Postgres instance
-- Migrations have been run (`make migrate-up`) before deploying a new image
+- Migrations are applied to the production database before the new image serves traffic; how this is done is not decided yet (see [Release](#release))
 - SMTP credentials are configured and tested
-- Container runs as UID 1000 (enforced by Dockerfile)
+- Container runs as UID 65532 (enforced by Dockerfile)
 - No `.env` files are present inside the image
 - `/ready` endpoint is wired to the load balancer health check
 - Configure the hosting platform to collect both stdout and stderr. App logs are JSON on stdout with `APP_ENV=production` and text on stdout otherwise; early configuration failures are plain text on stderr. No hosting platform or log collector has been selected yet. See [Logs](#logs).
