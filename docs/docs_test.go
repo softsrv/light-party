@@ -1040,14 +1040,25 @@ func checkInfraCode(doc, dockerfile, makefile string) error {
 // reader sees naming migrations, the migrate tool or the schema.
 var schemaRe = regexp.MustCompile(`(?i)migrat|schema`)
 
-// checkMigrationItems holds the production checklist's migration entry to
-// a fixed structure, since how production migrates is not decided: at least
-// one item is about migrations, and every such item links to the Release
-// section (#release, the one owner of that decision), states it is not
-// decided yet, and shows no command (no code span or code block). A second
-// item giving a procedure beside the undecided one therefore fails.
+// migrationItem is the one text the production checklist may show about
+// migrations, as a reader sees it (whitespace normalized), and
+// migrationLink is its only link: how production migrates is not decided
+// and the Release section owns that decision.
+const (
+	migrationItem = "Migrations are applied to the production database before the new image serves traffic; how this is done is not decided yet (see Release)"
+	migrationLink = "#release"
+)
+
+// checkMigrationItems pins the production checklist's migration entry to
+// migrationItem, since how production migrates is not decided. Exactly one
+// item is about migrations; its whole visible text must equal migrationItem,
+// its only link must go to migrationLink, and it shows no code span or code
+// block. Pinning the whole text, rather than looking for a marker, rejects
+// any added sentence, prose procedure or rewording without guessing at
+// procedural phrasing; a second migration item fails because only one is
+// allowed.
 func checkMigrationItems(body []ast.Node, src []byte, bad func(string, ...any)) {
-	found := false
+	found := 0
 	for _, n := range body {
 		_ = ast.Walk(n, func(c ast.Node, entering bool) (ast.WalkStatus, error) {
 			item, ok := c.(*ast.ListItem)
@@ -1069,16 +1080,16 @@ func checkMigrationItems(body []ast.Node, src []byte, bad func(string, ...any)) 
 				}
 				return ast.WalkContinue, nil
 			})
-			all := strings.Join(text, " ")
+			all := strings.Join(strings.Fields(strings.Join(text, " ")), " ")
 			if !schemaRe.MatchString(all) {
 				return ast.WalkSkipChildren, nil
 			}
-			found = true
-			if !hasLink([]ast.Node{item}, "#release") {
-				bad("production checklist item %q is about migrations but does not link to the Release section (#release)", all)
+			found++
+			if all != migrationItem {
+				bad("production checklist migration item reads %q; it must read exactly %q, since how production migrates is not decided yet", all, migrationItem)
 			}
-			if !strings.Contains(strings.ToLower(all), "not decided yet") {
-				bad("production checklist item %q is about migrations but does not say how production migrates is not decided yet", all)
+			if links := linkDestinations(item); !slices.Equal(links, []string{migrationLink}) {
+				bad("production checklist migration item links to %q; its only link must be %q", links, migrationLink)
 			}
 			if commands > 0 {
 				bad("production checklist item %q shows a migration command; how production migrates is not decided yet", all)
@@ -1086,9 +1097,21 @@ func checkMigrationItems(body []ast.Node, src []byte, bad func(string, ...any)) 
 			return ast.WalkSkipChildren, nil
 		})
 	}
-	if !found {
-		bad("production checklist has no item on production migrations linking to the Release section")
+	if found != 1 {
+		bad("production checklist has %d items on migrations; it must have exactly one, reading %q", found, migrationItem)
 	}
+}
+
+// linkDestinations returns the destination of each live link under n.
+func linkDestinations(n ast.Node) []string {
+	var out []string
+	_ = ast.Walk(n, func(c ast.Node, entering bool) (ast.WalkStatus, error) {
+		if l, ok := c.(*ast.Link); ok && entering {
+			out = append(out, string(l.Destination))
+		}
+		return ast.WalkContinue, nil
+	})
+	return out
 }
 
 // ticks turns ^ into a backtick so fixtures can hold Markdown code spans.
@@ -1183,7 +1206,7 @@ All workflows are driven by ^make^. No ^bash^ scripts.
 ## Production Deployment Checklist
 
 - ^APP_ENV=production^ is set
-- Migrations are applied before traffic; how is not decided yet (see [Release](#release))
+- Migrations are applied to the production database before the new image serves traffic; how this is done is not decided yet (see [Release](#release))
 - Container runs as UID 4242
 `)
 
@@ -1227,6 +1250,8 @@ func TestInfraMatchesCode(t *testing.T) {
 		"ellipsis span in order":                 doc("^migrate … up^", "^migrate … up^ and ^sh … migrate^"),
 		"urls, volumes and ports are not images": doc("The container runs", "See ^https://h.example:8443/x^, ^demo-photos:/srv/data^, ^postgres://u@h:5432/db^. The container runs"),
 		"checklist names a host-only target":     doc("- ^APP_ENV=production^ is set", "- ^APP_ENV=production^ is set\n- Run ^clean^ and ^make build^"),
+		"checklist item emphasis and wrapping":   doc("how this is done is not decided yet", "how this is done\n  is **not decided yet**"),
+		"checklist item hidden comment":          doc("(see [Release](#release))", "(see [Release](#release))<!-- run migrate on the host -->"),
 		"checklist names a longer word": {swap(goodInfraDoc, "- ^APP_ENV=production^ is set", "- ^APP_ENV=production^ is set\n- No cleanup or clean-all step exists"),
 			goodDockerfile, swap(goodMakefile, "\trm -rf $(BIN_DIR)\n", "\t$(DEV_EXEC) rm -rf $(BIN_DIR)\n")},
 	}
@@ -1306,42 +1331,50 @@ func TestInfraMatchesCode(t *testing.T) {
 			goodDockerfile, swap(goodMakefile, "\trm -rf $(BIN_DIR)\n", "\tcd . && docker compose run app rm -rf $(BIN_DIR)\n")},
 		"code docker-compose binary": {swap(goodInfraDoc, "- ^APP_ENV=production^ is set", "- ^APP_ENV=production^ is set\n- Run ^clean^"),
 			goodDockerfile, swap(goodMakefile, "\trm -rf $(BIN_DIR)\n", "\tFOO=1 docker-compose run app rm -rf $(BIN_DIR)\n")},
-		"dev-only target with a first-line @":  doc("- ^APP_ENV=production^ is set", "- ^APP_ENV=production^ is set\n- Run ^make migrate-new^"),
-		"checklist gives a process":            doc("how is not decided yet", "run the migrate tool"),
-		"checklist adds a host procedure":      doc("- Container runs as UID 4242", "- Then apply migrations on the host with the migrate tool\n- Container runs as UID 4242"),
-		"checklist adds a command beside it":   doc("- Container runs as UID 4242", "- Run ^migrate -path db/migrations up^ against production\n- Container runs as UID 4242"),
-		"checklist command in the item":        doc("how is not decided yet", "how is not decided yet; meanwhile ^migrate up^"),
-		"checklist command fence in the item":  doc("how is not decided yet (see [Release](#release))", "how is not decided yet (see [Release](#release))\n\n  ~~~\n  migrate up\n  ~~~"),
-		"checklist schema item unlinked":       doc("- Container runs as UID 4242", "- Schema changes are applied by hand; not decided yet\n- Container runs as UID 4242"),
-		"checklist item link removed":          doc("(see [Release](#release))", "(see Release)"),
-		"checklist item link in comment":       doc("(see [Release](#release))", "<!-- [Release](#release) -->"),
-		"checklist migrations item removed":    doc("- Migrations are applied before traffic; how is not decided yet (see [Release](#release))\n", ""),
-		"checklist missing":                    doc("## Production Deployment Checklist", "## Checklist"),
-		"dockerignore not linked":              doc("[^.dockerignore^](../.dockerignore)", "^.dockerignore^"),
-		"dockerignore wrong link":              doc("](../.dockerignore)", "](.dockerignore)"),
-		"dockerignore link in comment":         doc("[^.dockerignore^](../.dockerignore).", "<!-- [^.dockerignore^](../.dockerignore) -->"),
-		"dockerignore copied in fence":         doc("The list lives", "~~~\n.env\n~~~\n\nThe list lives"),
-		"dockerignore copied indented":         doc("The list lives", "    .env\n\nThe list lives"),
-		"no dockerignore section":              doc("### ^.dockerignore^", "### ignore"),
-		"code USER changed":                    docker("USER 4242:4243", "USER 5000:4243"),
-		"code GID changed":                     docker("USER 4242:4243", "USER 4242:5000"),
-		"code ENTRYPOINT changed":              docker(`ENTRYPOINT ["./demo"]`, `ENTRYPOINT ["./other"]`),
-		"code build -o changed":                docker("-o /build/bin/demo", "-o /build/bin/other"),
-		"code base image changed":              docker("golang:1.27-alpine", "golang:1.28-alpine"),
-		"code runtime image changed":           docker("static:latest", "static:nonroot"),
-		"code APP_NAME changed":                mk("APP_NAME := demo", "APP_NAME := other"),
-		"code BIN_DIR changed":                 mk("BIN_DIR  := ./out", "BIN_DIR  := ./dist"),
-		"code recipe changed":                  mk("docker build -t $(APP_NAME):prod", "docker build -t $(APP_NAME):prod --pull"),
-		"code recipe argument narrowed":        mk("\trm -rf $(BIN_DIR)\n", "\trm -rf $(BIN_DIR)/sub\n"),
-		"code recipe argument extended":        mk("\trm -rf $(BIN_DIR)\n", "\trm -rf $(BIN_DIR)x\n"),
-		"code recipe dot narrowed":             mk(":prod \\\n\t  .\n", ":prod \\\n\t  ./cmd\n"),
-		"row span cut inside a word":           doc("^rm -rf ./out^", "^rm -rf ./ou^"),
-		"row span word cut inside a word":      doc("^docker build -t demo:prod .^", "^-t demo^"),
-		"code target added":                    mk("clean:\n", "extra:\n\ttrue\n\nclean:\n"),
-		"code target removed":                  mk("clean:\n\trm -rf $(BIN_DIR)\n\n", ""),
-		"variable-defined target undocumented": doc("| ^make gen.txt^ | ^touch gen.txt^ |\n", ""),
-		"code variable-defined target added":   mk("GEN := gen.txt", "GEN := gen.txt more.txt"),
-		"code variable target renamed":         mk("GEN := gen.txt", "GEN := gen2.txt"),
+		"dev-only target with a first-line @":    doc("- ^APP_ENV=production^ is set", "- ^APP_ENV=production^ is set\n- Run ^make migrate-new^"),
+		"checklist gives a process":              doc("how this is done is not decided yet", "run the migrate tool"),
+		"checklist adds a host procedure":        doc("- Container runs as UID 4242", "- Then apply migrations on the host with the migrate tool\n- Container runs as UID 4242"),
+		"checklist adds a command beside it":     doc("- Container runs as UID 4242", "- Run ^migrate -path db/migrations up^ against production\n- Container runs as UID 4242"),
+		"checklist command in the item":          doc("how this is done is not decided yet", "how this is done is not decided yet; meanwhile ^migrate up^"),
+		"checklist command fence in the item":    doc("how this is done is not decided yet (see [Release](#release))", "how this is done is not decided yet (see [Release](#release))\n\n  ~~~\n  migrate up\n  ~~~"),
+		"checklist schema item unlinked":         doc("- Container runs as UID 4242", "- Schema changes are applied by hand; not decided yet\n- Container runs as UID 4242"),
+		"checklist item adds a host procedure":   doc("(see [Release](#release))", "(see [Release](#release)). Until then, an operator applies them from the host with the migrate binary before each release"),
+		"checklist procedure in marker sentence": doc("how this is done is not decided yet", "how this is done is not decided yet beyond running the migrate binary on the host"),
+		"checklist item negated rewording":       doc("Migrations are applied to", "Migrations are never applied to"),
+		"checklist item inserted modifier":       doc("how this is done is not", "how this is always done by hand is not"),
+		"checklist item synonym":                 doc("Migrations are applied to", "Migrations are run against"),
+		"checklist item link elsewhere":          doc("(see [Release](#release))", "(see [Release](#runbook))"),
+		"checklist item hidden extra link":       doc("(see [Release](#release))", "(see [Release](#release)[](https://x.example/runbook))"),
+		"checklist migration item twice":         doc("- Container runs as UID 4242", "- Migrations are applied to the production database before the new image serves traffic; how this is done is not decided yet (see [Release](#release))\n- Container runs as UID 4242"),
+		"checklist item link removed":            doc("(see [Release](#release))", "(see Release)"),
+		"checklist item link in comment":         doc("(see [Release](#release))", "<!-- [Release](#release) -->"),
+		"checklist migrations item removed":      doc("- Migrations are applied to the production database before the new image serves traffic; how this is done is not decided yet (see [Release](#release))\n", ""),
+		"checklist missing":                      doc("## Production Deployment Checklist", "## Checklist"),
+		"dockerignore not linked":                doc("[^.dockerignore^](../.dockerignore)", "^.dockerignore^"),
+		"dockerignore wrong link":                doc("](../.dockerignore)", "](.dockerignore)"),
+		"dockerignore link in comment":           doc("[^.dockerignore^](../.dockerignore).", "<!-- [^.dockerignore^](../.dockerignore) -->"),
+		"dockerignore copied in fence":           doc("The list lives", "~~~\n.env\n~~~\n\nThe list lives"),
+		"dockerignore copied indented":           doc("The list lives", "    .env\n\nThe list lives"),
+		"no dockerignore section":                doc("### ^.dockerignore^", "### ignore"),
+		"code USER changed":                      docker("USER 4242:4243", "USER 5000:4243"),
+		"code GID changed":                       docker("USER 4242:4243", "USER 4242:5000"),
+		"code ENTRYPOINT changed":                docker(`ENTRYPOINT ["./demo"]`, `ENTRYPOINT ["./other"]`),
+		"code build -o changed":                  docker("-o /build/bin/demo", "-o /build/bin/other"),
+		"code base image changed":                docker("golang:1.27-alpine", "golang:1.28-alpine"),
+		"code runtime image changed":             docker("static:latest", "static:nonroot"),
+		"code APP_NAME changed":                  mk("APP_NAME := demo", "APP_NAME := other"),
+		"code BIN_DIR changed":                   mk("BIN_DIR  := ./out", "BIN_DIR  := ./dist"),
+		"code recipe changed":                    mk("docker build -t $(APP_NAME):prod", "docker build -t $(APP_NAME):prod --pull"),
+		"code recipe argument narrowed":          mk("\trm -rf $(BIN_DIR)\n", "\trm -rf $(BIN_DIR)/sub\n"),
+		"code recipe argument extended":          mk("\trm -rf $(BIN_DIR)\n", "\trm -rf $(BIN_DIR)x\n"),
+		"code recipe dot narrowed":               mk(":prod \\\n\t  .\n", ":prod \\\n\t  ./cmd\n"),
+		"row span cut inside a word":             doc("^rm -rf ./out^", "^rm -rf ./ou^"),
+		"row span word cut inside a word":        doc("^docker build -t demo:prod .^", "^-t demo^"),
+		"code target added":                      mk("clean:\n", "extra:\n\ttrue\n\nclean:\n"),
+		"code target removed":                    mk("clean:\n\trm -rf $(BIN_DIR)\n\n", ""),
+		"variable-defined target undocumented":   doc("| ^make gen.txt^ | ^touch gen.txt^ |\n", ""),
+		"code variable-defined target added":     mk("GEN := gen.txt", "GEN := gen.txt more.txt"),
+		"code variable target renamed":           mk("GEN := gen.txt", "GEN := gen2.txt"),
 		"code target made dev-only": {swap(goodInfraDoc, "- ^APP_ENV=production^ is set", "- ^APP_ENV=production^ is set\n- Run ^make clean^"),
 			goodDockerfile, swap(goodMakefile, "\trm -rf $(BIN_DIR)\n", "\t$(DEV_EXEC) rm -rf $(BIN_DIR)\n")},
 		"Dockerfile without USER":     docker("USER 4242:4243\n", ""),
