@@ -21,6 +21,8 @@ import (
 
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/ast"
+	"github.com/yuin/goldmark/extension"
+	east "github.com/yuin/goldmark/extension/ast"
 	"github.com/yuin/goldmark/text"
 )
 
@@ -2743,37 +2745,6 @@ func TestNoPhantomTestInfra(t *testing.T) {
 
 // ── Claims 3.1, 3.2: the Router Layout matches router.go ─────────────────────
 
-// paragraphLines returns the lines of a paragraph as a reader sees them: the
-// text of each inline node (code spans included, backticks not), one entry
-// per source line. Raw inline HTML, comments included, shows nothing. The
-// docs parser enables no table extension, so a table row is one such line.
-func paragraphLines(n ast.Node, src []byte) []string {
-	var lines []string
-	var cur strings.Builder
-	_ = ast.Walk(n, func(c ast.Node, entering bool) (ast.WalkStatus, error) {
-		if !entering {
-			return ast.WalkContinue, nil
-		}
-		switch t := c.(type) {
-		case *ast.RawHTML:
-			return ast.WalkSkipChildren, nil
-		case *ast.Text:
-			cur.Write(t.Value(src))
-			if t.SoftLineBreak() || t.HardLineBreak() {
-				lines = append(lines, cur.String())
-				cur.Reset()
-			}
-		case *ast.String:
-			cur.Write(t.Value)
-		}
-		return ast.WalkContinue, nil
-	})
-	if cur.Len() > 0 {
-		lines = append(lines, cur.String())
-	}
-	return lines
-}
-
 // Auth classes of a route, as router.go applies them.
 const (
 	classPublic   = "Public"
@@ -3464,54 +3435,47 @@ func TestRoutes(t *testing.T) {
 
 const handlersHeading = "Handler Responsibilities (internal/http/handlers/)"
 
-// tableCells splits one table row line into trimmed cells; ok is false for a
-// line that is not a row (no leading and trailing pipe) or is the separator.
-func tableCells(line string) ([]string, bool) {
-	l := strings.TrimSpace(line)
-	if len(l) < 2 || l[0] != '|' || l[len(l)-1] != '|' {
-		return nil, false
-	}
-	parts := strings.Split(l[1:len(l)-1], "|")
-	cells := make([]string, len(parts))
-	sep := true
-	for i, c := range parts {
-		cells[i] = strings.TrimSpace(c)
-		if strings.Trim(cells[i], "-: ") != "" {
-			sep = false
-		}
-	}
-	return cells, !sep
+// gfm parses with GitHub's table extension, for the checks that read tables:
+// a table is what GitHub renders as one, and each row holds only the cells
+// the header declares (the parser drops any beyond its width).
+var gfm = goldmark.New(goldmark.WithExtensions(extension.Table))
+
+func parseGFM(doc string) parsed {
+	src := []byte(doc)
+	return parsed{src: src, doc: gfm.Parser().Parse(text.NewReader(src))}
 }
 
-// isDelimiterRow reports whether line is a table delimiter row ("|---|:-:|")
-// and how many columns it declares.
-func isDelimiterRow(line string) (int, bool) {
-	l := strings.TrimSpace(line)
-	if len(l) < 2 || l[0] != '|' || l[len(l)-1] != '|' {
-		return 0, false
-	}
-	parts := strings.Split(l[1:len(l)-1], "|")
-	for _, c := range parts {
-		if !delimiterCellRe.MatchString(strings.TrimSpace(c)) {
-			return 0, false
-		}
-	}
-	return len(parts), true
-}
-
-var delimiterCellRe = regexp.MustCompile(`^:?-+:?$`)
-
-// tableRows returns the body rows of each table under nodes, tagged with the
-// nearest preceding heading of any level in nodes ("" before the first). A
-// table is what a reader sees rendered as one: a header row directly followed
-// by a delimiter row of the same column count, then its body rows. Pipe lines
-// with no delimiter render as paragraph text and hold no rows; so do
-// comments, fences and headings.
+// tableRow is one rendered body row: the text of each cell the header
+// declares, and the nearest preceding heading among the section's blocks.
 type tableRow struct {
+	header  []string // the header cells' text, one per column
 	cells   []string
 	heading string
 }
 
+// cell returns the row's cell under the header column named col, and whether
+// the table has exactly one such column.
+func (r tableRow) cell(col string) (string, bool) {
+	at := -1
+	for i, h := range r.header {
+		if h == col {
+			if at >= 0 {
+				return "", false
+			}
+			at = i
+		}
+	}
+	if at < 0 || at >= len(r.cells) {
+		return "", false
+	}
+	return r.cells[at], true
+}
+
+// tableRows returns the rendered body rows of each table that is a direct
+// block of nodes (parsed by parseGFM), tagged with the nearest preceding
+// heading of any level in nodes ("" before the first). Pipe lines that do not
+// render as a table, and tables in comments, fences or block quotes, hold no
+// rows; a cell's text is what the reader sees (inline comments show nothing).
 func tableRows(nodes []ast.Node, src []byte) []tableRow {
 	var out []tableRow
 	heading := ""
@@ -3519,38 +3483,26 @@ func tableRows(nodes []ast.Node, src []byte) []tableRow {
 		switch t := n.(type) {
 		case *ast.Heading:
 			heading = strings.TrimSpace(textOf(t, src))
-		case *ast.Paragraph:
-			lines := paragraphLines(t, src)
-			inTable := false
-			for i, l := range lines {
-				if !inTable {
-					cols, isDelim := isDelimiterRow(l)
-					if isDelim && i > 0 {
-						if head, ok := tableCells(lines[i-1]); ok && len(head) == cols {
-							inTable = true
-						}
-					}
-					continue
+		case *east.Table:
+			cellsOf := func(row ast.Node) []string {
+				var cells []string
+				for c := row.FirstChild(); c != nil; c = c.NextSibling() {
+					cells = append(cells, strings.TrimSpace(textOf(c, src)))
 				}
-				cells, ok := tableCells(l)
-				if !ok {
-					inTable = false
-					continue
+				return cells
+			}
+			var header []string
+			for r := t.FirstChild(); r != nil; r = r.NextSibling() {
+				switch row := r.(type) {
+				case *east.TableHeader:
+					header = cellsOf(row)
+				case *east.TableRow:
+					out = append(out, tableRow{header: header, cells: cellsOf(row), heading: heading})
 				}
-				out = append(out, tableRow{cells: cells, heading: heading})
 			}
 		}
 	}
 	return out
-}
-
-func hasCell(cells []string, want string) bool {
-	for _, c := range cells {
-		if c == want {
-			return true
-		}
-	}
-	return false
 }
 
 // handlerDecls maps each handler name declared in a non-test file directly in
@@ -3574,10 +3526,12 @@ func handlerDecls(fsys fs.FS) (map[string]string, error) {
 
 // checkHandlerRows requires "## Handler Responsibilities" to hold, for every
 // route router.go registers with a handler (every route but "GET /" and
-// "GET /static/"), exactly one table row with a cell equal to its method and
-// a cell equal to its path; that row must sit under the "### handlers/<file>"
-// heading of the file declaring the handler, and its first cell must be the
-// handler's name in code, or the documented descriptive form "Handle"+name.
+// "GET /static/"), exactly one rendered table row whose Method cell equals its
+// method and whose Path cell equals its path (cells as GitHub renders them:
+// none past the header's width); that row must sit under the
+// "### handlers/<file>" heading of the file declaring the handler, and its
+// Handler cell must be the handler's name, or the documented descriptive form
+// "Handle"+name.
 func checkHandlerRows(doc string, fsys fs.FS) error {
 	facts, err := routerFacts(fsys)
 	if err != nil {
@@ -3587,7 +3541,7 @@ func checkHandlerRows(doc string, fsys fs.FS) error {
 	if err != nil {
 		return err
 	}
-	p := parse(doc)
+	p := parseGFM(doc)
 	body, err := section(blocks(p), p.src, 2, handlersHeading)
 	if err != nil {
 		return err
@@ -3602,7 +3556,9 @@ func checkHandlerRows(doc string, fsys fs.FS) error {
 		}
 		var hit []tableRow
 		for _, row := range rows {
-			if hasCell(row.cells, r.method) && hasCell(row.cells, r.path) {
+			m, okM := row.cell("Method")
+			pth, okP := row.cell("Path")
+			if okM && okP && m == r.method && pth == r.path {
 				hit = append(hit, row)
 			}
 		}
@@ -3616,7 +3572,7 @@ func checkHandlerRows(doc string, fsys fs.FS) error {
 		if want := "handlers/" + file; hit[0].heading != want {
 			return fmt.Errorf("route %q is under %q; its handler %s is declared in %s", r.pattern, hit[0].heading, r.handler, want)
 		}
-		first := strings.Trim(hit[0].cells[0], "` ")
+		first, _ := hit[0].cell("Handler")
 		if first != r.handler && first != "Handle"+r.handler {
 			return fmt.Errorf("route %q: row names handler %q; code names %q", r.pattern, first, r.handler)
 		}
@@ -3630,29 +3586,30 @@ var (
 )
 
 // checkErrorRow requires the "### Error Responses" table to have exactly one
-// row whose first cell is "Auth failure (expired token)", with status 401,
-// and that row's own text to state both HX-Trigger: token-expired and
-// HX-Redirect: /login.
+// rendered row whose Scenario cell is "Auth failure (expired token)", whose
+// Status cell is 401, and whose Response cell itself states both
+// HX-Trigger: token-expired and HX-Redirect: /login. A cell past the header's
+// width is dropped by the renderer, so it never counts.
 func checkErrorRow(doc string) error {
-	p := parse(doc)
+	p := parseGFM(doc)
 	body, err := section(blocks(p), p.src, 3, "Error Responses")
 	if err != nil {
 		return err
 	}
 	var hit []tableRow
 	for _, row := range tableRows(body, p.src) {
-		if row.cells[0] == "Auth failure (expired token)" {
+		if sc, _ := row.cell("Scenario"); sc == "Auth failure (expired token)" {
 			hit = append(hit, row)
 		}
 	}
 	if len(hit) != 1 {
 		return fmt.Errorf("Error Responses has %d expired-token rows; want exactly one", len(hit))
 	}
-	cells := hit[0].cells
-	if len(cells) < 3 || cells[1] != "401" {
-		return fmt.Errorf("expired-token row does not have status 401: %q", strings.Join(cells, " | "))
+	status, _ := hit[0].cell("Status")
+	if status != "401" {
+		return fmt.Errorf("expired-token row does not have status 401: %q", strings.Join(hit[0].cells, " | "))
 	}
-	text := strings.Join(cells[2:], " | ")
+	text, _ := hit[0].cell("Response")
 	if !expiredTriggerRe.MatchString(text) {
 		return fmt.Errorf("expired-token row does not state HX-Trigger: token-expired: %q", text)
 	}
@@ -3682,6 +3639,9 @@ func TestHandlerRows(t *testing.T) {
 		"heading missing":                        "# H\n\nText.\n",
 		"photos table delimiter removed":         revert(t, real, "| Handler | Method | Path | Description |\n|---|---|---|---|\n| `Dashboard` |", "| Handler | Method | Path | Description |\n| `Dashboard` |"),
 		"photos table delimiter of wrong width":  revert(t, real, "| Handler | Method | Path | Description |\n|---|---|---|---|\n| `Dashboard` |", "| Handler | Method | Path | Description |\n|---|---|\n| `Dashboard` |"),
+		"wrong path, right one in a fifth cell":  revert(t, real, "| `Upload` | POST | `/photos` |", "| `Upload` | POST | `/photoz` | Upload | `/photos` |"),
+		"wrong method, right one past the width": revert(t, real, "| `Delete` | DELETE | `/photos/{id}` |", "| `Delete` | GET | `/photos/{id}` | x | DELETE |"),
+		"method and path swapped":                revert(t, real, "| `Upload` | POST | `/photos` |", "| `Upload` | `/photos` | POST |"),
 		"photos table header removed":            revert(t, real, "| Handler | Method | Path | Description |\n|---|---|---|---|\n| `Dashboard` |", "|---|---|---|---|\n| `Dashboard` |"),
 	} {
 		if err := checkHandlerRows(doc, root); err == nil {
@@ -3748,6 +3708,8 @@ func TestErrorRow(t *testing.T) {
 		"row only in a comment":         doc("<!-- " + row + " -->"),
 		"row in a fence":                doc("\n```\n" + row + "\n```\n"),
 		"table delimiter removed":       revert(t, real, "| Scenario | Status | Response |\n|---|---|---|\n", "| Scenario | Status | Response |\n"),
+		"redirect in a fourth cell":     doc("| Auth failure (expired token) | 401 | `HX-Trigger: token-expired` | `HX-Redirect: /login` |"),
+		"redirect after inline comment": doc("| Auth failure (expired token) | 401 | `HX-Trigger: token-expired` <!-- `HX-Redirect: /login` --> |"),
 		"table delimiter malformed":     revert(t, real, "| Scenario | Status | Response |\n|---|---|---|\n", "| Scenario | Status | Response |\n|---|x|---|\n"),
 	} {
 		if err := checkErrorRow(d); err == nil {
