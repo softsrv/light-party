@@ -202,7 +202,7 @@ func TestIntegration_DesignShoppingListRoute(t *testing.T) {
 	draft := placementBody(t, calibratedLayout)
 	got := requireDesignResponse(t, postShoppingList(router, path, token, draft), 200, "data-shopping-list", "Find on Amazon", "www.amazon.com")
 	// Two runs of the 25 ft light against refFeet: 12.5 ft (1) + 50 ft (2) = 3 strands, 62.5 ft.
-	if !strings.Contains(got, "3 strands · 62.5 ft") || strings.Count(got, "data-shopping-row") != 1 {
+	if !strings.Contains(got, "3 strands · 62.5 ft") || strings.Count(got, "<li data-shopping-row ") != 1 {
 		t.Fatalf("owner's list does not total the draft against the saved reference: %s", got)
 	}
 	after := stored()
