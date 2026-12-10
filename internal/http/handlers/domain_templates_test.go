@@ -90,6 +90,16 @@ func TestDomainModelTemplates(t *testing.T) {
 				assertAuthClasses(t, icons[1], "eye-off", "hidden")
 			}
 		})
+		t.Run("no retired classes", func(t *testing.T) {
+			for _, tag := range authTags(shellElement(t, output, "body"), `[a-z][a-z0-9-]*`) {
+				for _, class := range strings.Fields(authAttrs(tag)["class"]) {
+					switch class {
+					case "form-control", "label-text", "input-bordered":
+						t.Errorf("retired daisyUI class %q in %s", class, tag)
+					}
+				}
+			}
+		})
 	})
 	t.Run("dashboard", func(t *testing.T) {
 		output := renderPage(t, renderer, "dashboard.html", map[string]any{"User": user, "MaxMB": int64(17), "Photos": []app.Photo{}})
