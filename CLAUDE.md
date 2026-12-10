@@ -135,6 +135,8 @@ pgxpool config: max 25 conns (`DB_MAX_CONNS`), min 5, max lifetime 1h, idle time
 
 `make dev` needs no `.env` (see Dev stack above). For `make run`, prod, or host tooling, copy `.env.example` to `.env`. Required vars: `DATABASE_URL`, `JWT_SECRET` (≥32 bytes), `APP_BASE_URL`, and all `SMTP_*` vars. `APP_ENV=production` gates JSON logging, secure cookies, and suppresses debug error detail.
 
+Optional: `AMAZON_ASSOCIATE_TAG` (an Amazon Associates tag) is added as `tag=` to every "Find on Amazon" link in the design shopping list; unset, the links carry no tag. It is read with `os.Getenv`, so startup never fails on it.
+
 ## Tech constraints
 
 - Go stdlib first; propose libraries with rationale before adding.

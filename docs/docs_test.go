@@ -3048,7 +3048,21 @@ func routerFacts(fsys fs.FS) ([]routeFact, error) {
 		}
 		switch rhs := as.Rhs[0].(type) {
 		case *goast.CallExpr:
-			if sel, ok := pkgSelector(rhs.Fun, handlersName); ok && strings.HasPrefix(sel, "New") {
+			// A constructor may be chained with setters that return the handler
+			// (NewDesignHandler(...).WithAmazonTag(tag)): look through them.
+			ctor := rhs
+			for {
+				s, ok := ctor.Fun.(*goast.SelectorExpr)
+				if !ok {
+					break
+				}
+				inner, ok := s.X.(*goast.CallExpr)
+				if !ok {
+					break
+				}
+				ctor = inner
+			}
+			if sel, ok := pkgSelector(ctor.Fun, handlersName); ok && strings.HasPrefix(sel, "New") {
 				ctors[id.Obj] = strings.TrimPrefix(sel, "New")
 			}
 			if isMWCall(rhs, "Authenticate") {
@@ -3307,19 +3321,20 @@ func TestRoutes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(facts) != 26 {
-		t.Errorf("router.go has %d routes; this test expects 26", len(facts))
+	if len(facts) != 33 {
+		t.Errorf("router.go has %d routes; this test expects 33", len(facts))
 	}
 	byPattern := map[string]routeFact{}
 	for _, f := range facts {
 		byPattern[f.pattern] = f
 	}
 	for pat, want := range map[string]routeFact{
-		"POST /photos":        {class: classVerified, figure: "30/hour", handler: "Upload"},
-		"POST /auth/logout":   {class: classAuth, handler: "Logout"},
-		"GET /login":          {class: classPublic, handler: "LoginPage"},
-		"DELETE /photos/{id}": {class: classVerified, handler: "Delete"},
-		"POST /auth/login":    {class: classPublic, figure: "5/15min", handler: "Login"},
+		"POST /photos":                     {class: classVerified, figure: "30/hour", handler: "Upload"},
+		"POST /auth/logout":                {class: classAuth, handler: "Logout"},
+		"GET /login":                       {class: classPublic, handler: "LoginPage"},
+		"DELETE /photos/{id}":              {class: classVerified, handler: "Delete"},
+		"POST /auth/login":                 {class: classPublic, figure: "5/15min", handler: "Login"},
+		"POST /designs/{id}/shopping-list": {class: classVerified, handler: "ShoppingList"},
 	} {
 		got := byPattern[pat]
 		if got.class != want.class || got.figure != want.figure || got.handler != want.handler {
@@ -3347,7 +3362,7 @@ func TestRoutes(t *testing.T) {
 		"old parenthesised form":                  revert(t, real, "  POST /photos [rate 30/hour per IP]                    → upload one photo; the limiter runs before authMW, see Photo upload\n", "  POST /photos                    → upload one photo; the limiter runs before authMW, see Photo upload (rate limited 30/hour per IP)\n"),
 		"old form on login":                       revert(t, real, "  POST /auth/login [rate 5/15min per IP]                → process login\n", "  POST /auth/login                → process login (rate limited 5/15min per IP)\n"),
 		"bracket in the wrong case":               revert(t, real, "[rate 30/hour per IP]", "[Rate 30/hour per IP]"),
-		"route line removed":                      revert(t, real, "  DELETE /photos/{id}             → delete the owner's photo; re-render the gallery\n", ""),
+		"route line removed":                      revert(t, real, "  DELETE /photos/{id}             → delete the owner's photo and its designs; re-render the gallery\n", ""),
 		"verify-email page line removed":          revert(t, real, "  GET  /verify-email              → render \"check your email\" / verification status page\n", ""),
 		"route moved to the public group":         revert(t, revert(t, real, "  GET  /profile                   → render profile page\n", ""), "  GET  /health ", "  GET  /profile                   → render profile page\n  GET  /health "),
 		"path only as a longer path":              revert(t, real, "  GET  /verify-email              → render", "  GET  /verify-emails             → render"),
@@ -3504,9 +3519,38 @@ func tableRows(nodes []ast.Node, src []byte) []tableRow {
 	return out
 }
 
-// handlerDecls maps each handler name declared in a non-test file directly in
+// declKey is the handlerDecls key of a handler: a method is filed under its
+// receiver type and name (CatalogHandler.Page), so two types may both declare
+// a method of one name; a plain function is filed under its name.
+func declKey(owner, name string) string {
+	if owner == "" || owner == name {
+		return name
+	}
+	return owner + "." + name
+}
+
+// recvTypeName returns the receiver type of a method, "" for a function.
+func recvTypeName(fd *goast.FuncDecl) string {
+	if fd.Recv == nil || len(fd.Recv.List) != 1 {
+		return ""
+	}
+	t := fd.Recv.List[0].Type
+	if star, ok := t.(*goast.StarExpr); ok {
+		t = star.X
+	}
+	if idx, ok := t.(*goast.IndexExpr); ok {
+		t = idx.X
+	}
+	if id, ok := t.(*goast.Ident); ok {
+		return id.Name
+	}
+	return ""
+}
+
+// handlerDecls maps each handler declared in a non-test file directly in
 // internal/http/handlers to the file it is declared in, by parsing the Go
-// source: methods by name, plain functions by name.
+// source: methods by receiver type and name (see declKey), plain functions by
+// name.
 func handlerDecls(fsys fs.FS) (map[string]string, error) {
 	files, err := goFiles(fsys, "internal/http/handlers", 0)
 	if err != nil {
@@ -3516,7 +3560,7 @@ func handlerDecls(fsys fs.FS) (map[string]string, error) {
 	for _, f := range files {
 		for _, d := range f.ast.Decls {
 			if fd, ok := d.(*goast.FuncDecl); ok && fd.Name.IsExported() {
-				out[fd.Name.Name] = path.Base(f.path)
+				out[declKey(recvTypeName(fd), fd.Name.Name)] = path.Base(f.path)
 			}
 		}
 	}
@@ -3564,7 +3608,7 @@ func checkHandlerRows(doc string, fsys fs.FS) error {
 		if len(hit) != 1 {
 			return fmt.Errorf("route %q has %d Handler Responsibilities rows; want exactly one", r.pattern, len(hit))
 		}
-		file, ok := decls[r.handler]
+		file, ok := decls[declKey(r.owner, r.handler)]
 		if !ok {
 			return fmt.Errorf("route %q: handler %s is not declared in internal/http/handlers", r.pattern, r.handler)
 		}
@@ -3634,6 +3678,9 @@ func TestHandlerRows(t *testing.T) {
 		"verify link row loses its path":         revert(t, real, "| `HandleVerifyEmail` | GET | `/auth/verify-email` |", "| `HandleVerifyEmail` | GET | `/verify-email` |"),
 		"row under the wrong file heading":       revert(t, real, "### `handlers/photos.go`", "### `handlers/other.go`"),
 		"handler name wrong":                     revert(t, real, "| `ChangePassword` | POST |", "| `ChangePw` | POST |"),
+		"catalog row under the renderer file":    revert(t, real, "### `handlers/catalog.go`", "### `handlers/renderer.go`"),
+		"catalog row names the receiver":         revert(t, real, "| `Page` | GET | `/catalog` |", "| `CatalogHandler.Page` | GET | `/catalog` |"),
+		"shopping-list row removed":              revert(t, real, "| `ShoppingList` | POST |", "| `ShoppingList` | PUT |"),
 		"handlers section in a comment":          "# H\n\n## Handler Responsibilities (`internal/http/handlers/`)\n\n<!--\n" + real + "-->\n",
 		"heading missing":                        "# H\n\nText.\n",
 		"photos table delimiter removed":         revert(t, real, "| Handler | Method | Path | Description |\n|---|---|---|---|\n| `Dashboard` |", "| Handler | Method | Path | Description |\n| `Dashboard` |"),
