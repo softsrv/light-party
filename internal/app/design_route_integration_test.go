@@ -143,6 +143,46 @@ func designEditorLocation(t *testing.T, w *httptest.ResponseRecorder) string {
 	return location
 }
 
+func (e designRouteEnv) requireDesignCount(t *testing.T, photoID uuid.UUID, want int) {
+	t.Helper()
+	var count int
+	if err := e.pool.QueryRow(t.Context(), `SELECT count(*) FROM designs WHERE photo_id = $1`, photoID).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != want {
+		t.Fatalf("persisted design count for %s = %d, want %d", photoID, count, want)
+	}
+}
+
+func TestIntegration_DesignOwnership(t *testing.T) {
+	e := newDesignRouteEnv(t)
+	router := e.router(t)
+	owner, ownerToken := e.user(t, true)
+	_, outsiderToken := e.user(t, true)
+	photo := e.photo(t, owner)
+	seed := createTestDesign(t, t.Context(), app.NewDesignService(e.queries), photo)
+	listPath, editorPath := "/photos/"+photo.ID.String()+"/designs", "/designs/"+seed.ID.String()
+	list := requireDesignResponse(t, designRequest(router, http.MethodGet, listPath, ownerToken, ""), http.StatusOK,
+		seed.Name, `href="`+editorPath+`"`)
+	requireDesignResponse(t, designRequest(router, http.MethodGet, editorPath, ownerToken, ""), http.StatusOK, seed.Name)
+	form := designForm(t, list, "New owner design")
+	e.requireDesignCount(t, photo.ID, 1)
+	for _, req := range []struct{ method, path, body string }{
+		{http.MethodGet, listPath, ""}, {http.MethodPost, listPath, form}, {http.MethodGet, editorPath, ""},
+	} {
+		t.Run(req.method+" "+req.path, func(t *testing.T) {
+			w := designRequest(router, req.method, req.path, outsiderToken, req.body)
+			body := requireDesignResponse(t, w, http.StatusNotFound)
+			if strings.Contains(body, seed.Name) || strings.Contains(body, editorPath) || strings.Contains(w.Header().Get("Location"), editorPath) {
+				t.Fatal("not-found response exposed another user's design")
+			}
+			e.requireDesignCount(t, photo.ID, 1)
+		})
+	}
+	designEditorLocation(t, designRequest(router, http.MethodPost, listPath, ownerToken, form))
+	e.requireDesignCount(t, photo.ID, 2)
+}
+
 func TestIntegration_DesignFlow(t *testing.T) {
 	e := newDesignRouteEnv(t)
 	router := e.router(t)
