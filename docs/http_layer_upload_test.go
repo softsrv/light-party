@@ -7,14 +7,23 @@ import (
 	"go/token"
 	"io/fs"
 	"os"
-	"regexp"
 	"strconv"
 	"strings"
 	"testing"
 	"testing/fstest"
+	"unicode"
 
 	"github.com/yuin/goldmark/ast"
 )
+
+// wordSet returns the identifier-like words of s (letters, digits, '_').
+func wordSet(s string) map[string]bool {
+	out := map[string]bool{}
+	for _, w := range strings.FieldsFunc(s, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' }) {
+		out[w] = true
+	}
+	return out
+}
 
 // uploadWrapPrefixes returns the prefix of every fmt.Errorf("<prefix>: %w")
 // that PhotoService.Upload returns, read from photo_service.go of fsys.
@@ -80,8 +89,6 @@ func loggingWriterUnwraps(fsys fs.FS) (bool, error) {
 	return false, nil
 }
 
-var routeLineResend = regexp.MustCompile(`(?m)^\s*POST\s+/auth/resend-verification\s.*$`)
-
 // checkUploadTruth requires docs/04 to match the code it describes:
 // the resend route sends a link, not a code; the Photo upload diagram draws
 // every error Upload wraps; the 2-minute deadline is not promised while the
@@ -97,12 +104,21 @@ func checkUploadTruth(doc string, fsys fs.FS) error {
 	if len(fences) != 1 {
 		return fmt.Errorf("Router Layout holds %d fenced blocks; want exactly one", len(fences))
 	}
-	resend := routeLineResend.FindString(strings.Join(fenceLines(fences[0], p.src), "\n"))
-	if resend == "" {
-		return fmt.Errorf("Router Layout has no POST /auth/resend-verification line")
+	routes, err := parseRouterFence(fenceLines(fences[0], p.src))
+	if err != nil {
+		return err
 	}
-	if !strings.Contains(resend, "link") || regexp.MustCompile(`\bcode\b`).MatchString(resend) {
-		return fmt.Errorf("resend line must say it emails a link, not a code: %q", strings.TrimSpace(resend))
+	var resend []string
+	for _, r := range routes {
+		if r.method == "POST" && r.path == "/auth/resend-verification" {
+			resend = append(resend, r.line)
+		}
+	}
+	if len(resend) != 1 {
+		return fmt.Errorf("Router Layout has %d POST /auth/resend-verification lines; want exactly one", len(resend))
+	}
+	if words := wordSet(resend[0]); !words["link"] || words["code"] {
+		return fmt.Errorf("resend line must say it emails a link, not a code: %q", strings.TrimSpace(resend[0]))
 	}
 
 	body, err := section(blocks(p), p.src, 2, "Photo upload")
@@ -127,14 +143,18 @@ func checkUploadTruth(doc string, fsys fs.FS) error {
 		return fmt.Errorf("Photo upload diagram does not draw a failed multipart read")
 	}
 
+	// The prose is what a reader sees as the section's content, through the
+	// shared walker: headings are labels, comments and empty items show
+	// nothing. The diagram is checked above, so fences are left out.
 	var prose strings.Builder
 	for _, n := range body {
 		if _, ok := n.(*ast.FencedCodeBlock); ok {
 			continue
 		}
-		prose.WriteString(textOf(n, p.src) + "\n")
+		prose.WriteString(contentOf(n, p.src) + "\n")
 	}
 	text := prose.String()
+	words := wordSet(text)
 	unwraps, err := loggingWriterUnwraps(fsys)
 	if err != nil {
 		return err
@@ -143,7 +163,7 @@ func checkUploadTruth(doc string, fsys fs.FS) error {
 		if strings.Contains(text, "extends the read deadline") {
 			return fmt.Errorf("Photo upload promises the 2-minute deadline; the logging writer does not pass it on")
 		}
-		if !regexp.MustCompile(`\bReadTimeout\b`).MatchString(text) {
+		if !words["ReadTimeout"] {
 			return fmt.Errorf("Photo upload does not say the upload stays under the server ReadTimeout")
 		}
 	}
@@ -176,6 +196,12 @@ func TestUploadTruth(t *testing.T) {
 		"ReadTimeout unnamed":         revert(t, real, "10-second `ReadTimeout`", "10-second timeout"),
 		"2xx-only claim":              revert(t, real, "so the browser sees a normal swap", "because HTMX only swaps 2xx responses, so the browser sees a normal swap"),
 		"plain 500 unsaid":            revert(t, real, "plain-text `500 Internal Server Error`", "plain-text error"),
+		"resend line says code too":   revert(t, real, "email a fresh verification link", "email a fresh verification link or code"),
+		"ReadTimeout only in a heading": revert(t, real, "10-second `ReadTimeout` set in `cmd/app/main.go`.",
+			"10-second timeout set in `cmd/app/main.go`.\n\n### The server's `ReadTimeout`\n\n"),
+		"500 only in a heading": revert(t, real, "answers a plain-text `500 Internal Server Error` instead,",
+			"answers a plain-text error instead,\n\n### `500 Internal Server Error`\n\n"),
+		"ReadTimeout only in a comment": revert(t, real, "10-second `ReadTimeout`", "10-second <!-- `ReadTimeout` --> timeout"),
 	} {
 		if err := checkUploadTruth(doc, root); err == nil {
 			t.Errorf("%s: check passed, want failure", name)

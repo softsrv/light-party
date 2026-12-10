@@ -4215,6 +4215,7 @@ func TestDocsMatchCodeBadFixtures(t *testing.T) {
 		{"service methods", 2, "Service Layer (`internal/app/`)", func(d string) error { return checkServiceMethods(d, root) }},
 		{"templates", 2, "Template Organization (`web/templates/`)", func(d string) error { return checkTemplates(d, root) }},
 		{"upload section", 2, "Photo upload", func(d string) error { return checkUploadSection(d, root) }},
+		{"upload truth", 2, "Photo upload", func(d string) error { return checkUploadTruth(d, root) }},
 	}
 	for _, c := range checks {
 		prefix := strings.Repeat("#", c.level) + " " + c.head + "\n"
