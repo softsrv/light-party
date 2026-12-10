@@ -3,6 +3,7 @@ package docs_test
 import (
 	"errors"
 	"fmt"
+	goast "go/ast"
 	"go/parser"
 	"go/token"
 	"io/fs"
@@ -703,50 +704,130 @@ func moduleOf(fsys fs.FS) (string, error) {
 	return "", errors.New("go.mod has no module line")
 }
 
+// goFiles parses each non-test .go file directly in dir.
+func goFiles(fsys fs.FS, dir string) ([]*goast.File, error) {
+	entries, err := fs.ReadDir(fsys, dir)
+	if err != nil {
+		return nil, err
+	}
+	fset := token.NewFileSet()
+	var out []*goast.File
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		src, err := fs.ReadFile(fsys, path.Join(dir, name))
+		if err != nil {
+			return nil, err
+		}
+		f, err := parser.ParseFile(fset, name, src, parser.SkipObjectResolution)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, f)
+	}
+	return out, nil
+}
+
+// dbTypeNames returns the exported type names internal/db declares.
+func dbTypeNames(fsys fs.FS) (map[string]bool, error) {
+	files, err := goFiles(fsys, "internal/db")
+	if err != nil {
+		return nil, err
+	}
+	names := map[string]bool{}
+	for _, f := range files {
+		for _, d := range f.Decls {
+			g, ok := d.(*goast.GenDecl)
+			if !ok || g.Tok != token.TYPE {
+				continue
+			}
+			for _, s := range g.Specs {
+				if ts := s.(*goast.TypeSpec); ts.Name.IsExported() {
+					names[ts.Name.Name] = true
+				}
+			}
+		}
+	}
+	return names, nil
+}
+
+// dbImporter is a package that imports internal/db, with the internal/db
+// types its non-test files reference, sorted.
+type dbImporter struct {
+	dir   string
+	types []string
+}
+
 // dbImporters returns the directories among dirs whose non-test .go files
-// import <module>/internal/db. Imports are matched by their path, so an alias
-// or a blank or dot import still counts; only the import clauses are parsed.
-func dbImporters(fsys fs.FS, dirs []string) ([]string, error) {
+// import <module>/internal/db, each with the internal/db types it references.
+// Imports are matched by their path, so an alias or a blank import still
+// counts; a reference is a selector on the file's own name for the import
+// whose name internal/db declares as a type, so a shadowing local or a
+// function such as db.New is not a type. A dot import is refused: its uses
+// cannot be told apart by selector.
+func dbImporters(fsys fs.FS, dirs []string) ([]dbImporter, error) {
 	mod, err := moduleOf(fsys)
 	if err != nil {
 		return nil, err
 	}
 	want := mod + "/internal/db"
-	var out []string
+	typeNames, err := dbTypeNames(fsys)
+	if err != nil {
+		return nil, err
+	}
+	var out []dbImporter
 	for _, dir := range dirs {
-		entries, err := fs.ReadDir(fsys, dir)
+		files, err := goFiles(fsys, dir)
 		if err != nil {
 			return nil, err
 		}
-		fset := token.NewFileSet()
-	files:
-		for _, e := range entries {
-			name := e.Name()
-			if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
-				continue
-			}
-			src, err := fs.ReadFile(fsys, path.Join(dir, name))
-			if err != nil {
-				return nil, err
-			}
-			f, err := parser.ParseFile(fset, name, src, parser.ImportsOnly)
-			if err != nil {
-				return nil, err
-			}
+		imports := false
+		used := map[string]bool{}
+		for _, f := range files {
+			local := ""
 			for _, imp := range f.Imports {
-				if p, err := strconv.Unquote(imp.Path.Value); err == nil && p == want {
-					out = append(out, dir)
-					break files
+				if p, err := strconv.Unquote(imp.Path.Value); err != nil || p != want {
+					continue
+				}
+				imports = true
+				local = path.Base(want)
+				if imp.Name != nil {
+					local = imp.Name.Name
 				}
 			}
+			if local == "." {
+				return nil, fmt.Errorf("%s dot-imports internal/db", dir)
+			}
+			if local == "" || local == "_" {
+				continue
+			}
+			goast.Inspect(f, func(n goast.Node) bool {
+				if s, ok := n.(*goast.SelectorExpr); ok {
+					if x, ok := s.X.(*goast.Ident); ok && x.Name == local && typeNames[s.Sel.Name] {
+						used[s.Sel.Name] = true
+					}
+				}
+				return true
+			})
 		}
+		if !imports {
+			continue
+		}
+		imp := dbImporter{dir: dir}
+		for name := range used {
+			imp.types = append(imp.types, name)
+		}
+		sort.Strings(imp.types)
+		out = append(out, imp)
 	}
 	return out, nil
 }
 
 // httpDirs are the packages whose imports of internal/db the Module
-// Boundaries section must account for.
-var httpDirs = []string{"internal/http/handlers", "internal/http/middleware"}
+// Boundaries section must account for: the HTTP layer, router included.
+var httpDirs = []string{"internal/http", "internal/http/handlers", "internal/http/middleware"}
 
 // boundaryUnit is one list item (without its nested lists) or one paragraph
 // outside any list: the span of prose a reader takes as one statement.
@@ -768,7 +849,7 @@ func unitOf(n ast.Node, src []byte) boundaryUnit {
 		case *ast.CodeSpan:
 			s := textOf(t, src)
 			u.spans = append(u.spans, s)
-			b.WriteString(s)
+			b.WriteString("`" + s + "`")
 			return ast.WalkSkipChildren, nil
 		case *ast.Text:
 			b.Write(t.Value(src))
@@ -818,24 +899,48 @@ func boundaryUnits(nodes []ast.Node, src []byte) []boundaryUnit {
 	return out
 }
 
-var (
-	dbTypeSpan = regexp.MustCompile(`^db\.[A-Z][A-Za-z0-9]*$`)
-	// typesStay matches a statement that database types are confined to
-	// internal/db, in the indicative or as a rule (must, should, ...).
-	typesStay = regexp.MustCompile(`(?i)\btypes?\s+` +
-		`(?:(?:must|should|shall|will|need\s+to|needs\s+to|have\s+to|has\s+to|are\s+to|is\s+to|can\s+only|may\s+only)\s+)?` +
-		`(?:only\s+)?(?:stay|stays|remain|remains|be\s+kept|are\s+kept|is\s+kept|be\s+confined|are\s+confined|is\s+confined)` +
-		`(?:\s+only)?\s+(?:in|inside|within)\s+internal/db`)
-	// negation matches a word that turns a statement of use into a denial.
-	negation = regexp.MustCompile(`(?i)\b(?:not|never|no|none|nor|without|cannot)\b|n't\b`)
-)
+var dbTypeSpan = regexp.MustCompile(`^db\.[A-Z][A-Za-z0-9]*$`)
+
+// boundaryAllowed are the only sentences, besides each importer's canonical
+// sentence, that may mention internal/db or its types in "## Module
+// Boundaries". Any other unit that does is a free statement about where db
+// types live, and fails: the guard never judges such prose by its wording.
+var boundaryAllowed = map[string]bool{
+	"Repositories (`internal/db/`) are generated by sqlc: pure data access, no logic.": true,
+	"Blob storage (`internal/storage/`) is a `BlobStore` interface plus a local-disk implementation. Photo metadata lives in Postgres through `internal/db/`; the photo bytes live behind `BlobStore`, which `internal/app/` calls.": true,
+}
+
+// canonicalBoundary is the one sentence that states imp uses sqlc types.
+func canonicalBoundary(imp dbImporter) string {
+	spans := make([]string, len(imp.types))
+	for i, t := range imp.types {
+		spans[i] = "`db." + t + "`"
+	}
+	return "`" + imp.dir + "` uses the sqlc types (" + strings.Join(spans, ", ") + ") directly."
+}
+
+// mentionsDBTypes reports whether u speaks of internal/db or its types at all.
+func mentionsDBTypes(u boundaryUnit) bool {
+	for _, s := range u.spans {
+		s = strings.TrimSpace(s)
+		if strings.TrimSuffix(s, "/") == "internal/db" || dbTypeSpan.MatchString(s) {
+			return true
+		}
+	}
+	low := strings.ToLower(u.text)
+	for _, w := range []string{"database type", "db type", "sqlc type"} {
+		if strings.Contains(low, w) {
+			return true
+		}
+	}
+	return false
+}
 
 // checkModuleBoundaries requires, for each package in importers (the packages
-// that import internal/db), one unit of "## Module Boundaries" that names the
-// package path in a code span and holds a db.<Type> code span, and forbids
-// any unit that says database types stay in internal/db and any unit that
-// names an importer with a db.<Type> span but denies the use (a negation).
-func checkModuleBoundaries(doc string, importers []string) error {
+// that import internal/db), a unit of "## Module Boundaries" whose visible
+// text is exactly its canonical sentence, and refuses any other unit that
+// mentions internal/db or db types unless boundaryAllowed names it.
+func checkModuleBoundaries(doc string, importers []dbImporter) error {
 	if len(importers) == 0 {
 		return errors.New("no package importing internal/db was found: the import scan is broken")
 	}
@@ -848,55 +953,41 @@ func checkModuleBoundaries(doc string, importers []string) error {
 	if len(units) == 0 {
 		return errors.New("## Module Boundaries holds no list item or paragraph")
 	}
+	canonical := map[string]bool{}
+	for _, imp := range importers {
+		canonical[canonicalBoundary(imp)] = true
+	}
+	seen := map[string]bool{}
 	for _, u := range units {
-		if typesStay.MatchString(u.text) {
-			return fmt.Errorf("## Module Boundaries says database types stay in internal/db: %q", strings.TrimSpace(u.text))
+		text := strings.Join(strings.Fields(u.text), " ")
+		switch {
+		case canonical[text]:
+			seen[text] = true
+		case boundaryAllowed[text]:
+		case mentionsDBTypes(u):
+			return fmt.Errorf("## Module Boundaries holds a statement about db types that is not a canonical sentence: %q", text)
 		}
 	}
-	for _, pkg := range importers {
-		for _, u := range units {
-			if unitNamesPackageWithDBType(u, pkg) && negation.MatchString(u.text) {
-				return fmt.Errorf("## Module Boundaries denies that `%s` uses a db.<Type>: %q", pkg, strings.TrimSpace(u.text))
-			}
-		}
-	}
-	for _, pkg := range importers {
-		if !unitsNamePackageWithDBType(units, pkg) {
-			return fmt.Errorf("## Module Boundaries has no item naming `%s` with a db.<Type> code span", pkg)
+	for _, imp := range importers {
+		if s := canonicalBoundary(imp); !seen[s] {
+			return fmt.Errorf("## Module Boundaries lacks the sentence %q", s)
 		}
 	}
 	return nil
 }
 
-func unitsNamePackageWithDBType(units []boundaryUnit, pkg string) bool {
-	for _, u := range units {
-		if unitNamesPackageWithDBType(u, pkg) {
-			return true
-		}
-	}
-	return false
+var boundaryImporters = []dbImporter{
+	{dir: "internal/http/handlers", types: []string{"Photo", "User"}},
+	{dir: "internal/http/middleware", types: []string{"User"}},
 }
 
-func unitNamesPackageWithDBType(u boundaryUnit, pkg string) bool {
-	var named, typed bool
-	for _, s := range u.spans {
-		if strings.TrimSuffix(strings.TrimSpace(s), "/") == pkg {
-			named = true
-		}
-		if dbTypeSpan.MatchString(strings.TrimSpace(s)) {
-			typed = true
-		}
-	}
-	return named && typed
-}
+const (
+	bHandlers   = "- `internal/http/handlers` uses the sqlc types (`db.Photo`, `db.User`) directly.\n"
+	bMiddleware = "- `internal/http/middleware` uses the sqlc types (`db.User`) directly.\n"
+	bThin       = "- **Handlers** are thin.\n"
+)
 
-const goodBoundaries = "# O\n\n## Module Boundaries\n\n" +
-	"- **Handlers** are thin.\n" +
-	"- `internal/http/handlers` uses sqlc types directly: `db.User` and `db.Photo`.\n" +
-	"- `internal/http/middleware` uses sqlc types directly, as a `db.User`.\n\n" +
-	"## Next\n\nText.\n"
-
-var boundaryImporters = []string{"internal/http/handlers", "internal/http/middleware"}
+const goodBoundaries = "# O\n\n## Module Boundaries\n\n" + bThin + bHandlers + bMiddleware + "\n## Next\n\nText.\n"
 
 func TestModuleBoundaries(t *testing.T) {
 	t.Parallel()
@@ -907,16 +998,14 @@ func TestModuleBoundaries(t *testing.T) {
 		}
 		return strings.Replace(goodBoundaries, old, repl, 1)
 	}
-	handlers := "- `internal/http/handlers` uses sqlc types directly: `db.User` and `db.Photo`.\n"
-	middleware := "- `internal/http/middleware` uses sqlc types directly, as a `db.User`.\n"
+	appendRule := func(rule string) string { return sub(bMiddleware, bMiddleware+rule) }
 
 	good := map[string]string{
-		"list items":                 goodBoundaries,
-		"paragraph":                  "# O\n\n## Module Boundaries\n\n`internal/http/handlers` and `internal/http/middleware` use sqlc types directly: `db.User`.\n",
-		"trailing slash and wrapped": sub(handlers, "- `internal/http/handlers/` uses sqlc\n  types directly: `db.Photo`.\n"),
-		"nested item holds both":     sub(middleware, "- Others:\n  - `internal/http/middleware` uses `db.User`.\n"),
-		"negation in other unit":     sub("- **Handlers** are thin.\n", "- **Handlers** are thin: no business logic, not a `db.User` check.\n"),
-		"types stay elsewhere":       sub("- **Handlers** are thin.\n", "- Domain types stay in `internal/app/`.\n"),
+		"list items":           goodBoundaries,
+		"paragraphs":           "# O\n\n## Module Boundaries\n\n" + bHandlers[2:] + "\n" + bMiddleware[2:],
+		"wrapped across lines": sub(bHandlers, "- `internal/http/handlers` uses the sqlc\n  types (`db.Photo`, `db.User`) directly.\n"),
+		"allowed repositories": sub(bThin, "- **Repositories** (`internal/db/`) are generated by sqlc: pure data access, no logic.\n"),
+		"types elsewhere":      sub(bThin, "- Domain types stay in `internal/app/`.\n"),
 	}
 	for name, doc := range good {
 		if err := checkModuleBoundaries(doc, boundaryImporters); err != nil {
@@ -924,37 +1013,28 @@ func TestModuleBoundaries(t *testing.T) {
 		}
 	}
 
-	oldBullet := "- **Domain types** flow upward; database types stay in `internal/db/`.\n"
 	bad := map[string]string{
-		"old bullet kept next to correct ones":    sub(handlers, handlers+oldBullet),
-		"old bullet as paragraph":                 sub(handlers, handlers+"\n"+oldBullet[2:]+"\n"),
-		"old bullet worded sqlc types remain":     sub(handlers, handlers+"- sqlc types remain only in `internal/db`.\n"),
-		"old bullet wrapped across lines":         sub(handlers, handlers+"- Database types stay\n  in `internal/db/`.\n"),
-		"old rule with must":                      sub(handlers, handlers+"- Database types must stay in `internal/db/`.\n"),
-		"old rule with should remain":             sub(handlers, handlers+"- sqlc types should remain inside `internal/db`.\n"),
-		"old rule need to be kept":                sub(handlers, handlers+"- Database types need to be kept within `internal/db/`.\n"),
-		"old rule are confined":                   sub(handlers, handlers+"- Database types are confined within `internal/db/`.\n"),
-		"old rule may only stay":                  sub(handlers, handlers+"- DB types may only stay in `internal/db/`.\n"),
-		"denies direct use":                       sub(handlers, "- `internal/http/handlers` does not use `db.User` directly.\n"),
-		"denies with contraction":                 sub(handlers, "- `internal/http/handlers` doesn't touch `db.User`.\n"),
-		"denies with never":                       sub(handlers, "- `internal/http/handlers` never sees a `db.Photo`.\n"),
-		"denies with no longer":                   sub(handlers, "- `internal/http/handlers` no longer takes `db.User`.\n"),
-		"denial next to correct bullet":           sub(handlers, handlers+"- `internal/http/handlers` does not use `db.User` directly.\n"),
-		"denial for middleware":                   sub(middleware, "- `internal/http/middleware` cannot see `db.User`.\n"),
-		"package in unrelated bullet":             sub(handlers, "- `internal/http/handlers` are thin.\n- Types are `db.User`.\n"),
-		"db type in a different bullet":           sub(middleware, "- `internal/http/middleware` uses sqlc types directly.\n- Other: `db.User`.\n"),
-		"package named without code span":         sub(handlers, "- internal/http/handlers uses sqlc types directly: `db.User`.\n"),
-		"db type without code span":               sub(handlers, "- `internal/http/handlers` uses db.User directly.\n"),
-		"db type not a type name":                 sub(handlers, "- `internal/http/handlers` uses `db.` and `db.user` and `mydb.User`.\n"),
-		"nested item holds the type, parent does": sub(middleware, "- `internal/http/middleware` uses:\n  - `db.User`\n"),
-		"item only in a comment":                  sub(handlers, "<!-- - `internal/http/handlers` uses `db.User`. -->\n"),
-		"item only in a fence":                    sub(handlers, "```\n- `internal/http/handlers` uses `db.User`.\n```\n"),
-		"item only under a heading":               sub(handlers, "### `internal/http/handlers` `db.User`\n"),
-		"item in another section":                 sub(handlers, "") + "\n## Other\n\n- `internal/http/handlers` uses `db.User`.\n",
-		"empty list item":                         sub(handlers, "-\n"),
-		"no section":                              "# O\n\n## Other\n\n" + handlers + middleware,
-		"empty section":                           "# O\n\n## Module Boundaries\n\n## Next\n\nText.\n",
-		"heading in comment":                      "# O\n\n<!--\n## Module Boundaries\n-->\n" + handlers + middleware,
+		"old bullet kept":                 appendRule("- **Domain types** flow upward; database types stay in `internal/db/`.\n"),
+		"rule must always stay":           appendRule("- Database types must always stay in `internal/db/`.\n"),
+		"rule remain confined":            appendRule("- sqlc types remain confined to `internal/db`.\n"),
+		"rule as paragraph":               sub(bMiddleware, bMiddleware+"\nDB types belong to `internal/db` alone.\n"),
+		"rule naming a type only":         appendRule("- A `db.User` never leaves the repository.\n"),
+		"instead of replaces handlers":    sub(bHandlers, "- `internal/http/handlers` uses an app-defined user type instead of `db.User`.\n"),
+		"denial next to canonical":        appendRule("- `internal/http/handlers` does not use `db.User` directly.\n"),
+		"one word changed":                sub(bHandlers, "- `internal/http/handlers` avoids the sqlc types (`db.Photo`, `db.User`) directly.\n"),
+		"type list short":                 sub(bHandlers, "- `internal/http/handlers` uses the sqlc types (`db.User`) directly.\n"),
+		"type list reordered":             sub(bHandlers, "- `internal/http/handlers` uses the sqlc types (`db.User`, `db.Photo`) directly.\n"),
+		"canonical plus a clause":         sub(bHandlers, "- `internal/http/handlers` uses the sqlc types (`db.Photo`, `db.User`) directly. Not really.\n"),
+		"allowed sentence edited":         sub(bThin, "- **Repositories** (`internal/db/`) are generated by sqlc and hold every type.\n"),
+		"package named without code span": sub(bHandlers, "- internal/http/handlers uses the sqlc types (`db.Photo`, `db.User`) directly.\n"),
+		"item only in a comment":          sub(bHandlers, "<!-- "+strings.TrimSpace(bHandlers)+" -->\n"),
+		"item only in a fence":            sub(bHandlers, "```\n"+bHandlers+"```\n"),
+		"item only under a heading":       sub(bHandlers, "### "+bHandlers[2:]),
+		"item in another section":         sub(bHandlers, "") + "\n## Other\n\n" + bHandlers,
+		"empty list item":                 sub(bHandlers, "-\n"),
+		"no section":                      "# O\n\n## Other\n\n" + bHandlers + bMiddleware,
+		"empty section":                   "# O\n\n## Module Boundaries\n\n## Next\n\nText.\n",
+		"heading in comment":              "# O\n\n<!--\n## Module Boundaries\n-->\n" + bHandlers + bMiddleware,
 	}
 	for name, doc := range bad {
 		if err := checkModuleBoundaries(doc, boundaryImporters); err == nil {
@@ -964,7 +1044,8 @@ func TestModuleBoundaries(t *testing.T) {
 	if err := checkModuleBoundaries(goodBoundaries, nil); err == nil {
 		t.Error("no importers: check passed, want failure")
 	}
-	if err := checkModuleBoundaries(goodBoundaries, append([]string{"internal/http/other"}, boundaryImporters...)); err == nil {
+	extra := append([]dbImporter{{dir: "internal/http", types: []string{"Queries"}}}, boundaryImporters...)
+	if err := checkModuleBoundaries(goodBoundaries, extra); err == nil {
 		t.Error("extra importer not named: check passed, want failure")
 	}
 
@@ -984,28 +1065,43 @@ func TestModuleBoundaries(t *testing.T) {
 func TestDBImporters(t *testing.T) {
 	t.Parallel()
 
-	file := func(imports string) *fstest.MapFile {
-		return &fstest.MapFile{Data: []byte("package p\n\nimport (\n" + imports + ")\n\nvar _ = 1\n")}
+	file := func(imports, body string) *fstest.MapFile {
+		return &fstest.MapFile{Data: []byte("package p\n\nimport (\n" + imports + ")\n\n" + body + "\n")}
 	}
+	const dbPath = "\t\"example.com/m/internal/db\"\n"
 	fsys := fstest.MapFS{
-		"go.mod":        {Data: []byte("// c\nmodule example.com/m\n\ngo 1.27\n")},
-		"a/plain.go":    file("\t\"example.com/m/internal/db\"\n"),
-		"b/alias.go":    file("\tstore \"example.com/m/internal/db\"\n"),
-		"c/blank.go":    file("\t_ \"example.com/m/internal/db\"\n"),
-		"d/other.go":    file("\t\"example.com/m/internal/app\"\n\t\"example.com/m/internal/dbx\"\n"),
-		"e/testonly.go": file("\t\"fmt\"\n"),
-		"e/x_test.go":   file("\t\"example.com/m/internal/db\"\n"),
-		"f/comment.go":  {Data: []byte("package p\n\n// import \"example.com/m/internal/db\"\nvar s = \"example.com/m/internal/db\"\n")},
-		"g/sub/deep.go": file("\t\"example.com/m/internal/db\"\n"),
-		"g/shallow.go":  file("\t\"fmt\"\n"),
-		"h/foreign.go":  file("\t\"other.com/x/internal/db\"\n"),
+		"go.mod":            {Data: []byte("// c\nmodule example.com/m\n\ngo 1.27\n")},
+		"internal/db/m.go":  {Data: []byte("package db\n\ntype User struct{}\ntype Photo struct{}\ntype Queries struct{}\ntype private struct{}\n\nfunc New() *Queries { return nil }\n")},
+		"a/plain.go":        file(dbPath, "var _ db.User\nvar _ = db.New()\n"),
+		"a/two.go":          file(dbPath, "var _ *db.Queries\n"),
+		"b/alias.go":        file("\tstore \"example.com/m/internal/db\"\n", "var _ store.Photo\n"),
+		"b/shadow.go":       file("\t\"fmt\"\n", "type db struct{ User int }\nvar x db\nvar _ = x.User\nvar _ = fmt.Sprint\n"),
+		"c/blank.go":        file("\t_ \"example.com/m/internal/db\"\n", ""),
+		"d/other.go":        file("\t\"example.com/m/internal/app\"\n\t\"example.com/m/internal/dbx\"\n", "var _ dbx.User\nvar _ app.X\n"),
+		"e/testonly.go":     file("\t\"fmt\"\n", "var _ = fmt.Sprint"),
+		"e/x_test.go":       file(dbPath, "var _ db.User\n"),
+		"f/comment.go":      {Data: []byte("package p\n\n// import \"example.com/m/internal/db\"\nvar s = \"example.com/m/internal/db\"\n")},
+		"g/sub/deep.go":     file(dbPath, "var _ db.User\n"),
+		"g/shallow.go":      file("\t\"fmt\"\n", "var _ = fmt.Sprint"),
+		"h/foreign.go":      file("\t\"other.com/x/internal/db\"\n", "var _ db.User\n"),
+		"i/dot/dot.go":      file("\t. \"example.com/m/internal/db\"\n", "var _ User\n"),
+		"j/private/priv.go": file(dbPath, "var _ = db.private\n"),
 	}
-	got, err := dbImporters(fsys, []string{"a", "b", "c", "d", "e", "f", "g", "h"})
+	got, err := dbImporters(fsys, []string{"a", "b", "c", "d", "e", "f", "g", "h", "j/private"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{"a", "b", "c"}; strings.Join(got, ",") != strings.Join(want, ",") {
+	want := []dbImporter{
+		{dir: "a", types: []string{"Queries", "User"}},
+		{dir: "b", types: []string{"Photo"}},
+		{dir: "c"},
+		{dir: "j/private"},
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("dbImporters = %v, want %v", got, want)
+	}
+	if _, err := dbImporters(fsys, []string{"i/dot"}); err == nil {
+		t.Error("dot import: want error")
 	}
 	if _, err := dbImporters(fsys, []string{"missing"}); err == nil {
 		t.Error("missing dir: want error")
