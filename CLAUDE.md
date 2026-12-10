@@ -59,15 +59,14 @@ Inside the stack, `DATABASE_URL`/`SMTP_*` are fixed to the container network and
 
 ### Layer flow
 
+```mermaid
+graph TD
+  H[HTTP handlers / middleware / router] --> S[Service layer internal/app/]
+  S --> D[DB layer internal/db/ - sqlc-generated, pgx/v5]
+  H -. forbidden, guarded by layering test .-> D
 ```
-HTTP handlers (internal/http/handlers/)
-    ↓
-Service layer (internal/app/)          ← business logic + orchestration
-    ↓
-DB layer (internal/db/)                ← sqlc-generated, pgx/v5 driver
-    ↑
-Middleware (internal/http/middleware/)  ← auth, rate limiting, security headers, body limit, logging, request ID
-```
+
+The HTTP layer depends on app-owned domain types; database row types stay in the service and repository layers.
 
 ### Key packages
 

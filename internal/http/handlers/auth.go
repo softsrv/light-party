@@ -14,7 +14,6 @@ import (
 	"github.com/mssola/useragent"
 
 	"github.com/softsrv/light-party/internal/app"
-	"github.com/softsrv/light-party/internal/db"
 	"github.com/softsrv/light-party/internal/http/middleware"
 )
 
@@ -22,7 +21,7 @@ import (
 // Accepting an interface (rather than the concrete type) makes the handler
 // independently testable without a real database or SMTP server.
 type authServicer interface {
-	Register(ctx context.Context, email, password string) (db.User, error)
+	Register(ctx context.Context, email, password string) (app.User, error)
 	Login(ctx context.Context, email, password string, meta app.DeviceMeta) (app.TokenResult, error)
 	Logout(ctx context.Context, rawRefreshToken string) error
 	Refresh(ctx context.Context, rawRefreshToken string, meta app.DeviceMeta) (app.TokenResult, error)
