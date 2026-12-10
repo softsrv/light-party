@@ -1,0 +1,55 @@
+//go:build integration
+
+package app_test
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/softsrv/light-party/internal/app"
+	"github.com/softsrv/light-party/internal/db"
+)
+
+func seedDesignPhoto(t *testing.T, ctx context.Context, queries *db.Queries, userID uuid.UUID) db.Photo {
+	t.Helper()
+	id := uuid.New()
+	photo, err := queries.CreatePhoto(ctx, db.CreatePhotoParams{
+		ID: id, UserID: userID, StorageKey: userID.String() + "/" + id.String() + ".jpg",
+		ContentType: "image/jpeg", SizeBytes: 3,
+		CreatedAt: pgtype.Timestamptz{Time: time.Now(), Valid: true},
+	})
+	if err != nil {
+		t.Fatalf("seed photo: %v", err)
+	}
+	return photo
+}
+
+func createTestDesign(t *testing.T, ctx context.Context, svc *app.DesignService, photo db.Photo) db.Design {
+	t.Helper()
+	design, err := svc.Create(ctx, photo.UserID, photo.ID, uuid.New(), "Roofline")
+	if err != nil {
+		t.Fatalf("create design: %v", err)
+	}
+	return design
+}
+
+func TestIntegration_NewDesignPlacements(t *testing.T) {
+	pool := testDB(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	queries := db.New(pool)
+	userID := seedUser(t, ctx, pool)
+	photo := seedDesignPhoto(t, ctx, queries, userID)
+	design := createTestDesign(t, ctx, app.NewDesignService(queries), photo)
+
+	var empty bool
+	err := pool.QueryRow(ctx, `SELECT placements IS NOT NULL AND placements = '[]'::jsonb
+		FROM designs WHERE id = $1 AND user_id = $2 AND photo_id = $3`, design.ID, userID, photo.ID).Scan(&empty)
+	if err != nil || !empty {
+		t.Fatalf("persisted placements are a non-null empty JSON array: got %t, err %v", empty, err)
+	}
+}

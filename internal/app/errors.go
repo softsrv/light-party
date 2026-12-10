@@ -21,6 +21,8 @@ var (
 	ErrPhotoTooLarge        = errors.New("photo is too large")
 	ErrPhotoUnsupported     = errors.New("photo must be a JPEG, PNG, or WebP image")
 	ErrPhotoLimitReached    = errors.New("photo limit reached")
+	ErrDesignNotFound       = errors.New("design not found")
+	ErrDesignInvalid        = errors.New("invalid design")
 )
 
 // RateLimitedError is returned when an operation is attempted too frequently.
