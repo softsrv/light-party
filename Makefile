@@ -120,7 +120,8 @@ sqlc-generate:
 
 ## ── Docker ───────────────────────────────────────────────────────────────────
 
-docker-build:
+# Image builds COPY the gitignored DaisyUI bundles, so verify them first.
+docker-build: daisyui-ensure
 	docker build -t $(APP_NAME):dev .
 
 docker-run:
@@ -131,7 +132,7 @@ docker-run:
 	  -v $(APP_NAME)-photos:/app/data/photos \
 	  $(APP_NAME):dev
 
-prod:
+prod: daisyui-ensure
 	docker build -t $(APP_NAME):prod --build-arg APP_ENV=production .
 
 ## ── Clean ────────────────────────────────────────────────────────────────────

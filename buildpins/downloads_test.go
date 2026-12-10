@@ -23,14 +23,18 @@ var (
 	shellVariable      = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)`)
 	shellUnquote       = strings.NewReplacer(`"`, "", `'`, "", `\`, "")
 	installWords       = regexp.MustCompile(`(?:^|[\s;|&('"/])go[\s'"\\]+install(?:$|[\s;|&)'"\\])`)
+	containerCLI       = regexp.MustCompile(`(?:^|[\s;|&('"/])(?:docker|podman|nerdctl|buildah)(?:$|[\s;|&)'"\\])`)
+	buildWord          = regexp.MustCompile(`(?:^|[\s;|&('"])(?:build|bud|--build)(?:$|[\s;|&)'"=\\])`)
 	simpleInstall      = regexp.MustCompile(`^go install (?:-tags [A-Za-z0-9_,]+ )?([A-Za-z0-9_./@-]+(?: [A-Za-z0-9_./@-]+)*)$`)
 )
 
 const (
-	daisyStart     = `set -eu; stage=$$(mktemp -d web/static/css/.daisyui.XXXXXXXX); trap 'rm -rf "$$stage"' EXIT; trap 'exit 1' HUP INT TERM; `
-	daisyCurl      = `curl -fsSL --connect-timeout 10 --max-time 120 -o "$$stage/`
-	daisyURL       = `"https://github.com/saadeghi/daisyui/releases/download/$(DAISYUI_VERSION)/`
-	daisyFinish    = `(cd "$$stage" && $(DAISYUI_CHECKSUMS) | sha256sum -c --strict); mv -f "$$stage/daisyui.mjs" "$$stage/daisyui-theme.mjs" web/static/css/; echo "Verified DaisyUI $(DAISYUI_VERSION) bundles installed in web/static/css/"`
+	daisyStart  = `set -eu; stage=$$(mktemp -d web/static/css/.daisyui.XXXXXXXX); trap 'rm -rf "$$stage"' EXIT; trap 'exit 1' HUP INT TERM; `
+	daisyCurl   = `curl -fsSL --connect-timeout 10 --max-time 120 -o "$$stage/`
+	daisyURL    = `"https://github.com/saadeghi/daisyui/releases/download/$(DAISYUI_VERSION)/`
+	daisyFinish = `(cd "$$stage" && $(DAISYUI_CHECKSUMS) | sha256sum -c --strict); mv -f "$$stage/daisyui.mjs" "$$stage/daisyui-theme.mjs" web/static/css/; echo "Verified DaisyUI $(DAISYUI_VERSION) bundles installed in web/static/css/"`
+	daisyEnsure = "@command -v sha256sum >/dev/null || { echo 'DaisyUI requires sha256sum (GNU coreutils).' >&2; exit 1; }\n" +
+		"@(cd web/static/css && $(DAISYUI_CHECKSUMS) | sha256sum -c --strict) >/dev/null 2>&1 || $(MAKE) daisyui-install"
 	daisyChecksums = `printf '%s  %s\n' '$(DAISYUI_SHA256)' daisyui.mjs '$(DAISYUI_THEME_SHA256)' daisyui-theme.mjs`
 	migrate        = "github.com/golang-migrate/migrate/v4/cmd/migrate"
 	sqlc           = "github.com/sqlc-dev/sqlc/cmd/sqlc"
@@ -100,9 +104,11 @@ type makeRecipe struct {
 	target string
 }
 
-func findRecipes(src string) ([]makeRecipe, map[string]location, error) {
+func findRecipes(src string) ([]makeRecipe, map[string]location, map[string][]string, error) {
 	raw := strings.Split(src, "\n")
 	vars := map[string]location{}
+	// rules accumulates each target's prerequisites over all its rule lines.
+	rules := map[string][]string{}
 	var recipes []makeRecipe
 	var target string
 	for i := 0; i < len(raw); i++ {
@@ -114,7 +120,7 @@ func findRecipes(src string) ([]makeRecipe, map[string]location, error) {
 		for strings.HasSuffix(l.text, "\\") {
 			i++
 			if i == len(raw) {
-				return nil, nil, l.err("unfinished recipe continuation")
+				return nil, nil, nil, l.err("unfinished recipe continuation")
 			}
 			if recipe || strings.Contains(l.text, ";") {
 				next := strings.TrimPrefix(raw[i], "\t")
@@ -125,21 +131,21 @@ func findRecipes(src string) ([]makeRecipe, map[string]location, error) {
 		}
 		if !recipe {
 			if makeFetchDirective.MatchString(l.text) || strings.HasPrefix(l.text, "define ") || strings.HasPrefix(l.text, "override define ") || strings.HasPrefix(l.text, "$(eval ") {
-				return nil, nil, l.err("unsupported Make recipe or shell directive")
+				return nil, nil, nil, l.err("unsupported Make recipe or shell directive")
 			}
 			// Only the repository's optional environment include is in scope.
 			if strings.HasPrefix(l.text, "include ") || strings.HasPrefix(l.text, "-include ") || strings.HasPrefix(l.text, "sinclude ") {
 				if l.text != "-include .env" {
-					return nil, nil, l.err("unsupported Make include")
+					return nil, nil, nil, l.err("unsupported Make include")
 				}
 				continue
 			}
 			if m := makeAssign.FindStringSubmatch(l.text); m != nil {
 				if _, exists := vars[m[1]]; exists {
-					return nil, nil, l.err("duplicate Make assignment %s", m[1])
+					return nil, nil, nil, l.err("duplicate Make assignment %s", m[1])
 				}
 				if strings.Contains(strings.SplitN(l.text, "=", 2)[0], "!") {
-					return nil, nil, l.err("unsupported shell assignment")
+					return nil, nil, nil, l.err("unsupported shell assignment")
 				}
 				vars[m[1]] = location{makefile, l.line, uncomment(m[2])}
 				continue
@@ -151,7 +157,13 @@ func findRecipes(src string) ([]makeRecipe, map[string]location, error) {
 			}
 			target = strings.TrimSpace(name)
 			if strings.Contains(prereqs, "=") {
-				return nil, nil, l.err("unsupported target-specific download assignment")
+				return nil, nil, nil, l.err("unsupported target-specific download assignment")
+			}
+			// Make starts a comment at any #, so a commented prerequisite is no prerequisite.
+			prereqs, _, _ = strings.Cut(prereqs, "#")
+			deps := strings.Fields(strings.ReplaceAll(strings.TrimPrefix(prereqs, ":"), "|", " "))
+			for _, name := range strings.Fields(target) {
+				rules[name] = append(rules[name], deps...)
 			}
 			if !hasInline {
 				continue
@@ -159,11 +171,11 @@ func findRecipes(src string) ([]makeRecipe, map[string]location, error) {
 			l.text = strings.TrimSpace(inline)
 		}
 		if target == "" {
-			return nil, nil, l.err("recipe without target")
+			return nil, nil, nil, l.err("recipe without target")
 		}
 		recipes = append(recipes, makeRecipe{l, target})
 	}
-	return recipes, vars, nil
+	return recipes, vars, rules, nil
 }
 
 func expandMake(l location, vars map[string]location) (location, error) {
@@ -187,7 +199,7 @@ func expandMake(l location, vars map[string]location) (location, error) {
 }
 
 func checkMake(src string) error {
-	recipes, vars, err := findRecipes(src)
+	recipes, vars, rules, err := findRecipes(src)
 	if err != nil {
 		return err
 	}
@@ -208,8 +220,12 @@ func checkMake(src string) error {
 		}
 	}
 	checked := false
+	var ensure []string
 	for _, recipe := range recipes {
 		l := recipe.location
+		if recipe.target == "daisyui-ensure" {
+			ensure = append(ensure, flat(l.text))
+		}
 		if recipe.target == "daisyui-install" {
 			expected := daisyStart
 			for _, bundle := range []string{"daisyui.mjs", "daisyui-theme.mjs"} {
@@ -235,11 +251,57 @@ func checkMake(src string) error {
 		if err := checkFetch(l); err != nil {
 			return err
 		}
+		if buildsImage(l.text) && !verifiesDaisy(recipe.target, rules, vars) {
+			return l.err("target %s builds an image without the daisyui-ensure prerequisite that verifies the DaisyUI bundles first", recipe.target)
+		}
 	}
 	if !checked {
 		return location{makefile, 1, ""}.err("missing daisyui-install recipe")
 	}
+	if strings.Join(ensure, "\n") != daisyEnsure {
+		return location{makefile, 1, ""}.err("daisyui-ensure must verify both bundles against DAISYUI_CHECKSUMS and reinstall on mismatch")
+	}
 	return nil
+}
+
+// buildsImage reports whether a recipe builds a container image. Detection is
+// deliberately broad (any container CLI and any build word, after Make and
+// shell alias expansion and unquoting) so a new spelling fails closed.
+func buildsImage(command string) bool {
+	// Make passes $$ to the shell as $, so resolve shell aliases after it.
+	shell := strings.ReplaceAll(strings.ReplaceAll(command, "\\\n", ""), "$$", "$")
+	words := shellUnquote.Replace(resolveShellWords(shell))
+	return containerCLI.MatchString(words) && buildWord.MatchString(words)
+}
+
+// verifiesDaisy reports whether target depends, directly or through other
+// targets, on a recipe that verifies the pinned DaisyUI bundles. Make runs all
+// prerequisites to completion before the target's own recipe, and a failed
+// prerequisite stops the target.
+func verifiesDaisy(target string, rules map[string][]string, vars map[string]location) bool {
+	seen := map[string]bool{}
+	queue := []string{target}
+	for len(queue) > 0 {
+		next := queue[0]
+		queue = queue[1:]
+		if seen[next] {
+			continue
+		}
+		seen[next] = true
+		for _, dep := range rules[next] {
+			expanded, err := expandMake(location{makefile, 1, dep}, vars)
+			if err != nil {
+				return false
+			}
+			for _, name := range strings.Fields(expanded.text) {
+				if name == "daisyui-ensure" || name == "daisyui-install" {
+					return true
+				}
+				queue = append(queue, name)
+			}
+		}
+	}
+	return false
 }
 
 func installs(l location, found map[string]bool) error {

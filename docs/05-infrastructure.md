@@ -12,10 +12,12 @@ The Dockerfile uses two stages to produce a minimal, secure runtime image.
 - **Runtime:** `Dockerfile` pins a Debian-versioned Distroless nonroot image by
   digest. It ships the compiled binary and web assets and runs as `65532:65532`.
 
-Run `make daisyui-install` before building the production image. The target
-checks both standalone bundles against the release and SHA-256 hashes in the
-Makefile before replacing either installed bundle. `make dev` and `make dev-up`
-verify both local bundles and fetch them again if either is missing or stale.
+`make daisyui-install` checks both standalone bundles against the release and
+SHA-256 hashes in the Makefile before replacing either installed bundle.
+`make prod`, `make docker-build`, `make dev` and `make dev-up` first verify both
+local bundles and fetch them again if either is missing or stale, so an image
+built through `make` never copies an unverified bundle. A raw `docker build`
+skips this check; run `make daisyui-install` first.
 These targets require `curl` for downloads and GNU `sha256sum` for verification.
 
 `compose.dev.yaml` owns the Postgres image reference; CI uses the same tag and

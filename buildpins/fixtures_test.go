@@ -146,6 +146,30 @@ func TestMakeDownloads(t *testing.T) {
 	)
 }
 
+func TestImageBuildTargetsVerifyDaisy(t *testing.T) {
+	const ensure = "(cd web/static/css && $(DAISYUI_CHECKSUMS) | sha256sum -c --strict) >/dev/null 2>&1 || $(MAKE) daisyui-install"
+	mutations(t,
+		mutation{"prod-unverified", makefile, "prod: daisyui-ensure\n", "prod:\n", "target prod builds an image without the daisyui-ensure"},
+		mutation{"docker-build-unverified", makefile, "docker-build: daisyui-ensure\n", "docker-build:\n", "target docker-build builds an image without"},
+		mutation{"other-prereq", makefile, "prod: daisyui-ensure\n", "prod: build\n", "target prod builds an image"},
+		mutation{"commented-prereq", makefile, "prod: daisyui-ensure\n", "prod: # daisyui-ensure\n", "target prod builds an image"},
+		mutation{"new-target", makefile, "", "\nimage:\n\tdocker build -t x .\n", "target image builds an image"},
+		mutation{"inline-recipe", makefile, "", "\nimage: ; @docker build .\n", "target image builds an image"},
+		mutation{"make-var-alias", makefile, "", "\nDOCKER := docker\nimage:\n\t$(DOCKER) build .\n", "target image builds an image"},
+		mutation{"shell-alias", makefile, "", "\nimage:\n\tD=docker; $$D build .\n", "target image builds an image"},
+		mutation{"quoted-cli", makefile, "", "\nimage:\n\t\"docker\" buildx build .\n", "target image builds an image"},
+		mutation{"podman", makefile, "", "\nimage:\n\tpodman build .\n", "target image builds an image"},
+		mutation{"compose-build", makefile, "", "\nimage:\n\tdocker compose -f compose.dev.yaml up --build\n", "target image builds an image"},
+		mutation{"unverified-intermediate", makefile, "", "\nprep: build\nimage: prep\n\tdocker build .\n", "target image builds an image"},
+		mutation{"transitive", makefile, "", "\nprep: daisyui-ensure\nimage: prep\n\tdocker build .\n", ""},
+		mutation{"separate-rule-line", makefile, "", "\nimage: daisyui-ensure\nimage:\n\tdocker build .\n", ""},
+		mutation{"prereq-var", makefile, "", "\nVERIFY := daisyui-ensure\nimage: $(VERIFY)\n\tdocker build .\n", ""},
+		mutation{"ensure-ignores-mismatch", makefile, ensure, "true", "daisyui-ensure must verify both bundles"},
+		mutation{"ensure-no-reinstall", makefile, "|| $(MAKE) daisyui-install", "|| true", "daisyui-ensure must verify both bundles"},
+		mutation{"ensure-missing", makefile, "daisyui-ensure:\n", "daisyui-ensure-old:\n", "daisyui-ensure must verify both bundles"},
+	)
+}
+
 func TestRunPins(t *testing.T) {
 	cases := []mutation{
 		{"new-docker-fetch", prod, "", "\nRUN curl -fsSL https://example.org/releases/latest/download/archive -o archive\n", "download requires"},
