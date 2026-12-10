@@ -114,6 +114,8 @@ func main() {
 		JWTSecret:         cfg.JWTSecret,
 		Secure:            cfg.AppEnv == "production",
 		TrustedProxyCount: cfg.TrustedProxyCount,
+
+		AmazonAssociateTag: cfg.AmazonAssociateTag,
 	})
 
 	srv := &http.Server{
@@ -184,6 +186,8 @@ type config struct {
 	PhotoStorageDir    string
 	PhotoMaxBytes      int64
 	PhotoMaxPerUser    int64
+	// AmazonAssociateTag is optional: blank means product links carry no tag.
+	AmazonAssociateTag string
 }
 
 func mustLoadConfig() config {
@@ -201,6 +205,8 @@ func mustLoadConfig() config {
 		SMTPFromName:  getEnvOrDefault("SMTP_FROM_NAME", "Light Party"),
 
 		PhotoStorageDir: getEnvOrDefault("PHOTO_STORAGE_DIR", "./data/photos"),
+
+		AmazonAssociateTag: os.Getenv("AMAZON_ASSOCIATE_TAG"),
 	}
 
 	if len(cfg.JWTSecret) < 32 {

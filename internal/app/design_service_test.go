@@ -6,13 +6,16 @@ import (
 	"errors"
 	"math"
 	"math/rand/v2"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/softsrv/light-party/internal/catalog"
 	"github.com/softsrv/light-party/internal/db"
+	"github.com/softsrv/light-party/internal/design"
 )
 
 // validLight is a real catalog ID, so a test fails on the coordinate rule it
@@ -249,5 +252,108 @@ func TestNormalizeDesignName(t *testing.T) {
 				t.Errorf("normalizeDesignName(%q) = (%q, %v), want (%q, %v)", tc.input, got, err, tc.want, tc.wantErr)
 			}
 		})
+	}
+}
+
+// loadQuerier answers GetDesignForUser with one stored row.
+type loadQuerier struct {
+	DesignQuerier
+	row db.Design
+}
+
+func (q loadQuerier) GetDesignForUser(context.Context, db.GetDesignForUserParams) (db.Design, error) {
+	return q.row, nil
+}
+
+// storedRow builds a saved design. Coordinates in tests have at most four
+// decimals, so Get (which does not round) and the draft path (which does) agree.
+func storedRow(t *testing.T, ref *design.Reference, layout []Placement) db.Design {
+	t.Helper()
+	placements, err := json.Marshal(layout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := db.Design{ID: uuid.New(), Name: "Front", Placements: placements}
+	if ref != nil {
+		row.RefX1 = pgtype.Float8{Float64: ref.X1, Valid: true}
+		row.RefY1 = pgtype.Float8{Float64: ref.Y1, Valid: true}
+		row.RefX2 = pgtype.Float8{Float64: ref.X2, Valid: true}
+		row.RefY2 = pgtype.Float8{Float64: ref.Y2, Valid: true}
+		row.RefLength = pgtype.Float8{Float64: ref.Length, Valid: true}
+		row.RefUnit = pgtype.Text{String: ref.Unit, Valid: true}
+		row.PhotoW = pgtype.Int4{Int32: int32(ref.PhotoW), Valid: true}
+		row.PhotoH = pgtype.Int4{Int32: int32(ref.PhotoH), Valid: true}
+	}
+	return row
+}
+
+func TestShoppingProducersAgree(t *testing.T) {
+	point := Placement{LightID: icicleBlue, X1: 0.5, Y1: 0.5, X2: 0.5, Y2: 0.5}
+	for _, tc := range []struct {
+		name      string
+		ref       *design.Reference
+		layout    []Placement
+		wantLines int
+	}{
+		{"two light types", ref1000(design.Feet), []Placement{run(miniRed50, 0.6), run(c9Warm25, 0.3)}, 2},
+		{"repeated light", ref1000(design.Feet), []Placement{run(c9Warm25, 0.3), run(miniRed50, 0.4), run(c9Warm25, 0.3)}, 2},
+		{"no reference", nil, []Placement{run(c9Warm25, 0.3)}, 0},
+		{"empty layout", ref1000(design.Feet), []Placement{}, 0},
+		{"single point", ref1000(design.Feet), []Placement{point}, 0},
+		{"single point beside a run", ref1000(design.Feet), []Placement{point, run(c9Warm25, 0.3)}, 1},
+		{"metre unit", ref1000(design.Metres), []Placement{run(c9Warm25, 0.3), run(c9Warm25, 0.3)}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := NewDesignService(loadQuerier{row: storedRow(t, tc.ref, tc.layout)})
+			got, err := svc.Get(t.Context(), uuid.New(), uuid.New())
+			if err != nil {
+				t.Fatal(err)
+			}
+			preview, err := svc.PreviewShopping(t.Context(), uuid.New(), uuid.New(), DesignDraft{Layout: tc.layout})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got.Shopping, preview) {
+				t.Fatalf("Get = %+v, PreviewShopping = %+v: producers disagree", got.Shopping, preview)
+			}
+			// An explicit draft reference equal to the saved one changes nothing.
+			replaced, err := svc.PreviewShopping(t.Context(), uuid.New(), uuid.New(), DesignDraft{Layout: tc.layout, ReplaceReference: true, Reference: tc.ref})
+			if err != nil || !reflect.DeepEqual(got.Shopping, replaced) {
+				t.Fatalf("PreviewShopping with the same reference = %+v, %v; want %+v", replaced, err, got.Shopping)
+			}
+			if len(got.Shopping.Lines) != tc.wantLines {
+				t.Fatalf("got %d lines, want %d: %+v", len(got.Shopping.Lines), tc.wantLines, got.Shopping.Lines)
+			}
+			// Each line is the sum of its light's per-run estimates.
+			for _, line := range got.Shopping.Lines {
+				var strands int64
+				var length float64
+				for i, p := range got.Layout {
+					if p.LightID == line.Light.ID {
+						strands += got.Estimates[i].Strands
+						length += got.Estimates[i].Length
+					}
+				}
+				if line.Strands != strands || math.Abs(line.Length-length) > 1e-9 {
+					t.Fatalf("line %s = %d strands %v, want sums %d and %v of Estimates", line.Light.ID, line.Strands, line.Length, strands, length)
+				}
+			}
+		})
+	}
+}
+
+func TestPreviewShoppingUsesDraftReference(t *testing.T) {
+	layout := []Placement{run(c9Warm25, 0.3)}
+	svc := NewDesignService(loadQuerier{row: storedRow(t, nil, layout)})
+	cleared, err := svc.PreviewShopping(t.Context(), uuid.New(), uuid.New(), DesignDraft{Layout: layout})
+	if err != nil || cleared.Calibrated || !cleared.Placed || len(cleared.Lines) != 0 {
+		t.Fatalf("saved design without reference: %+v, %v", cleared, err)
+	}
+	set, err := svc.PreviewShopping(t.Context(), uuid.New(), uuid.New(), DesignDraft{Layout: layout, ReplaceReference: true, Reference: ref1000(design.Feet)})
+	if err != nil || !set.Calibrated || len(set.Lines) != 1 || set.Lines[0].Strands != 2 {
+		t.Fatalf("draft reference: %+v, %v", set, err)
+	}
+	if _, err := svc.PreviewShopping(t.Context(), uuid.New(), uuid.New(), DesignDraft{Layout: nil}); !errors.Is(err, ErrDesignPlacementsInvalid) {
+		t.Fatalf("nil layout: err = %v, want invalid placements", err)
 	}
 }

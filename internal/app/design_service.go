@@ -67,6 +67,7 @@ type EditorDesign struct {
 	Layout    []Placement
 	Reference *design.Reference
 	Estimates []design.Measurement
+	Shopping  ShoppingSummary
 }
 
 // DesignQuerier is the database API required by DesignService.
@@ -153,7 +154,10 @@ func (s *DesignService) Get(ctx context.Context, userID, designID uuid.UUID) (Ed
 		// A corrupt stored reference is a server failure, not a bad GET request.
 		return EditorDesign{}, fmt.Errorf("measure stored design: %v", err)
 	}
-	return EditorDesign{Design: designFromDB(row), Layout: layout, Reference: ref, Estimates: estimates}, nil
+	return EditorDesign{
+		Design: designFromDB(row), Layout: layout, Reference: ref, Estimates: estimates,
+		Shopping: NewShoppingSummary(ref, layout, estimates),
+	}, nil
 }
 
 func referenceFromDB(row db.Design) *design.Reference {
@@ -184,26 +188,47 @@ func measureLayout(ref *design.Reference, layout []Placement) ([]design.Measurem
 
 // Preview measures a draft without writing it. An omitted reference uses the saved one.
 func (s *DesignService) Preview(ctx context.Context, userID, designID uuid.UUID, draft DesignDraft) ([]design.Measurement, error) {
+	_, _, estimates, err := s.measureDraft(ctx, userID, designID, draft)
+	return estimates, err
+}
+
+// PreviewShopping returns the shopping list for a draft without writing it, from
+// the same measurement as Preview. It is the second producer of the list, with Get.
+func (s *DesignService) PreviewShopping(ctx context.Context, userID, designID uuid.UUID, draft DesignDraft) (ShoppingSummary, error) {
+	ref, layout, estimates, err := s.measureDraft(ctx, userID, designID, draft)
+	if err != nil {
+		return ShoppingSummary{}, err
+	}
+	return NewShoppingSummary(ref, layout, estimates), nil
+}
+
+// measureDraft validates a draft and measures it against its effective reference.
+func (s *DesignService) measureDraft(ctx context.Context, userID, designID uuid.UUID, draft DesignDraft) (*design.Reference, []Placement, []design.Measurement, error) {
 	ctx, cancel := context.WithTimeout(ctx, designQueryTimeout)
 	defer cancel()
 	row, err := s.queries.GetDesignForUser(ctx, db.GetDesignForUserParams{ID: designID, UserID: userID})
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, ErrDesignNotFound
+		return nil, nil, nil, ErrDesignNotFound
 	}
 	if err != nil {
-		return nil, fmt.Errorf("get design for preview: %w", err)
+		return nil, nil, nil, fmt.Errorf("get design for preview: %w", err)
 	}
 	if err := validatePlacements(draft.Layout); err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
 	ref := referenceFromDB(row)
 	if draft.ReplaceReference {
 		ref = draft.Reference
 	}
 	if err := design.ValidateReference(ref); err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
-	return measureLayout(ref, normalizePlacements(draft.Layout))
+	layout := normalizePlacements(draft.Layout)
+	estimates, err := measureLayout(ref, layout)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return ref, layout, estimates, nil
 }
 
 // SavePlacements replaces the complete layout and optionally calibration in one update.

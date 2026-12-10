@@ -26,6 +26,7 @@ type designServicer interface {
 	Get(ctx context.Context, userID, designID uuid.UUID) (app.EditorDesign, error)
 	SavePlacements(ctx context.Context, userID, designID uuid.UUID, draft app.DesignDraft) error
 	Preview(ctx context.Context, userID, designID uuid.UUID, draft app.DesignDraft) ([]design.Measurement, error)
+	PreviewShopping(ctx context.Context, userID, designID uuid.UUID, draft app.DesignDraft) (app.ShoppingSummary, error)
 }
 
 type designListPage struct {
@@ -50,6 +51,10 @@ type designEditorPage struct {
 	ReferenceJSON string
 	EstimatesJSON string
 	ReferenceLine *design.Segment // percentages for SVG
+	// Shopping is what partials/shopping-list.html renders, built by
+	// newShoppingView from Design.Shopping, the same value the
+	// shopping-list route renders for a draft.
+	Shopping shoppingView
 	// Geometry sizes the server-drawn marks; GeometryJSON is the same value
 	// rendered for design-editor.js, which draws marks from it and keeps no
 	// copy of its own.
@@ -128,14 +133,55 @@ func placementMarks(layout []app.Placement) []placementMark {
 	return marks
 }
 
+// shoppingView is the data of partials/shopping-list.html: the page state the
+// service decided and one row per light, each with its Amazon search link.
+type shoppingView struct {
+	Placed     bool
+	Calibrated bool
+	Rows       []shoppingRow
+}
+
+type shoppingRow struct {
+	LightID string
+	Name    string
+	Hex     string
+	Strands int64
+	Length  float64
+	Unit    string
+	URL     string
+}
+
+// newShoppingView only maps the service's summary to the template; the totals
+// and the state come from app.ShoppingSummary and the URL from catalog.SearchURL.
+func newShoppingView(s app.ShoppingSummary, tag string) shoppingView {
+	rows := make([]shoppingRow, 0, len(s.Lines))
+	for _, l := range s.Lines {
+		rows = append(rows, shoppingRow{
+			LightID: l.Light.ID, Name: l.Light.Name, Hex: l.Light.Hex,
+			Strands: l.Strands, Length: l.Length, Unit: l.Unit,
+			URL: catalog.SearchURL(l.Light, tag),
+		})
+	}
+	return shoppingView{Placed: s.Placed, Calibrated: s.Calibrated, Rows: rows}
+}
+
 // DesignHandler serves the owner-only design pages and writes.
 type DesignHandler struct {
 	designs  designServicer
 	renderer *TemplateRenderer
+	// amazonTag is the optional Amazon Associates tag added to product links.
+	amazonTag string
 }
 
 func NewDesignHandler(designs designServicer, renderer *TemplateRenderer) *DesignHandler {
 	return &DesignHandler{designs: designs, renderer: renderer}
+}
+
+// WithAmazonTag sets the Amazon Associates tag added to shopping-list links;
+// a blank tag adds none.
+func (h *DesignHandler) WithAmazonTag(tag string) *DesignHandler {
+	h.amazonTag = tag
+	return h
 }
 
 func (h *DesignHandler) List(w http.ResponseWriter, r *http.Request) {
@@ -245,6 +291,7 @@ func (h *DesignHandler) Editor(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	h.renderer.Page(w, http.StatusOK, "designs/editor.html", designEditorPage{
 		User: user, Design: owned, Marks: placementMarks(layout),
+		Shopping:      newShoppingView(owned.Shopping, h.amazonTag),
 		ReferenceJSON: string(refJSON), EstimatesJSON: string(estimatesJSON), ReferenceLine: line,
 		Lights: catalog.All(), MaxPlacements: app.MaxDesignPlacements, LayoutJSON: string(layoutJSON),
 		Geometry: editorMarkGeometry, GeometryJSON: string(geometryJSON),
@@ -291,6 +338,26 @@ func (h *DesignHandler) Preview(w http.ResponseWriter, r *http.Request) {
 	if _, err := w.Write(body); err != nil {
 		slog.WarnContext(r.Context(), "write design preview", "error", err)
 	}
+}
+
+// ShoppingList renders the shopping-list section for a draft, the same partial
+// the editor page includes, so the page can show unsaved changes.
+func (h *DesignHandler) ShoppingList(w http.ResponseWriter, r *http.Request) {
+	user, id, ok := designRequest(w, r)
+	if !ok {
+		return
+	}
+	draft, ok := readDesignDraft(w, r)
+	if !ok {
+		return
+	}
+	summary, err := h.designs.PreviewShopping(r.Context(), user.ID, id, draft)
+	if err != nil {
+		writeDesignError(w, r, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	h.renderer.Partial(w, http.StatusOK, "partials/shopping-list.html", newShoppingView(summary, h.amazonTag))
 }
 
 func readDesignDraft(w http.ResponseWriter, r *http.Request) (app.DesignDraft, bool) {

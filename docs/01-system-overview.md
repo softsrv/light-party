@@ -59,6 +59,7 @@ Cross-cutting concerns live in middleware and are composed on the router.
 │   │   ├── photo_service.go     # Photo upload (limit, type sniff, size cap), list, open, delete
 │   │   ├── cleanup.go           # Daily expired-token cleanup job
 │   │   ├── design_service.go    # Owner-scoped named design creation, lookup and layout save
+│   │   ├── shopping_list.go     # Groups a design's per-run estimates into one shopping row per light
 │   │   ├── errors.go            # Shared service errors
 │   │   └── models.go            # Application-owned types (User, Photo, Session) and converters from sqlc rows
 │   │
@@ -79,7 +80,11 @@ Cross-cutting concerns live in middleware and are composed on the router.
 │   │
 │   ├── catalog/                 # Built-in light catalog: compiled-in seed data, read directly by handlers
 │   │   ├── catalog.go           # Styles, colours, bulb sizes, lengths; All/Get/Filter
+│   │   ├── amazon.go            # SearchURL: Amazon search link for a light, with the optional associate tag
 │   │   └── catalog_test.go
+│   │
+│   ├── design/                  # Pure design maths, no I/O
+│   │   └── scale.go             # Reference-line scale: run length and whole-strand count
 │   │
 │   ├── users/                   # User domain helpers (not the service layer)
 │   │   └── validate.go          # Email normalization, password validation
@@ -136,6 +141,7 @@ Cross-cutting concerns live in middleware and are composed on the router.
 │   │       ├── flash.html
 │   │       ├── light-catalog.html # Catalog table; reusable, no scripts
 │   │       ├── light-picker.html  # Catalog lights the design editor places
+│   │       ├── shopping-list.html # Per-light strands, length and Amazon link for a design
 │   │       ├── photo-gallery.html
 │   │       └── session-list.html
 │   │

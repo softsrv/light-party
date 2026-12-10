@@ -168,6 +168,63 @@ func postPreview(router http.Handler, path, token, body string) *httptest.Respon
 	return w
 }
 
+func postShoppingList(router http.Handler, path, token, body string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(http.MethodPost, path+"/shopping-list", strings.NewReader(body))
+	r.Header.Set("Content-Type", jsonMedia)
+	if token != "" {
+		r.AddCookie(&http.Cookie{Name: "access_token", Value: token})
+	}
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, r)
+	return w
+}
+
+// Claim 1.9 through the production router and PostgreSQL: the owner's draft
+// renders the list against the owner's saved reference (the draft omits it, so
+// only the owner-scoped read can supply it), the stored design is unchanged,
+// and a second verified account gets the same 404 as a missing id with no
+// shopping data.
+func TestIntegration_DesignShoppingListRoute(t *testing.T) {
+	e, router, owner, id, path, token := editorFixture(t)
+	_, stranger := e.user(t, true)
+	requireDesignResponse(t, putLayout(router, path, token, jsonMedia, referenceBody(t, calibratedLayout[:1], refFeet)), 204)
+	stored := func() db.Design {
+		t.Helper()
+		row, err := e.queries.GetDesignForUser(t.Context(), db.GetDesignForUserParams{ID: id, UserID: owner})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return row
+	}
+	before := stored()
+
+	// No reference in the draft: the rows exist only if the saved one is read.
+	draft := placementBody(t, calibratedLayout)
+	got := requireDesignResponse(t, postShoppingList(router, path, token, draft), 200, "data-shopping-list", "Find on Amazon", "www.amazon.com")
+	// Two runs of the 25 ft light against refFeet: 12.5 ft (1) + 50 ft (2) = 3 strands, 62.5 ft.
+	if !strings.Contains(got, "3 strands · 62.5 ft") || strings.Count(got, "data-shopping-row") != 1 {
+		t.Fatalf("owner's list does not total the draft against the saved reference: %s", got)
+	}
+	after := stored()
+	if string(after.Placements) != string(before.Placements) || after.RefLength != before.RefLength || after.RefUnit != before.RefUnit || !after.UpdatedAt.Time.Equal(before.UpdatedAt.Time) {
+		t.Fatalf("shopping-list request changed the stored design: before %+v after %+v", before, after)
+	}
+
+	foreign := requireDesignResponse(t, postShoppingList(router, path, stranger, draft), 404)
+	missing := requireDesignResponse(t, postShoppingList(router, "/designs/"+uuid.NewString(), stranger, draft), 404)
+	if foreign != missing {
+		t.Fatalf("foreign design answered %q, missing design %q", foreign, missing)
+	}
+	for _, leak := range []string{"data-shopping", "strand", "amazon", "Find on"} {
+		if strings.Contains(foreign, leak) {
+			t.Fatalf("foreign request leaked %q: %s", leak, foreign)
+		}
+	}
+	if final := stored(); string(final.Placements) != string(before.Placements) || !final.UpdatedAt.Time.Equal(before.UpdatedAt.Time) {
+		t.Fatal("foreign shopping-list request changed the stored design")
+	}
+}
+
 func TestIntegration_DesignReferencePreview(t *testing.T) {
 	e, router, owner, _, path, token := editorFixture(t)
 	_, stranger := e.user(t, true)

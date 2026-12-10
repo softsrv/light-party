@@ -89,6 +89,7 @@ Verified routes (verifiedMW: valid JWT plus RequireEmailVerified):
   GET  /designs/{id}              → reopen an owned design with its saved layout, reference and estimates
   PUT  /designs/{id}              → save an owned design's placements and optional reference change
   POST /designs/{id}/preview      → estimate run lengths and strand counts without saving
+  POST /designs/{id}/shopping-list → render the shopping list fragment for a draft, without saving
 ```
 
 An unverified user on a verified route gets `403` plus `HX-Redirect: /verify-email` for an HTMX request, and a `303` to `/verify-email` otherwise.
@@ -165,6 +166,7 @@ Method names are the real ones in code.
 | `Editor` | GET | `/designs/{id}` | Render the design name, the uncropped photo with its saved placements as an SVG overlay, the catalog light picker (`partials/light-picker.html`), and a Save button. `design-editor.js` places a light dropped on the photo (or selected and clicked), moves a run, stretches it by its end rings, deletes it with its × control (each mark is a run, two ring handles and a delete control, drawn in that order, hooked by `data-placement`, `data-handle` and `data-delete`), and sends the whole layout with a `PUT`; the saved layout reaches the script in `data-layout`, and the mark sizes and delete offset rule (`markGeometry` in `designs.go`, the one owner the template also draws with) in `data-mark-geometry`; every live mark is built by `design-marks.js`, which `TestDesignEditorScriptMarksMatchServer` runs and compares node for node with the server's markup; a press is resolved by position (an end's centre moves, a ring stretches, the run moves; a delete control deletes when pressed and released on it, and passes a drag past 4px to a run or ring beneath, if any) |
 | `SavePlacements` | PUT | `/designs/{id}` | Replace the full layout and optionally change or clear calibration atomically; return 204 on success |
 | `Preview` | POST | `/designs/{id}/preview` | Return ordered estimates for a draft without writing it |
+| `ShoppingList` | POST | `/designs/{id}/shopping-list` | Read the same draft body as preview and render `partials/shopping-list.html` for it without saving: one row per light with its whole-strand count, total length and a "Find on Amazon" search link (the optional `AMAZON_ASSOCIATE_TAG` adds `tag=`); 404 for a malformed, missing or foreign ID. The editor page includes the same partial, and `design-editor.js` swaps in the fragment after each edit and after Save |
 
 The editor draws the reference on a separate, non-interactive SVG overlay so redrawing the light marks does not erase it. The editor requests a preview when the draft changes and discards responses for older drafts.
 
@@ -197,7 +199,7 @@ The catalog is fixed data compiled into the app, so this handler reads `internal
 
 | Handler | Method | Path | Description |
 |---|---|---|---|
-| `CatalogHandler.Page` | GET | `/catalog` | Render every built-in light; redirect to `/login` when no user is in context |
+| `Page` | GET | `/catalog` | Render every built-in light; redirect to `/login` when no user is in context |
 
 ---
 
@@ -398,6 +400,7 @@ All templates use Go's `html/template`. Auto-escaping is always active. Template
 ```
 web/templates/
   base.html                   — root layout: <html>, nav, theme switcher, script tags
+  catalog.html                — built-in light catalog page
   dashboard.html              — photo dashboard: upload form and the user's photo gallery
   profile.html                — profile: change password, active sessions, delete account
   auth/
@@ -415,6 +418,8 @@ web/templates/
     photo-gallery.html        — photo gallery with delete buttons (for initial load + HTMX swaps)
     session-list.html         — full session list (for initial load + HTMX swaps)
     light-picker.html         — catalog lights the editor drags or selects, one button per light
+    light-catalog.html        — catalog table of every built-in light; reusable, no scripts
+    shopping-list.html        — shopping list for a design: strands, length and a Find on Amazon link per light (editor page and the shopping-list route)
 ```
 
 ### Template Data Convention
