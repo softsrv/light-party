@@ -8,32 +8,51 @@ The Dockerfile uses two stages to produce a minimal, secure runtime image.
 
 ```
 Stage 1: builder
-  Base:    golang:1.27-alpine
-  Purpose: compile the Go binary with all dependencies
+  Base:    golang:1.27.5-alpine (pinned by digest; matches the go.mod toolchain)
+  Purpose: generate the CSS with Tailwind, then compile the Go binary
   Steps:
     - Copy go.mod / go.sum; download modules (layer cache)
-    - Copy source; run `CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /build/bin/app ./cmd/app`
+    - Download the Tailwind standalone CLI; build web/static/css/dist/app.css
+    - Copy source; run `go build -ldflags="-s -w" -o /build/bin/app ./cmd/app`
     - Strip debug symbols (-s -w) to reduce binary size
 
 Stage 2: runtime
-  Base:    gcr.io/distroless/static:latest
+  Base:    gcr.io/distroless/static-debian13:nonroot (pinned by digest)
   Purpose: minimal attack surface — no shell, no package manager
   Steps:
-    - Run as distroless's built-in nonroot user (UID 65532, GID 65532); no user is created
     - WORKDIR /app
-    - Copy compiled binary from builder stage to /app/app
-    - Copy the builder's web/ directory (templates and static files) to /app/web
-    - Copy the builder's empty photo storage directory to /app/data
-    - Set USER 65532:65532
+    - Run as 65532:65532 (the distroless nonroot user)
+    - Copy compiled binary from builder stage (`/build/bin/app` → `/app/app`)
+    - Copy web/templates and web/static
+    - Copy the empty photo storage dir (data/photos)
     - EXPOSE 8080
     - ENTRYPOINT ["./app"]
 ```
 
+- **Builder:** `Dockerfile` pins the Alpine Go image by tag and digest. Its
+  Go patch matches the `toolchain` directive in `go.mod`, which CI also uses.
+  The builder generates CSS with Tailwind and then compiles the Go binary.
+- **Runtime:** `Dockerfile` pins a Debian-versioned Distroless nonroot image by
+  digest. It ships the compiled binary and web assets and runs as `65532:65532`.
+
+`make daisyui-install` checks both standalone bundles against the release and
+SHA-256 hashes in the Makefile before replacing either installed bundle.
+`make prod`, `make docker-build`, `make dev` and `make dev-up` first verify both
+local bundles and fetch them again if either is missing or stale, so an image
+built through `make` never copies an unverified bundle. A raw `docker build`
+skips this check; run `make daisyui-install` first.
+These targets require `curl` for downloads and GNU `sha256sum` for verification.
+
+`compose.dev.yaml` owns the Postgres image reference; CI uses the same tag and
+digest. Compose also pins smtp4dev. CI jobs request the Ubuntu 24.04 runner
+family, not a specific revision of GitHub's hosted image. The Alpine base
+digest does not pin packages fetched by `apk add`.
+
 **Security properties:**
 - No secrets baked into layers — all config comes from env vars at runtime
 - Non-root execution (UID 65532)
-- Distroless base has no shell → no exec attacks if container is compromised
-- Build artifacts stay in the builder stage; runtime image contains only the binary, the web assets and the empty photo storage directory
+- Distroless base has no shell or package manager
+- The Go toolchain and build tools stay in the builder stage
 
 ### `.dockerignore`
 
@@ -56,8 +75,8 @@ All development and deployment workflows are driven by `make`. No `bash` scripts
 | `make test-cover` | `go test -coverprofile=coverage.out ./...`, then `go tool cover -html=coverage.out` |
 | `make fmt` | `gofmt -w .` |
 | `make lint` | `golangci-lint run` |
-| `make daisyui-install` | Download `daisyui.mjs` and `daisyui-theme.mjs` into `web/static/css/`; make dev and make dev-up run it first when the DaisyUI bundle is missing |
-| `make web/static/css/daisyui.mjs` | `$(MAKE) daisyui-install`: the DaisyUI bundle as a file target, run only when the file is missing; make dev and make dev-up depend on it |
+| `make daisyui-install` | Download `daisyui.mjs` and `daisyui-theme.mjs` into `web/static/css/`, publishing them only after both pass their SHA-256 check |
+| `make daisyui-ensure` | Verify the installed DaisyUI bundles against the pinned hashes and install them again when either is missing or stale; the dev, dev-up, docker-build and prod targets run it first |
 | `make tailwind` | One-shot Tailwind CSS build (minified) |
 | `make migrate-up` | `migrate … up`, run inside the dev app container |
 | `make migrate-down` | `migrate … down 1`, run inside the dev app container |
@@ -65,7 +84,7 @@ All development and deployment workflows are driven by `make`. No `bash` scripts
 | `make migrate-status` | `migrate … version`, run inside the dev app container |
 | `make sqlc-generate` | `sqlc generate -f db/sqlc.yaml` |
 | `make docker-build` | `docker build -t light-party:dev .` |
-| `make docker-run` | Run the `light-party:dev` image detached with `--env-file .env`, publishing the port (default 8080) and mounting the volume `light-party-photos:/app/data/photos` for photo storage |
+| `make docker-run` | Run `light-party:dev` detached with `--env-file .env`, publishing the port (default 8080) and mounting the volume `light-party-photos:/app/data/photos` for photo storage |
 | `make prod` | `docker build -t light-party:prod --build-arg APP_ENV=production .` |
 | `make clean` | `rm -rf ./bin tmp/` |
 
@@ -163,12 +182,9 @@ Unit tests live alongside the code they test (e.g., `internal/auth/jwt_test.go`)
 
 ### Integration Tests
 
-Integration tests run against a real PostgreSQL instance. Two options are supported:
+Integration tests run against a real, migrated PostgreSQL instance named by the `TEST_DATABASE_URL` environment variable. When it is unset, the tests skip. CI provides a Postgres service and applies the migrations before the tests run.
 
-1. **testcontainers-go** — spins up a Postgres container per test suite; no external setup required
-2. **Docker Compose** — a `docker-compose.test.yml` with a Postgres service; tests connect via `TEST_DATABASE_URL`
-
-Integration test files use the `//go:build integration` build tag so `make test` (unit-only) doesn't require Docker. A separate `make test-integration` target runs them.
+Integration test files use the `//go:build integration` build tag so `make test` (unit-only) doesn't need a database. A separate `make test-integration` target runs them.
 
 **Required integration test scenarios:**
 
@@ -219,7 +235,7 @@ make dev                # hot-reload Go + Tailwind watch (concurrent); applies D
 make fmt                # format all Go files
 make lint               # golangci-lint
 make test               # unit tests
-make test-integration   # integration tests (requires Docker)
+make test-integration   # integration tests (needs TEST_DATABASE_URL)
 
 # Deployment
 make prod               # build production Docker image

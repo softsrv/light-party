@@ -119,23 +119,23 @@ func (s *AuthService) goSend(fn func()) {
 }
 
 // Register creates a new user account and sends an email verification code.
-func (s *AuthService) Register(ctx context.Context, rawEmail, password string) (db.User, error) {
+func (s *AuthService) Register(ctx context.Context, rawEmail, password string) (User, error) {
 	normalizedEmail := users.NormalizeEmail(rawEmail)
 	if err := users.ValidateEmail(normalizedEmail); err != nil {
-		return db.User{}, err
+		return User{}, err
 	}
 	if err := users.ValidatePassword(password, s.cfg.PasswordMinLen); err != nil {
-		return db.User{}, err
+		return User{}, err
 	}
 
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), s.cfg.BCryptCost)
 	if err != nil {
-		return db.User{}, fmt.Errorf("hash password: %w", err)
+		return User{}, fmt.Errorf("hash password: %w", err)
 	}
 
 	id, err := uuid.NewV7()
 	if err != nil {
-		return db.User{}, fmt.Errorf("generate user id: %w", err)
+		return User{}, fmt.Errorf("generate user id: %w", err)
 	}
 
 	user, err := s.q.CreateUser(ctx, db.CreateUserParams{
@@ -144,7 +144,7 @@ func (s *AuthService) Register(ctx context.Context, rawEmail, password string) (
 		PasswordHash: string(hash),
 	})
 	if err != nil {
-		return db.User{}, fmt.Errorf("create user: %w", err)
+		return User{}, fmt.Errorf("create user: %w", err)
 	}
 
 	s.goSend(func() {
@@ -153,7 +153,7 @@ func (s *AuthService) Register(ctx context.Context, rawEmail, password string) (
 		}
 	})
 
-	return user, nil
+	return userFromDB(user), nil
 }
 
 // Login authenticates a user and returns a token pair.

@@ -15,6 +15,7 @@ coverage.out
 # DaisyUI standalone bundles (fetched by `make daisyui-install`)
 web/static/css/daisyui.mjs
 web/static/css/daisyui-theme.mjs
+web/static/css/.daisyui.*/
 
 # Compiled CSS output
 web/static/css/dist/*.css
