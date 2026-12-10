@@ -102,7 +102,7 @@ func TestIntegration_DesignPlacements(t *testing.T) {
 		html := reopen(t, path, 3)
 		_, overlay, ok := strings.Cut(html, `<svg class="pointer-events-none absolute inset-0 h-full w-full"`)
 		if !ok {
-			t.Fatal("editor is missing its read-only photo overlay")
+			t.Fatal("editor is missing its photo overlay")
 		}
 		html, _, ok = strings.Cut(overlay, "</svg>")
 		if !ok {

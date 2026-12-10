@@ -117,7 +117,7 @@ Users upload house photos on the dashboard (`POST /photos`, multipart field `pho
 
 ### Designs
 
-From the gallery, a verified owner can list and create named designs at `GET` and `POST /photos/{id}/designs`, and open one on its photo at `GET /designs/{id}`, where `web/static/js/design-editor.js` lets them drag or click catalog lights onto the photo and Save (`PUT /designs/{id}`, 204). The server refuses an unknown catalog light or a coordinate outside 0..1 and stores coordinates rounded to four decimals. Foreign IDs return 404. Replaying the same create form opens the original design; a fresh form can create another. Deleting the photo or account cascades to its designs.
+From the gallery, a verified owner can list and create named designs at `GET` and `POST /photos/{id}/designs`, and open one on its photo at `GET /designs/{id}`, where `web/static/js/design-editor.js` lets them drag or click catalog lights onto the photo, move, stretch (by the end rings) and delete them, and Save (`PUT /designs/{id}`, 204). The server refuses an unknown catalog light or a coordinate outside 0..1 and stores coordinates rounded to four decimals. Foreign IDs return 404. Replaying the same create form opens the original design; a fresh form can create another. Deleting the photo or account cascades to its designs.
 
 ### Rate limiting
 

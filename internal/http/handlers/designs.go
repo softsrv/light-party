@@ -46,21 +46,50 @@ type designEditorPage struct {
 	LayoutJSON string
 }
 
+// deleteOffsetPx is how far, on each axis and in screen pixels, a mark's delete
+// control sits from the run's end-2 point. design-editor.js repeats the number;
+// the editor's render test pins the template's side of it.
+const deleteOffsetPx = 18
+
+// deleteOffset returns the delete control's pixel offset from end 2: on the
+// side away from end 1 (right when x2 >= x1, else left; down when y2 > y1,
+// else up, so a single point gets right and up). The control is then at least
+// deleteOffsetPx from end 1 on an axis, and the run's nearest point to it is
+// end 2, so it never covers the run or either end handle.
+func deleteOffset(x1, y1, x2, y2 float64) (dx, dy int) {
+	dx, dy = deleteOffsetPx, deleteOffsetPx
+	if x2 < x1 {
+		dx = -deleteOffsetPx
+	}
+	if y2 <= y1 {
+		dy = -deleteOffsetPx
+	}
+	return dx, dy
+}
+
 type placementMark struct {
-	LightID        string
-	Hex            string // the catalog colour; empty for a light the catalog does not know
-	X1, Y1, X2, Y2 float64
-	Dot            bool
+	LightID string
+	Hex     string // the catalog colour; empty for a light the catalog does not know
+	// X1..Y2 are percentages of the photo for drawing; RX1..RY2 are the stored
+	// fractions, carried to the script as data attributes.
+	X1, Y1, X2, Y2     float64
+	RX1, RY1, RX2, RY2 float64
+	Dot                bool
+	// DX, DY are the delete control's pixel offset from end 2.
+	DX, DY int
 }
 
 func placementMarks(layout []app.Placement) []placementMark {
 	marks := make([]placementMark, 0, len(layout))
 	for _, p := range layout {
 		light, _ := catalog.Get(p.LightID)
+		dx, dy := deleteOffset(p.X1, p.Y1, p.X2, p.Y2)
 		marks = append(marks, placementMark{
 			LightID: p.LightID, Hex: light.Hex,
 			X1: p.X1 * 100, Y1: p.Y1 * 100, X2: p.X2 * 100, Y2: p.Y2 * 100,
+			RX1: p.X1, RY1: p.Y1, RX2: p.X2, RY2: p.Y2,
 			Dot: p.X1 == p.X2 && p.Y1 == p.Y2,
+			DX:  dx, DY: dy,
 		})
 	}
 	return marks

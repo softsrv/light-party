@@ -99,7 +99,7 @@ Cross-cutting concerns (auth, logging, security headers, body-size limit, rate l
 │   │   ├── dashboard.html       # House photo gallery
 │   │   ├── designs/
 │   │   │   ├── list.html        # Designs for a photo and the create form
-│   │   │   └── editor.html      # Design name, photo with placement overlay, light picker and Save
+│   │   │   └── editor.html      # Design name, photo with editable placement overlay, light picker and Save
 │   │   ├── auth/
 │   │   │   ├── login.html
 │   │   │   ├── register.html
@@ -117,7 +117,7 @@ Cross-cutting concerns (auth, logging, security headers, body-size limit, rate l
 │       │   └── app.css          # Tailwind input file (source); output goes to dist/
 │       └── js/
 │           ├── app.js           # Minimal JS: HTMX config, token-refresh listener
-│           └── design-editor.js # Design editor: place lights on the photo, Save
+│           └── design-editor.js # Design editor: place, move, stretch and delete lights on the photo, Save
 │
 ├── db/
 │   ├── migrations/              # golang-migrate numbered SQL files
