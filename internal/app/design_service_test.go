@@ -105,6 +105,24 @@ func TestSavePlacementsCoordinateRange(t *testing.T) {
 	}
 }
 
+// A multi-run layout with one bad endpoint is refused, names that run, and writes nothing.
+func TestSavePlacementsMultiRunRefusalNamesRun(t *testing.T) {
+	good := Placement{LightID: validLight, X1: 0.1, Y1: 0.1, X2: 0.2, Y2: 0.2}
+	for _, bad := range []Placement{
+		{LightID: validLight, X1: 0.1, Y1: 0.1, X2: 1.01, Y2: 0.2},
+		{LightID: validLight, X1: 0.1, Y1: 0.1, X2: 0.2, Y2: -0.01},
+		{LightID: validLight, X1: 0.1, Y1: 0.1, X2: 1.00004, Y2: 0.2},
+		{LightID: validLight, X1: 0.1, Y1: 0.1, X2: 1 + 1e-9, Y2: 0.2},
+		{LightID: validLight, X1: math.NaN(), Y1: 0.1, X2: 0.2, Y2: 0.2},
+		{LightID: validLight, X1: 0.1, Y1: 0.1, X2: math.Inf(1), Y2: 0.2},
+	} {
+		stored, err := captureSave(t, []Placement{good, good, bad})
+		if !errors.Is(err, ErrDesignPlacementsInvalid) || !strings.Contains(err.Error(), "placement 3") || stored != "" {
+			t.Fatalf("bad run %+v: err %v, stored %q; want refusal naming placement 3 and no write", bad, err, stored)
+		}
+	}
+}
+
 func TestSavePlacementsRoundsAndKeepsOrder(t *testing.T) {
 	negZero := math.Copysign(0, -1)
 	layout := []Placement{

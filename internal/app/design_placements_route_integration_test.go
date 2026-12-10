@@ -151,6 +151,7 @@ func TestIntegration_DesignPlacements(t *testing.T) {
 			{"negative", mediaType, `{"placements":[{"light_id":"` + valid + `","x1":0,"y1":0,"x2":1,"y2":-0.0001}]}`, "between 0 and 1", 400},
 			{"just over after rounding", mediaType, `{"placements":[{"light_id":"` + valid + `","x1":0,"y1":0,"x2":1.00004,"y2":1}]}`, "between 0 and 1", 400},
 			{"valid then out of range", mediaType, `{"placements":[{"light_id":"` + valid + `","x1":0,"y1":0,"x2":1,"y2":1},{"light_id":"` + valid + `","x1":0,"y1":2,"x2":1,"y2":1}]}`, "placement 2", 400},
+			{"several runs then rounding overflow", mediaType, `{"placements":[{"light_id":"` + valid + `","x1":0,"y1":0,"x2":1,"y2":1},{"light_id":"` + valid + `","x1":0,"y1":0,"x2":0.5,"y2":0.5},{"light_id":"` + valid + `","x1":0,"y1":0,"x2":1.00004,"y2":1}]}`, "placement 3", 400},
 			{"unknown light", mediaType, `{"placements":[{"light_id":"not-in-catalog","x1":0,"y1":0,"x2":1,"y2":1}]}`, "not in the light catalog", 400},
 			{"valid then unknown light", mediaType, `{"placements":[{"light_id":"` + valid + `","x1":0,"y1":0,"x2":1,"y2":1},{"light_id":"legacy","x1":0,"y1":0,"x2":1,"y2":1}]}`, "placement 2", 400},
 			{"bad light", mediaType, `{"placements":[{"light_id":" ","x1":0,"y1":0,"x2":1,"y2":1}]}`, "light_id must be nonblank", 400},

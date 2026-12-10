@@ -123,6 +123,9 @@ func TestSavePlacementsRequest(t *testing.T) {
 			if w.Code != tc.status || !strings.Contains(w.Body.String(), tc.reason) || strings.Contains(w.Body.String(), "private database detail") {
 				t.Fatalf("got %d %q, want %d with %q", w.Code, w.Body, tc.status, tc.reason)
 			}
+			if tc.status == http.StatusNoContent && w.Body.Len() != 0 {
+				t.Errorf("204 body = %q, want empty", w.Body)
+			}
 			wantCalls := 0
 			if tc.status == http.StatusNoContent || tc.status == http.StatusInternalServerError {
 				wantCalls = 1
@@ -131,6 +134,30 @@ func TestSavePlacementsRequest(t *testing.T) {
 				t.Errorf("save calls = %d, want %d", calls, wantCalls)
 			}
 		})
+	}
+}
+
+// A user who deleted the last light sends an empty array; it must reach the
+// service as a non-nil empty layout, or the service refuses it as invalid.
+func TestSavePlacementsEmptyLayout(t *testing.T) {
+	userID, designID := uuid.New(), uuid.New()
+	calls := 0
+	svc := placementSaveStub{save: func(_ context.Context, user, design uuid.UUID, layout []app.Placement) error {
+		calls++
+		if user != userID || design != designID || layout == nil || len(layout) != 0 {
+			t.Fatalf("empty save reached service as %#v, want non-nil empty layout", layout)
+		}
+		return nil
+	}}
+	h := handlers.NewDesignHandler(svc, nil)
+	protected, req := authedRequest(t, h.SavePlacements, userID, http.MethodPut, "/designs/"+designID.String())
+	req.SetPathValue("id", designID.String())
+	req.Header.Set("Content-Type", "application/json")
+	req.Body = io.NopCloser(strings.NewReader(`{"placements":[]}`))
+	w := httptest.NewRecorder()
+	protected.ServeHTTP(w, req)
+	if w.Code != http.StatusNoContent || w.Body.Len() != 0 || calls != 1 {
+		t.Fatalf("got %d %q with %d service calls, want 204 empty body and 1 call", w.Code, w.Body, calls)
 	}
 }
 
