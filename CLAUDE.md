@@ -20,7 +20,7 @@ make dev-reset        # Stop and DELETE dev volumes (database contents, Go cache
 make run              # Run bare on the host without hot-reload (needs your own Postgres/SMTP)
 make build            # Compile to ./bin/light-party
 make test             # Run unit tests
-make test-integration # Run integration tests (requires Docker; uses testcontainers)
+make test-integration # Run integration tests (needs TEST_DATABASE_URL pointing at a migrated Postgres; tests skip without it)
 make test-cover       # Run tests with HTML coverage report
 make fmt              # gofmt the repo
 make lint             # golangci-lint run
