@@ -9,6 +9,8 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -1569,5 +1571,837 @@ func TestScanBoundaryFacts(t *testing.T) {
 	if err := checkModuleBoundaries(string(real), boundaryFacts{layeringTest: true, importers: []string{"cmd/app", "internal/app"},
 		storageImporters: []string{"cmd/app", "internal/app"}, httpModels: []string{"User", "Photo"}}); err == nil {
 		t.Error("real doc with a model dropped: check passed, want failure")
+	}
+}
+
+// fencesOf returns the fenced code blocks that are direct blocks of nodes. A
+// fence inside an HTML comment is not a node, so it is never returned.
+func fencesOf(nodes []ast.Node) []*ast.FencedCodeBlock {
+	var out []*ast.FencedCodeBlock
+	for _, n := range nodes {
+		if f, ok := n.(*ast.FencedCodeBlock); ok {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// fenceLines returns the lines of a fenced block, without line endings.
+func fenceLines(f *ast.FencedCodeBlock, src []byte) []string {
+	var lines []string
+	for i := 0; i < f.Lines().Len(); i++ {
+		seg := f.Lines().At(i)
+		lines = append(lines, strings.TrimRight(string(seg.Value(src)), "\r\n"))
+	}
+	return lines
+}
+
+// walkFences returns every fenced block anywhere under root.
+func walkFences(root ast.Node) []*ast.FencedCodeBlock {
+	var out []*ast.FencedCodeBlock
+	_ = ast.Walk(root, func(c ast.Node, entering bool) (ast.WalkStatus, error) {
+		if f, ok := c.(*ast.FencedCodeBlock); ok && entering {
+			out = append(out, f)
+		}
+		return ast.WalkContinue, nil
+	})
+	return out
+}
+
+// codeSpans returns the text of every code span under root, headings
+// included. Text in a fence or an HTML comment is not a code span.
+func codeSpans(root ast.Node, src []byte) []string {
+	var out []string
+	_ = ast.Walk(root, func(c ast.Node, entering bool) (ast.WalkStatus, error) {
+		if s, ok := c.(*ast.CodeSpan); ok && entering {
+			out = append(out, textOf(s, src))
+			return ast.WalkSkipChildren, nil
+		}
+		return ast.WalkContinue, nil
+	})
+	return out
+}
+
+// renderedText is everything a reader sees as text: inline text (code spans
+// and headings included) and the lines of code blocks. HTML shows nothing.
+func renderedText(root ast.Node, src []byte) string {
+	var b strings.Builder
+	_ = ast.Walk(root, func(c ast.Node, entering bool) (ast.WalkStatus, error) {
+		if !entering {
+			return ast.WalkContinue, nil
+		}
+		switch t := c.(type) {
+		case *ast.CodeBlock, *ast.FencedCodeBlock:
+			for i := 0; i < t.Lines().Len(); i++ {
+				seg := t.Lines().At(i)
+				b.Write(seg.Value(src))
+			}
+			b.WriteByte('\n')
+		case *ast.Text:
+			b.Write(t.Value(src))
+			b.WriteByte(' ')
+		case *ast.String:
+			b.Write(t.Value)
+		}
+		return ast.WalkContinue, nil
+	})
+	return b.String()
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// ── Claim 2.1: docs/02 lists exactly the migrations on disk ──────────────
+
+// checkMigrations requires the fenced block(s) under "## Migration Strategy"
+// to list, one per line, exactly the .sql files in db/migrations of fsys:
+// none missing, none that do not exist, none twice.
+func checkMigrations(doc string, fsys fs.FS) error {
+	entries, err := fs.ReadDir(fsys, "db/migrations")
+	if err != nil {
+		return err
+	}
+	onDisk := map[string]bool{}
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") {
+			onDisk[e.Name()] = true
+		}
+	}
+	if len(onDisk) == 0 {
+		return fmt.Errorf("db/migrations holds no .sql files")
+	}
+	p := parse(doc)
+	body, err := section(blocks(p), p.src, 2, "Migration Strategy")
+	if err != nil {
+		return err
+	}
+	listed := map[string]int{}
+	for _, f := range fencesOf(body) {
+		for _, line := range fenceLines(f, p.src) {
+			line = strings.TrimSpace(line)
+			if line != "" && line != "db/migrations/" {
+				listed[line]++
+			}
+		}
+	}
+	var problems []string
+	for _, name := range sortedKeys(onDisk) {
+		if listed[name] == 0 {
+			problems = append(problems, "missing "+name)
+		}
+	}
+	for _, name := range sortedKeys(listed) {
+		switch {
+		case !onDisk[name]:
+			problems = append(problems, name+" is not in db/migrations")
+		case listed[name] > 1:
+			problems = append(problems, name+" is listed twice")
+		}
+	}
+	if len(problems) > 0 {
+		return fmt.Errorf("## Migration Strategy: %s", strings.Join(problems, "; "))
+	}
+	return nil
+}
+
+// ── Claim 2.2: docs/02 shows the real db/sqlc.yaml ───────────────────────
+
+// normalizeYAML ignores trailing whitespace and trailing blank lines only;
+// indentation is kept so a nesting drift fails.
+func normalizeYAML(s string) string {
+	lines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
+	for i, l := range lines {
+		lines[i] = strings.TrimRight(l, " \t")
+	}
+	for len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	return strings.Join(lines, "\n")
+}
+
+// checkSqlcConfig requires exactly one yaml fence under "## sqlc
+// Configuration" and that it equals the real sqlc.yaml.
+func checkSqlcConfig(doc, sqlcYAML string) error {
+	p := parse(doc)
+	body, err := section(blocks(p), p.src, 2, "sqlc Configuration")
+	if err != nil {
+		return err
+	}
+	var yamls []*ast.FencedCodeBlock
+	for _, f := range fencesOf(body) {
+		if string(f.Language(p.src)) == "yaml" {
+			yamls = append(yamls, f)
+		}
+	}
+	if len(yamls) != 1 {
+		return fmt.Errorf("## sqlc Configuration holds %d yaml fences; want exactly 1", len(yamls))
+	}
+	got := normalizeYAML(strings.Join(fenceLines(yamls[0], p.src), "\n"))
+	if want := normalizeYAML(sqlcYAML); got != want {
+		return fmt.Errorf("## sqlc Configuration yaml differs from db/sqlc.yaml:\n--- doc\n%s\n--- file\n%s", got, want)
+	}
+	return nil
+}
+
+// ── Claim 2.3: no code span or link names a repo path that is gone ───────
+
+// repoDirs are the top-level directories whose paths docs cite. A code span
+// is a repo path only when it starts with one of these (or is a root file,
+// see repoRootFile): net/http, /auth/x and fly.toml are not repo paths.
+var repoDirs = map[string]bool{"cmd": true, "internal": true, "db": true, "docs": true, "web": true, ".github": true}
+
+var (
+	lineCitation  = regexp.MustCompile(`:\d+(-\d+)?$`)
+	notPathTokens = "<>{}$()|,=\"'` \t\n"
+)
+
+// repoRootFile reports whether a bare name is a root file docs cite: the
+// Makefile, a Dockerfile*, or a Compose file with an extension.
+func repoRootFile(name string) bool {
+	if name == "Makefile" {
+		return true
+	}
+	return rootTreeFile(name) && (strings.HasPrefix(name, "Dockerfile") || strings.Contains(name, "."))
+}
+
+// repoPathOf returns the repo path a code span names, if it names one: one
+// token, a trailing line citation (:89, :89-104) and #fragment dropped, a
+// glob cut back to its directory.
+func repoPathOf(span string) (string, bool) {
+	span = strings.TrimSpace(span)
+	if span == "" || strings.ContainsAny(span, notPathTokens) {
+		return "", false
+	}
+	span = lineCitation.ReplaceAllString(span, "")
+	if i := strings.IndexByte(span, '#'); i >= 0 {
+		span = span[:i]
+	}
+	span = strings.TrimPrefix(span, "./")
+	first, _, multi := strings.Cut(span, "/")
+	if (multi && !repoDirs[first]) || (!multi && !repoRootFile(span)) {
+		return "", false
+	}
+	if i := strings.IndexAny(span, "*?["); i >= 0 {
+		span = span[:i]
+		if !strings.HasSuffix(span, "/") {
+			span = path.Dir(span)
+		}
+	}
+	return path.Clean(span), true
+}
+
+// linkPathOf returns the repo path a relative link destination names, from
+// the directory dir of the document that holds it.
+func linkPathOf(dir, dest string) (string, bool) {
+	if i := strings.IndexAny(dest, "#?"); i >= 0 {
+		dest = dest[:i]
+	}
+	if dest == "" || strings.HasPrefix(dest, "/") || strings.Contains(dest, ":") {
+		return "", false
+	}
+	return path.Join(dir, dest), true
+}
+
+// checkRepoPaths requires every code span and relative link of the rendered
+// doc (which lives in dir, relative to the repo root fsys) to exist if it
+// names a repo path.
+func checkRepoPaths(doc, dir string, fsys fs.FS) error {
+	p := parse(doc)
+	var missing []string
+	need := func(rel string) {
+		if _, err := fs.Stat(fsys, rel); err != nil {
+			missing = append(missing, rel)
+		}
+	}
+	for _, s := range codeSpans(p.doc, p.src) {
+		if rel, ok := repoPathOf(s); ok {
+			need(rel)
+		}
+	}
+	_ = ast.Walk(p.doc, func(c ast.Node, entering bool) (ast.WalkStatus, error) {
+		if l, ok := c.(*ast.Link); ok && entering {
+			if rel, ok := linkPathOf(dir, string(l.Destination)); ok {
+				need(rel)
+			}
+		}
+		return ast.WalkContinue, nil
+	})
+	if len(missing) > 0 {
+		sort.Strings(missing)
+		return fmt.Errorf("names paths that do not exist: %s", strings.Join(missing, ", "))
+	}
+	return nil
+}
+
+// ── Claims 2.4 and 2.5: build commands, images and entrypoint ────────────
+
+var (
+	makeVarLine    = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)\s*[:?]?=\s*(.*?)\s*$`)
+	makeTargetLine = regexp.MustCompile(`^([A-Za-z0-9_.-]+):(\s|$)`)
+	goBuildOut     = regexp.MustCompile(`\bgo build\b[^\n]*?\s-o\s+(\S+)`)
+	imageRef       = regexp.MustCompile(`([A-Za-z0-9][A-Za-z0-9_./-]*):(dev|prod)\b`)
+)
+
+// makefileFacts holds a Makefile's variables and, per target, its recipe
+// lines with every $(VAR) expanded.
+type makefileFacts struct {
+	vars    map[string]string
+	recipes map[string][]string
+}
+
+func parseMakefile(mk string) makefileFacts {
+	f := makefileFacts{vars: map[string]string{}, recipes: map[string][]string{}}
+	var raw = map[string][]string{}
+	target := ""
+	for _, line := range strings.Split(mk, "\n") {
+		line = strings.TrimRight(line, "\r")
+		switch {
+		case strings.HasPrefix(line, "\t"):
+			if cmd := strings.TrimPrefix(strings.TrimSpace(line), "@"); target != "" && cmd != "" {
+				raw[target] = append(raw[target], cmd)
+			}
+		case makeVarLine.MatchString(line):
+			m := makeVarLine.FindStringSubmatch(line)
+			f.vars[m[1]] = m[2]
+			target = ""
+		case makeTargetLine.MatchString(line):
+			target = makeTargetLine.FindStringSubmatch(line)[1]
+		default:
+			target = ""
+		}
+	}
+	for t, cmds := range raw {
+		for _, c := range cmds {
+			for k, v := range f.vars {
+				c = strings.ReplaceAll(c, "$("+k+")", v)
+			}
+			f.recipes[t] = append(f.recipes[t], c)
+		}
+	}
+	return f
+}
+
+// dockerInstructions returns the Dockerfile's instructions, continuation
+// lines joined and comments dropped.
+func dockerInstructions(df string) []string {
+	var out []string
+	cur := ""
+	for _, line := range strings.Split(df, "\n") {
+		line = strings.TrimSpace(line)
+		if cur == "" && (line == "" || strings.HasPrefix(line, "#")) {
+			continue
+		}
+		if strings.HasSuffix(line, "\\") {
+			cur += strings.TrimSpace(strings.TrimSuffix(line, "\\")) + " "
+			continue
+		}
+		out = append(out, cur+line)
+		cur = ""
+	}
+	if cur != "" {
+		out = append(out, strings.TrimSpace(cur))
+	}
+	return out
+}
+
+// dockerFacts returns the one -o path of the Dockerfile's go build and its
+// one ENTRYPOINT instruction.
+func dockerFacts(df string) (buildOut, entrypoint string, err error) {
+	var builds, entries []string
+	for _, in := range dockerInstructions(df) {
+		if strings.HasPrefix(in, "ENTRYPOINT ") {
+			entries = append(entries, in)
+		}
+		if strings.HasPrefix(in, "RUN ") {
+			if m := goBuildOut.FindStringSubmatch(in); m != nil {
+				builds = append(builds, m[1])
+			}
+		}
+	}
+	if len(builds) != 1 || len(entries) != 1 {
+		return "", "", fmt.Errorf("Dockerfile has %d go build -o instructions and %d ENTRYPOINTs; want 1 of each", len(builds), len(entries))
+	}
+	return builds[0], entries[0], nil
+}
+
+// checkBuildAndImages compares docs/05 and CLAUDE.md with the Makefile and
+// the Dockerfile: the three recipes are code spans of docs/05, the
+// deployment fence runs the prod image, every go build -o and every
+// :dev/:prod image reference in docs/05 matches, and CLAUDE.md's make build
+// line names the binary.
+func checkBuildAndImages(infra, claude, makefile, dockerfile string) error {
+	mf := parseMakefile(makefile)
+	app := mf.vars["APP_NAME"]
+	if app == "" {
+		return fmt.Errorf("Makefile has no APP_NAME")
+	}
+	recipe := map[string]string{}
+	for _, t := range []string{"build", "docker-build", "prod"} {
+		if len(mf.recipes[t]) != 1 {
+			return fmt.Errorf("Makefile target %s has %d recipe lines; want 1", t, len(mf.recipes[t]))
+		}
+		recipe[t] = mf.recipes[t][0]
+	}
+	makeOut := goBuildOut.FindStringSubmatch(recipe["build"])
+	if makeOut == nil {
+		return fmt.Errorf("Makefile build recipe %q has no go build -o", recipe["build"])
+	}
+	dockerOut, _, err := dockerFacts(dockerfile)
+	if err != nil {
+		return err
+	}
+
+	p := parse(infra)
+	spans := map[string]bool{}
+	for _, s := range codeSpans(p.doc, p.src) {
+		spans[strings.TrimSpace(s)] = true
+	}
+	for _, t := range []string{"build", "docker-build", "prod"} {
+		if !spans[recipe[t]] {
+			return fmt.Errorf("docs/05 has no code span equal to the Makefile %s recipe %q", t, recipe[t])
+		}
+	}
+
+	flow, err := section(blocks(p), p.src, 2, "Development Workflow")
+	if err != nil {
+		return err
+	}
+	run := "docker run --env-file .env " + app + ":prod"
+	found := false
+	for _, f := range fencesOf(flow) {
+		for _, l := range fenceLines(f, p.src) {
+			if strings.TrimSpace(l) == run {
+				found = true
+			}
+		}
+	}
+	if !found {
+		return fmt.Errorf("## Development Workflow runs no line %q", run)
+	}
+
+	text := renderedText(p.doc, p.src)
+	for _, m := range goBuildOut.FindAllStringSubmatch(text, -1) {
+		if out := strings.Trim(m[1], "`"); out != makeOut[1] && out != dockerOut {
+			return fmt.Errorf("docs/05 builds to %q; the Makefile builds %q and the Dockerfile %q", out, makeOut[1], dockerOut)
+		}
+	}
+	for _, m := range imageRef.FindAllStringSubmatch(text, -1) {
+		if m[1] != app {
+			return fmt.Errorf("docs/05 names image %q; the Makefile APP_NAME is %q", m[0], app)
+		}
+	}
+
+	cp := parse(claude)
+	for _, f := range walkFences(cp.doc) {
+		for _, l := range fenceLines(f, cp.src) {
+			if fs := strings.Fields(l); len(fs) >= 2 && fs[0] == "make" && fs[1] == "build" && strings.Contains(l, makeOut[1]) {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("CLAUDE.md has no `make build` line naming %s", makeOut[1])
+}
+
+// checkEntrypoint requires the "### Multi-Stage Build" fence to hold the
+// Dockerfile's ENTRYPOINT instruction verbatim.
+func checkEntrypoint(infra, dockerfile string) error {
+	_, entry, err := dockerFacts(dockerfile)
+	if err != nil {
+		return err
+	}
+	p := parse(infra)
+	body, err := section(blocks(p), p.src, 3, "Multi-Stage Build")
+	if err != nil {
+		return err
+	}
+	for _, f := range fencesOf(body) {
+		for _, l := range fenceLines(f, p.src) {
+			if i := strings.Index(l, entry); i >= 0 && (i == 0 || l[i-1] == ' ' || l[i-1] == '\t') {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("### Multi-Stage Build fence does not contain %q", entry)
+}
+
+// ── Claim 2.6: no testcontainers the module does not require ─────────────
+
+// requiredModules returns the module paths go.mod requires.
+func requiredModules(gomod string) []string {
+	var mods []string
+	for _, line := range strings.Split(gomod, "\n") {
+		fs := strings.Fields(strings.TrimPrefix(strings.TrimSpace(line), "require "))
+		if len(fs) >= 2 && strings.Contains(fs[0], "/") && strings.HasPrefix(fs[1], "v") {
+			mods = append(mods, fs[0])
+		}
+	}
+	return mods
+}
+
+// checkNoPhantomTestInfra fails when the rendered text names a
+// testcontainers module (any token holding "testcontainers") that go.mod
+// does not require.
+func checkNoPhantomTestInfra(doc, gomod string) error {
+	p := parse(doc)
+	mods := requiredModules(gomod)
+	for _, tok := range strings.Fields(renderedText(p.doc, p.src)) {
+		if !strings.Contains(strings.ToLower(tok), "testcontainers") {
+			continue
+		}
+		tok = strings.Trim(tok, "`.,;:()\"'")
+		ok := false
+		for _, m := range mods {
+			if strings.Contains(tok, m) || strings.Contains(m, tok) {
+				ok = true
+			}
+		}
+		if !ok {
+			return fmt.Errorf("names %q, which go.mod does not require", tok)
+		}
+	}
+	return nil
+}
+
+// ── Tests for claims 2.1-2.6 ─────────────────────────────────────────────
+
+func readRepo(t *testing.T, rel string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("..", rel))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// revert returns doc with the one occurrence of old replaced, failing the
+// test when old is not in doc (so a doc edit cannot silently void a case).
+func revert(t *testing.T, doc, old, repl string) string {
+	t.Helper()
+	if strings.Count(doc, old) != 1 {
+		t.Fatalf("want exactly one %q in the doc, found %d", old, strings.Count(doc, old))
+	}
+	return strings.Replace(doc, old, repl, 1)
+}
+
+func migrationFS(names ...string) fs.FS {
+	m := fstest.MapFS{}
+	for _, n := range names {
+		m["db/migrations/"+n] = &fstest.MapFile{Data: []byte("x")}
+	}
+	return m
+}
+
+func TestMigrations(t *testing.T) {
+	t.Parallel()
+
+	const head = "# D\n\n## Migration Strategy\n\n"
+	doc := func(body string) string { return head + body }
+	fence := "```\ndb/migrations/\n  000001_a.up.sql\n  000001_a.down.sql\n```\n"
+	fsys := migrationFS("000001_a.up.sql", "000001_a.down.sql")
+	if err := checkMigrations(doc(fence), fsys); err != nil {
+		t.Fatalf("good fixture rejected: %v", err)
+	}
+	bad := map[string]struct {
+		doc  string
+		fsys fs.FS
+	}{
+		"migration missing from doc":   {doc("```\n000001_a.up.sql\n```\n"), fsys},
+		"migration not on disk":        {doc(fence), migrationFS("000001_a.up.sql", "000001_a.down.sql", "000002_b.up.sql", "000002_b.down.sql")},
+		"listed file does not exist":   {doc("```\n000001_a.up.sql\n000001_a.down.sql\n000002_b.up.sql\n```\n"), fsys},
+		"listed twice":                 {doc("```\n000001_a.up.sql\n000001_a.down.sql\n000001_a.up.sql\n```\n"), fsys},
+		"renamed on disk":              {doc(fence), migrationFS("000001_c.up.sql", "000001_c.down.sql")},
+		"only in a comment":            {doc("<!--\n" + fence + "-->\n"), fsys},
+		"only in prose":                {doc("000001_a.up.sql and 000001_a.down.sql\n"), fsys},
+		"only in a heading":            {doc("### 000001_a.up.sql\n\n### 000001_a.down.sql\n"), fsys},
+		"empty list item":              {doc("-\n"), fsys},
+		"in another section":           {"# D\n\n## Other\n\n" + fence + "\n## Migration Strategy\n\nText.\n", fsys},
+		"duplicate section lists them": {doc("Text.\n\n") + "## Migration Strategy\n\n" + fence, fsys},
+		"no migrations on disk":        {doc(fence), migrationFS()},
+		"no heading":                   {"# D\n\n" + fence, fsys},
+	}
+	for _, name := range sortedKeys(bad) {
+		if err := checkMigrations(bad[name].doc, bad[name].fsys); err == nil {
+			t.Errorf("%s: check passed, want failure", name)
+		}
+	}
+
+	real := readRepo(t, "docs/02-database.md")
+	root := os.DirFS("..")
+	if err := checkMigrations(real, root); err != nil {
+		t.Errorf("docs/02-database.md: %v", err)
+	}
+	// The doc as it was before migrations 000005-000008 were listed.
+	stale := revert(t, real, "  000008_create_photos.down.sql\n", "")
+	if err := checkMigrations(stale, root); err == nil {
+		t.Error("real doc without migration 000008: check passed, want failure")
+	}
+}
+
+func TestSqlcConfig(t *testing.T) {
+	t.Parallel()
+
+	const yml = "version: \"2\"\nsql:\n  - engine: \"postgresql\"\n    queries: \"queries/\"\n"
+	doc := func(body string) string { return "# D\n\n## sqlc Configuration\n\n" + body }
+	good := doc("```yaml\n" + yml + "```\n")
+	if err := checkSqlcConfig(good, yml); err != nil {
+		t.Fatalf("good fixture rejected: %v", err)
+	}
+	if err := checkSqlcConfig(doc("```yaml\n"+strings.ReplaceAll(strings.TrimSuffix(yml, "\n"), "\n", "  \n")+"\n\n\n```\n"), yml); err != nil {
+		t.Errorf("trailing whitespace and blank lines must be ignored: %v", err)
+	}
+	bad := map[string]string{
+		"stale queries path": doc("```yaml\n" + strings.Replace(yml, "queries/", "db/queries/", 1) + "```\n"),
+		"stale driver key":   doc("```yaml\n" + yml + "    sql_driver: \"pgx/v5\"\n```\n"),
+		"indentation drift":  doc("```yaml\n" + strings.Replace(yml, "    queries", "  queries", 1) + "```\n"),
+		"line dropped":       doc("```yaml\nversion: \"2\"\nsql:\n  - engine: \"postgresql\"\n```\n"),
+		"only in a comment":  doc("<!--\n```yaml\n" + yml + "```\n-->\n"),
+		"in prose":           doc(strings.ReplaceAll(yml, "\n", " ") + "\n"),
+		"not a yaml fence":   doc("```\n" + yml + "```\n"),
+		"two yaml fences":    doc("```yaml\n" + yml + "```\n\n```yaml\n" + yml + "```\n"),
+		"in another section": "# D\n\n## Other\n\n```yaml\n" + yml + "```\n\n## sqlc Configuration\n\nText.\n",
+		"duplicate section":  good + "\n## sqlc Configuration\n\n```yaml\n" + yml + "```\n",
+		"empty fence":        doc("```yaml\n```\n"),
+		"no heading":         "# D\n\n```yaml\n" + yml + "```\n",
+	}
+	for _, name := range sortedKeys(bad) {
+		if err := checkSqlcConfig(bad[name], yml); err == nil {
+			t.Errorf("%s: check passed, want failure", name)
+		}
+	}
+
+	real := readRepo(t, "docs/02-database.md")
+	sqlc := readRepo(t, "db/sqlc.yaml")
+	if err := checkSqlcConfig(real, sqlc); err != nil {
+		t.Errorf("docs/02-database.md: %v", err)
+	}
+	for _, old := range []string{"    queries: \"queries/\"", "        sql_package: \"pgx/v5\"", "        emit_empty_slices: true", "            go_type: \"github.com/google/uuid.UUID\""} {
+		repl := strings.TrimSpace(old) + "  # drift"
+		if strings.Contains(old, "queries") {
+			repl = "    queries: \"db/queries/\""
+		}
+		if err := checkSqlcConfig(revert(t, real, old, repl), sqlc); err == nil {
+			t.Errorf("real doc with %q changed: check passed, want failure", old)
+		}
+	}
+}
+
+func TestRepoPaths(t *testing.T) {
+	t.Parallel()
+
+	fsys := fstest.MapFS{
+		"internal/http/router.go":   {Data: []byte("x")},
+		"web/templates/a.html":      {Data: []byte("x")},
+		"Makefile":                  {Data: []byte("x")},
+		"Dockerfile":                {Data: []byte("x")},
+		"compose.dev.yaml":          {Data: []byte("x")},
+		"README.md":                 {Data: []byte("x")},
+		"docs/05-infrastructure.md": {Data: []byte("x")},
+		"db/queries/photos.sql":     {Data: []byte("x")},
+	}
+	good := map[string]string{
+		"existing path":             "See `internal/http/router.go`.\n",
+		"line citation":             "See `internal/http/router.go:89`.\n",
+		"line range citation":       "See `internal/http/router.go:89-104`.\n",
+		"glob":                      "All `web/templates/**` and `db/queries/*.sql`.\n",
+		"root files":                "`Makefile`, `Dockerfile`, `compose.dev.yaml`.\n",
+		"stdlib and url paths":      "`net/http`, `html/template`, `/auth/login`, `fly.toml`.\n",
+		"command with spaces":       "`docker compose -f docker-compose.test.yml up`\n",
+		"relative link":             "See [readme](../README.md) and [ops](05-infrastructure.md#operations).\n",
+		"external link":             "[x](https://example.com/internal/nope.go)\n",
+		"anchor only link":          "[x](#top)\n",
+		"missing path in a comment": "<!-- `docker-compose.test.yml` and [x](nope.md) -->\n",
+		"missing path in a fence":   "```\ndocker-compose.test.yml\ninternal/nope/x.go\n```\n",
+		"missing bare name":         "`router.go` and `main.go`.\n",
+	}
+	for _, name := range sortedKeys(good) {
+		if err := checkRepoPaths(good[name], "docs", fsys); err != nil {
+			t.Errorf("%s: good fixture rejected: %v", name, err)
+		}
+	}
+	bad := map[string]string{
+		"stale compose file":     "Run `docker-compose.test.yml`.\n",
+		"missing internal file":  "See `internal/nope/x.go`.\n",
+		"missing with citation":  "See `internal/nope/x.go:12`.\n",
+		"missing with range":     "See `internal/nope/x.go:12-40`.\n",
+		"missing glob dir":       "See `web/nope/**`.\n",
+		"missing relative link":  "See [x](missing.md).\n",
+		"missing link with frag": "See [x](missing.md#top).\n",
+		"link above docs":        "See [x](../nope/y.md).\n",
+		"in a heading":           "## The `internal/nope/x.go` file\n",
+		"in emphasis":            "**`db/migrations/000099.sql`**\n",
+		"in a list item":         "- `cmd/nope/main.go`\n",
+		"missing Dockerfile.dev": "`Dockerfile.dev`\n",
+		"missing root yaml":      "`docker-compose.test.yml`\n",
+		"dot slash path":         "`./internal/nope.go`\n",
+	}
+	for _, name := range sortedKeys(bad) {
+		if err := checkRepoPaths(bad[name], "docs", fsys); err == nil {
+			t.Errorf("%s: check passed, want failure", name)
+		}
+	}
+	// A link in CLAUDE.md at the repo root resolves from the root.
+	if err := checkRepoPaths("[x](docs/05-infrastructure.md#operations)\n", ".", fsys); err != nil {
+		t.Errorf("root link: %v", err)
+	}
+	if err := checkRepoPaths("[x](05-infrastructure.md)\n", ".", fsys); err == nil {
+		t.Error("root link to a file only under docs/: check passed, want failure")
+	}
+
+	// The real docs, CLAUDE.md and README.md, docs/04 included.
+	root := os.DirFS("..")
+	docs := map[string]string{
+		"docs/01-system-overview.md": "docs", "docs/02-database.md": "docs", "docs/03-auth.md": "docs",
+		"docs/04-http-layer.md": "docs", "docs/05-infrastructure.md": "docs", "CLAUDE.md": ".", "README.md": ".",
+	}
+	for _, name := range sortedKeys(docs) {
+		if err := checkRepoPaths(readRepo(t, name), docs[name], root); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	// docs/05 as it was: a stale compose file named in a code span.
+	stale := readRepo(t, "docs/05-infrastructure.md") + "\nUse `docker-compose.test.yml`.\n"
+	if err := checkRepoPaths(stale, "docs", root); err == nil {
+		t.Error("real docs/05 with the stale compose file: check passed, want failure")
+	}
+}
+
+func TestBuildAndImages(t *testing.T) {
+	t.Parallel()
+
+	makefile := readRepo(t, "Makefile")
+	dockerfile := readRepo(t, "Dockerfile")
+	infra := readRepo(t, "docs/05-infrastructure.md")
+	claude := readRepo(t, "CLAUDE.md")
+	if err := checkBuildAndImages(infra, claude, makefile, dockerfile); err != nil {
+		t.Fatalf("real files: %v", err)
+	}
+
+	// Each stale text the docs once held, put back.
+	reverts := map[string]struct{ old, repl string }{
+		"binary bin/app in the build fence":  {"-o /build/bin/app ./cmd/app`", "-o /app/bin/app ./cmd/app`"},
+		"build recipe without ldflags":       {"`go build -ldflags=\"-s -w\" -o ./bin/light-party ./cmd/app`", "`go build -o ./bin/app ./cmd/app`"},
+		"dev image app:dev":                  {"`docker build -t light-party:dev .`", "`docker build -t app:dev .`"},
+		"prod image app:prod":                {"`docker build -t light-party:prod --build-arg APP_ENV=production .`", "`docker build -t app:prod --build-arg APP_ENV=production .`"},
+		"docker run of app:prod":             {"docker run --env-file .env light-party:prod", "docker run --env-file .env app:prod"},
+		"docker-run row names another image": {"Run `light-party:dev` detached", "Run `app:dev` detached"},
+	}
+	for _, name := range sortedKeys(reverts) {
+		r := reverts[name]
+		if err := checkBuildAndImages(revert(t, infra, r.old, r.repl), claude, makefile, dockerfile); err == nil {
+			t.Errorf("docs/05 with %s: check passed, want failure", name)
+		}
+	}
+	if err := checkBuildAndImages(infra, revert(t, claude, "Compile to ./bin/light-party", "Compile to ./bin/app"), makefile, dockerfile); err == nil {
+		t.Error("CLAUDE.md naming ./bin/app: check passed, want failure")
+	}
+	// Facts changing without the docs.
+	if err := checkBuildAndImages(infra, claude, strings.Replace(makefile, "APP_NAME         := light-party", "APP_NAME         := lp", 1), dockerfile); err == nil {
+		t.Error("Makefile APP_NAME changed: check passed, want failure")
+	}
+	if err := checkBuildAndImages(infra, claude, revert(t, makefile, "-o $(BIN_DIR)/$(APP_NAME) ./cmd/app", "-o $(BIN_DIR)/lp ./cmd/app"), dockerfile); err == nil {
+		t.Error("Makefile build output changed: check passed, want failure")
+	}
+	if err := checkBuildAndImages(infra, claude, revert(t, makefile, "docker build -t $(APP_NAME):dev .", "docker build -t $(APP_NAME):dev --pull ."), dockerfile); err == nil {
+		t.Error("Makefile docker-build recipe changed: check passed, want failure")
+	}
+	if err := checkBuildAndImages(infra, claude, makefile, revert(t, dockerfile, "-o /build/bin/app", "-o /build/bin/server")); err == nil {
+		t.Error("Dockerfile -o changed: check passed, want failure")
+	}
+	// Only in a comment or only in prose does not count.
+	commented := revert(t, infra, "| `make build` | `go build -ldflags=\"-s -w\" -o ./bin/light-party ./cmd/app` |", "<!-- `go build -ldflags=\"-s -w\" -o ./bin/light-party ./cmd/app` -->")
+	if err := checkBuildAndImages(commented, claude, makefile, dockerfile); err == nil {
+		t.Error("build recipe only in a comment: check passed, want failure")
+	}
+	if err := checkBuildAndImages(infra, "# C\n\n```\nmake build\n```\n", makefile, dockerfile); err == nil {
+		t.Error("CLAUDE.md make build without the binary: check passed, want failure")
+	}
+}
+
+func TestEntrypoint(t *testing.T) {
+	t.Parallel()
+
+	dockerfile := readRepo(t, "Dockerfile")
+	infra := readRepo(t, "docs/05-infrastructure.md")
+	if err := checkEntrypoint(infra, dockerfile); err != nil {
+		t.Fatalf("real files: %v", err)
+	}
+	const df = "FROM x\n# ENTRYPOINT [\"./old\"]\nRUN go build \\\n  -o /b/app \\\n  ./cmd/app\nENTRYPOINT [\"./app\"]\n"
+	doc := func(body string) string { return "# I\n\n### Multi-Stage Build\n\n" + body }
+	good := doc("```\n    - ENTRYPOINT [\"./app\"]   (WORKDIR /app)\n```\n")
+	if err := checkEntrypoint(good, df); err != nil {
+		t.Fatalf("good fixture rejected: %v", err)
+	}
+	bad := map[string]string{
+		"changed entrypoint in doc": doc("```\n    - ENTRYPOINT [\"/app/bin/app\"]\n```\n"),
+		"entrypoint without argv":   doc("```\n    - ENTRYPOINT ./app\n```\n"),
+		"only the exec name":        doc("```\n    - entrypoint ./app\n```\n"),
+		"only in a comment":         doc("<!--\n```\nENTRYPOINT [\"./app\"]\n```\n-->\n"),
+		"only in prose":             doc("ENTRYPOINT [\"./app\"]\n"),
+		"in another section":        "# I\n\n### Other\n\n```\nENTRYPOINT [\"./app\"]\n```\n\n### Multi-Stage Build\n\nText.\n",
+		"suffix of another word":    doc("```\nXENTRYPOINT [\"./app\"]\n```\n"),
+		"duplicate section":         good + "\n### Multi-Stage Build\n\nText.\n",
+	}
+	for _, name := range sortedKeys(bad) {
+		if err := checkEntrypoint(bad[name], df); err == nil {
+			t.Errorf("%s: check passed, want failure", name)
+		}
+	}
+	if err := checkEntrypoint(good, strings.Replace(df, `ENTRYPOINT ["./app"]`, `ENTRYPOINT ["./server"]`, 1)); err == nil {
+		t.Error("Dockerfile entrypoint changed: check passed, want failure")
+	}
+	if err := checkEntrypoint(good, "FROM x\n"); err == nil {
+		t.Error("Dockerfile without ENTRYPOINT: check passed, want failure")
+	}
+	if err := checkEntrypoint(revert(t, infra, `ENTRYPOINT ["./app"]`, `ENTRYPOINT /app/bin/app`), dockerfile); err == nil {
+		t.Error("real docs/05 with the old entrypoint: check passed, want failure")
+	}
+}
+
+func TestNoPhantomTestInfra(t *testing.T) {
+	t.Parallel()
+
+	const without = "module m\n\ngo 1.27\n\nrequire (\n\tgithub.com/google/uuid v1.6.0\n)\n"
+	const with = without + "\nrequire github.com/testcontainers/testcontainers-go v0.30.0\n"
+	good := map[string]string{
+		"no mention":              "Tests use `TEST_DATABASE_URL`.\n",
+		"mention only in comment": "<!-- uses testcontainers-go -->\n",
+	}
+	for _, name := range sortedKeys(good) {
+		if err := checkNoPhantomTestInfra(good[name], without); err != nil {
+			t.Errorf("%s: good fixture rejected: %v", name, err)
+		}
+	}
+	if err := checkNoPhantomTestInfra("Uses `testcontainers-go`.\n", with); err != nil {
+		t.Errorf("a required module may be named: %v", err)
+	}
+	bad := map[string]string{
+		"prose":       "Tests use testcontainers-go.\n",
+		"code span":   "Tests use `github.com/testcontainers/testcontainers-go`.\n",
+		"heading":     "## Testcontainers\n",
+		"fence":       "```\nmake test-integration # uses testcontainers\n```\n",
+		"list item":   "- testcontainers-go/modules/postgres\n",
+		"capitalised": "Testcontainers starts Postgres.\n",
+	}
+	for _, name := range sortedKeys(bad) {
+		if err := checkNoPhantomTestInfra(bad[name], without); err == nil {
+			t.Errorf("%s: check passed, want failure", name)
+		}
+	}
+
+	gomod := readRepo(t, "go.mod")
+	for _, f := range []string{"docs/05-infrastructure.md", "CLAUDE.md"} {
+		real := readRepo(t, f)
+		if err := checkNoPhantomTestInfra(real, gomod); err != nil {
+			t.Errorf("%s: %v", f, err)
+		}
+		if err := checkNoPhantomTestInfra(real+"\nIntegration tests use testcontainers-go.\n", gomod); err == nil {
+			t.Errorf("%s with testcontainers back: check passed, want failure", f)
+		}
 	}
 }
