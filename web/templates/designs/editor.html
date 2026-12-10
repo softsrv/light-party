@@ -1,0 +1,13 @@
+{{define "title"}}{{.Design.Name}}{{end}}
+{{define "width"}}max-w-3xl{{end}}
+{{define "content"}}
+<div class="card bg-base-100 shadow-xl">
+  <div class="card-body space-y-4">
+    <a href="/photos/{{.Design.PhotoID}}/designs" class="link link-primary self-start">Back to designs</a>
+    <h1 class="card-title break-words">{{.Design.Name}}</h1>
+    <figure class="rounded-box bg-base-200">
+      <img src="/photos/{{.Design.PhotoID}}" alt="House photo for {{.Design.Name}}" class="max-w-full" />
+    </figure>
+  </div>
+</div>
+{{end}}

@@ -116,6 +116,7 @@ func main() {
 		AuthSvc:           authSvc,
 		UserSvc:           userSvc,
 		PhotoSvc:          photoSvc,
+		DesignSvc:         app.NewDesignService(queries),
 		Renderer:          renderer,
 		JWTSecret:         cfg.JWTSecret,
 		Secure:            cfg.AppEnv == "production",

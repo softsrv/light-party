@@ -1,0 +1,183 @@
+//go:build integration
+
+package app_test
+
+import (
+	"html/template"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/softsrv/light-party/internal/app"
+	"github.com/softsrv/light-party/internal/auth"
+	"github.com/softsrv/light-party/internal/db"
+	internalhttp "github.com/softsrv/light-party/internal/http"
+	"github.com/softsrv/light-party/internal/http/handlers"
+	"github.com/softsrv/light-party/internal/storage"
+	"github.com/softsrv/light-party/web"
+)
+
+const designTestJWTSecret = "integration-test-signing-key"
+
+type designRouteEnv struct {
+	pool    *pgxpool.Pool
+	queries *db.Queries
+	blobs   *storage.LocalDisk
+}
+
+func newDesignRouteEnv(t *testing.T) designRouteEnv {
+	t.Helper()
+	pool := testDB(t)
+	blobs, err := storage.NewLocalDisk(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := blobs.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return designRouteEnv{pool, db.New(pool), blobs}
+}
+
+func (e designRouteEnv) router(t *testing.T) http.Handler {
+	t.Helper()
+	// Like main, parse the shared layout and partials; the renderer loads pages per request.
+	base, err := template.ParseFS(web.FS, "templates/base.html", "templates/partials/*.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return internalhttp.NewRouter(t.Context(), internalhttp.RouterConfig{
+		Queries: e.queries, Pool: e.pool,
+		PhotoSvc: app.NewPhotoService(e.queries, e.blobs, app.PhotoServiceConfig{MaxBytes: 5 << 20, MaxPerUser: 10}),
+		DesignSvc: app.NewDesignService(e.queries),
+		Renderer:  handlers.NewTemplateRenderer(base, web.FS, "templates"),
+		JWTSecret: designTestJWTSecret,
+	})
+}
+
+func (e designRouteEnv) user(t *testing.T, verified bool) (uuid.UUID, string) {
+	t.Helper()
+	id := seedUser(t, t.Context(), e.pool)
+	if verified {
+		if err := e.queries.SetEmailVerified(t.Context(), id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	user, err := e.queries.GetUserByID(t.Context(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := auth.IssueAccessToken(id, user.Email, designTestJWTSecret, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id, token.AccessToken
+}
+
+func (e designRouteEnv) photo(t *testing.T, owner uuid.UUID) db.Photo {
+	t.Helper()
+	photo := seedDesignPhoto(t, t.Context(), e.queries, owner)
+	if err := e.blobs.Put(t.Context(), photo.StorageKey, strings.NewReader("jpg")); err != nil {
+		t.Fatal(err)
+	}
+	return photo
+}
+
+func designRequest(router http.Handler, method, path, token, body string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	if token != "" {
+		r.AddCookie(&http.Cookie{Name: "access_token", Value: token})
+	}
+	if method == http.MethodPost {
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	}
+	if method == http.MethodDelete {
+		r.Header.Set("HX-Request", "true")
+	}
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, r)
+	return w
+}
+
+func requireDesignResponse(t *testing.T, w *httptest.ResponseRecorder, status int, contains ...string) string {
+	t.Helper()
+	body := w.Body.String()
+	if w.Code != status {
+		t.Fatalf("status %d, want %d; body: %s", w.Code, status, body)
+	}
+	for _, text := range contains {
+		if !strings.Contains(body, text) {
+			t.Fatalf("response missing %q; body: %s", text, body)
+		}
+	}
+	return body
+}
+
+var designKeyInput = regexp.MustCompile(`name="submission_key" value="([^"]+)"`)
+
+func designForm(t *testing.T, html, name string) string {
+	t.Helper()
+	match := designKeyInput.FindStringSubmatch(html)
+	if match == nil {
+		t.Fatal("create form missing submission key")
+	}
+	return url.Values{"name": {name}, "submission_key": {match[1]}}.Encode()
+}
+
+func designEditorLocation(t *testing.T, w *httptest.ResponseRecorder) string {
+	t.Helper()
+	requireDesignResponse(t, w, http.StatusSeeOther)
+	location := w.Header().Get("Location")
+	id, ok := strings.CutPrefix(location, "/designs/")
+	if !ok || uuid.Validate(id) != nil {
+		t.Fatalf("invalid editor location: %q", location)
+	}
+	return location
+}
+
+func TestIntegration_DesignFlow(t *testing.T) {
+	e := newDesignRouteEnv(t)
+	router := e.router(t)
+	owner, token := e.user(t, true)
+	photo := e.photo(t, owner)
+	otherPhoto := e.photo(t, owner)
+	otherDesign, err := app.NewDesignService(e.queries).Create(t.Context(), owner, otherPhoto.ID, uuid.New(), "Other photo only")
+	if err != nil {
+		t.Fatal(err)
+	}
+	photoPath := "/photos/" + photo.ID.String()
+	listPath := photoPath + "/designs"
+	requireDesignResponse(t, designRequest(router, http.MethodGet, "/dashboard", token, ""), http.StatusOK,
+		`href="`+listPath+`"`, "Manage designs")
+
+	getList := func(text ...string) string {
+		t.Helper()
+		body := requireDesignResponse(t, designRequest(router, http.MethodGet, listPath, token, ""), http.StatusOK, text...)
+		if strings.Contains(body, otherDesign.Name) || strings.Contains(body, "/designs/"+otherDesign.ID.String()) {
+			t.Fatal("list included a design on another photo")
+		}
+		return body
+	}
+	firstList := getList("Designs for this photo", "No designs yet.", `action="`+listPath+`" method="post"`, `name="name"`)
+	first := designEditorLocation(t, designRequest(router, http.MethodPost, listPath, token, designForm(t, firstList, "Front roof")))
+	requireDesignResponse(t, designRequest(router, http.MethodGet, first, token, ""), http.StatusOK,
+		"Front roof", `src="`+photoPath+`"`, `href="`+listPath+`"`, "Back to designs")
+	requireDesignResponse(t, designRequest(router, http.MethodGet, photoPath, token, ""), http.StatusOK, "jpg")
+	secondList := getList("Front roof", `href="`+first+`"`)
+	second := designEditorLocation(t, designRequest(router, http.MethodPost, listPath, token, designForm(t, secondList, "Porch trim")))
+	if second == first {
+		t.Fatal("fresh form reopened the first design instead of creating another")
+	}
+	getList("Front roof", "Porch trim", `href="`+first+`"`, `href="`+second+`"`)
+	for location, name := range map[string]string{first: "Front roof", second: "Porch trim"} {
+		requireDesignResponse(t, designRequest(router, http.MethodGet, location, token, ""), http.StatusOK, name, `src="`+photoPath+`"`)
+	}
+}
