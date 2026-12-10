@@ -1,15 +1,10 @@
 <!DOCTYPE html>
-<!-- To switch themes, change data-theme to any DaisyUI theme name.
-     Built-in themes: light, dark, cupcake, dracula, synthwave, retro,
-     cyberpunk, valentine, halloween, garden, forest, aqua, lofi, pastel,
-     fantasy, wireframe, black, luxury, cmyk, autumn, business, acid,
-     lemonade, night, coffee, winter, dim, nord, sunset, and more.
-     Full list: https://daisyui.com/docs/themes/ -->
 <html lang="en" data-theme="dracula">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>{{block "title" .}}Light Party{{end}}</title>
+  <script src="/static/js/theme.js"></script>
   <link rel="stylesheet" href="/static/css/dist/app.css" />
   <script src="/static/js/htmx.min.js"></script>
   <script src="/static/js/app.js" defer></script>
@@ -19,12 +14,18 @@
     <nav aria-label="Primary" class="navbar mx-auto max-w-7xl flex-wrap gap-x-4 gap-y-2 px-4">
       <a href="/" class="mr-auto text-xl font-bold">Light Party</a>
       {{if .User}}
-      <div class="order-last flex w-full gap-1 sm:order-none sm:w-auto">
+      <div class="flex gap-1">
         <a href="/dashboard" class="btn btn-ghost btn-sm">Dashboard</a>
         <a href="/catalog" class="btn btn-ghost btn-sm">Catalog</a>
       </div>
       {{end}}
       <div class="ml-auto flex flex-wrap items-center justify-end gap-2 sm:ml-0">
+        <label for="site-theme" class="text-sm font-medium">Theme</label>
+        <select id="site-theme" class="select select-sm w-auto">
+          <option value="light">Light</option>
+          <option value="dark">Dark</option>
+          <option value="dracula" selected>Dracula</option>
+        </select>
         {{if .User}}
         <details class="dropdown dropdown-end">
           <summary class="btn btn-ghost btn-sm">Account</summary>
@@ -42,6 +43,7 @@
         {{end}}
       </div>
     </nav>
+    <p id="site-theme-status" role="status" class="mx-auto max-w-7xl px-4 text-right text-sm empty:sr-only"></p>
   </header>
 
   <main class="container mx-auto w-full flex-1 px-4 py-8 {{block "width" .}}max-w-md{{end}}">

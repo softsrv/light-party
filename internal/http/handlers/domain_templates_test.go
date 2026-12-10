@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"html/template"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/softsrv/light-party/internal/app"
 	"github.com/softsrv/light-party/internal/http/handlers"
+	"github.com/softsrv/light-party/internal/http/middleware"
 	"github.com/softsrv/light-party/web"
 )
 
@@ -126,6 +128,70 @@ func TestSharedFeedbackAlerts(t *testing.T) {
 		t.Run(tc.partial, func(t *testing.T) {
 			output := strings.TrimSpace(renderPartial(t, renderer, "partials/"+tc.partial+".html", map[string]any{tc.field: tc.message}))
 			assertContains(t, output, `<div role="alert" class="alert `+tc.style+` alert-soft">`, `<span>`+tc.message+`</span>`, `<svg aria-hidden="true"`)
+		})
+	}
+}
+
+func TestSharedThemeMarkup(t *testing.T) {
+	css, err := fs.ReadFile(web.FS, "static/css/app.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	declaration := regexp.MustCompile(`(?m)^\s*themes:\s*([^;]+);`).FindSubmatch(css)
+	if declaration == nil {
+		t.Fatal("no daisyUI themes declared")
+	}
+	var compiled []string
+	for _, entry := range strings.Split(string(declaration[1]), ",") {
+		fields := strings.Fields(entry)
+		if len(fields) == 0 {
+			t.Fatal("empty daisyUI theme declaration")
+		}
+		compiled = append(compiled, fields[0])
+	}
+	if !slices.Equal(compiled, []string{"light", "dark", "dracula"}) {
+		t.Fatalf("compiled themes = %v, want light, dark, dracula", compiled)
+	}
+
+	renderer := productionRenderer(t)
+	for _, tc := range []struct {
+		name, page string
+		data       map[string]any
+	}{
+		{"signed out", "auth/login.html", map[string]any{}},
+		{"signed in", "dashboard.html", map[string]any{"User": app.User{Email: "member@example.com"}, "MaxMB": int64(10)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			response := httptest.NewRecorder()
+			middleware.SecurityHeaders(true, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				renderer.Page(w, http.StatusOK, tc.page, tc.data)
+			})).ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/", nil))
+			if !slices.Contains(strings.Split(response.Header().Get("Content-Security-Policy"), "; "), "script-src 'self'") {
+				t.Error("the theme initializer must work under the existing same-origin-only script policy")
+			}
+			output := response.Body.String()
+			assertContains(t, output, `<html lang="en" data-theme="dracula">`)
+			header := shellElement(t, output, "header")
+			nav := shellElement(t, header, "nav")
+			assertContains(t, shellElement(t, nav, "label"), `for="site-theme"`, `>Theme</label>`)
+			selectHTML := shellElement(t, nav, "select")
+			assertContains(t, selectHTML, `id="site-theme"`)
+			assertContains(t, shellElement(t, header, "p"), `id="site-theme-status"`, `role="status"`)
+			options := regexp.MustCompile(`<option\b[^>]*>[^<]*</option>`).FindAllString(selectHTML, -1)
+			want := []string{`<option value="light">Light</option>`, `<option value="dark">Dark</option>`, `<option value="dracula" selected>Dracula</option>`}
+			if !slices.Equal(options, want) {
+				t.Errorf("theme options = %v, want %v", options, want)
+			}
+			head := shellElement(t, output, "head")
+			init := strings.Index(head, `<script src="/static/js/theme.js"></script>`)
+			stylesheet := strings.Index(head, `<link rel="stylesheet"`)
+			if init < 0 || stylesheet < init || strings.Index(output, head)+init >= strings.Index(output, "<body") {
+				t.Errorf("expected a blocking same-origin theme script before CSS and body: %s", head)
+			}
+			if strings.Count(output, `<script src="/static/js/theme.js"`) != 1 {
+				t.Error("expected exactly one theme script include")
+			}
+			assertContains(t, head, `<script src="/static/js/app.js" defer></script>`)
 		})
 	}
 }
