@@ -442,10 +442,49 @@ func lineOf(src []byte, off int) int {
 	return 1 + strings.Count(string(src[:min(off, len(src))]), "\n")
 }
 
+// htmlBlockText returns the source of an HTML block, the offset it starts
+// at (-1 when it holds no line) and what is left once its HTML comments are
+// stripped, trimmed. A comment that opens a line makes CommonMark read the
+// whole line as an HTML block, so text after the comment lands here.
+func htmlBlockText(t *ast.HTMLBlock, src []byte) (raw string, start int, rest string) {
+	var b strings.Builder
+	start = -1
+	lines := t.Lines()
+	for i := 0; i < lines.Len(); i++ {
+		seg := lines.At(i)
+		if start < 0 {
+			start = seg.Start
+		}
+		b.Write(seg.Value(src))
+	}
+	if t.HasClosure() {
+		if start < 0 {
+			start = t.ClosureLine.Start
+		}
+		closure := t.ClosureLine
+		b.Write(closure.Value(src))
+	}
+	raw = b.String()
+	return raw, start, strings.TrimSpace(htmlCommentRe.ReplaceAllString(raw, ""))
+}
+
+// commentRemainder returns, parsed as Markdown, the text a reader sees
+// after an HTML block's comments are stripped, or false when nothing is
+// left or the block holds no comment (then it is raw HTML).
+func commentRemainder(t *ast.HTMLBlock, src []byte) (parsed, bool) {
+	raw, start, rest := htmlBlockText(t, src)
+	if start < 0 || rest == "" || rest == strings.TrimSpace(raw) {
+		return parsed{}, false
+	}
+	return parse(rest), true
+}
+
 // checkNoRawHTML fails every HTML block and inline raw HTML under top,
 // headings and table cells included, that is not only HTML comments. A
 // reader sees rendered HTML that the collector cannot read, so the doc may
-// hold comments only.
+// hold comments only. Text left after an HTML block's comments is Markdown
+// the collector reads, as every other visible text; it fails here only if
+// it holds raw HTML itself.
 func checkNoRawHTML(top []ast.Node, src []byte, bad func(string, ...any)) {
 	report := func(start int, raw string) {
 		bad("doc line %d holds raw HTML %q; docs/05 may hold HTML comments only, write the text as Markdown", lineOf(src, start), strings.TrimSpace(raw))
@@ -457,28 +496,17 @@ func checkNoRawHTML(top []ast.Node, src []byte, bad func(string, ...any)) {
 			}
 			switch t := n.(type) {
 			case *ast.HTMLBlock:
-				var b strings.Builder
-				start := -1
-				lines := t.Lines()
-				for i := 0; i < lines.Len(); i++ {
-					seg := lines.At(i)
-					if start < 0 {
-						start = seg.Start
-					}
-					b.Write(seg.Value(src))
-				}
-				if t.HasClosure() {
-					if start < 0 {
-						start = t.ClosureLine.Start
-					}
-					closure := t.ClosureLine
-					b.Write(closure.Value(src))
-				}
-				if start < 0 {
+				raw, start, rest := htmlBlockText(t, src)
+				if start < 0 || rest == "" {
 					return ast.WalkContinue, nil
 				}
-				if rest := htmlCommentRe.ReplaceAllString(b.String(), ""); strings.TrimSpace(rest) != "" {
-					report(start, b.String())
+				htmlLeft := true
+				if sub, ok := commentRemainder(t, src); ok {
+					htmlLeft = false
+					checkNoRawHTML(blocks(sub), sub.src, func(string, ...any) { htmlLeft = true })
+				}
+				if htmlLeft {
+					report(start, raw)
 				}
 			case *ast.RawHTML:
 				segs := t.Segments
@@ -501,9 +529,9 @@ func checkNoRawHTML(top []ast.Node, src []byte, bad func(string, ...any)) {
 }
 
 // collector gathers the entries a reader sees in a document. Headings
-// contribute nothing; HTML blocks and raw HTML contribute nothing either,
-// and checkNoRawHTML fails any that is not only comments, so only comments
-// reach the collector.
+// contribute nothing; raw HTML contributes nothing, and checkNoRawHTML fails
+// any that is not only comments. Text after an HTML block's comments is
+// parsed as Markdown and collected.
 type collector struct {
 	src []byte
 	out []entry
@@ -538,7 +566,13 @@ func (c *collector) inline(n ast.Node, e *entry, b *strings.Builder) {
 
 func (c *collector) node(n ast.Node) {
 	switch t := n.(type) {
-	case *ast.Heading, *ast.HTMLBlock:
+	case *ast.Heading:
+	case *ast.HTMLBlock:
+		// Text a reader sees after a leading comment is read as Markdown,
+		// like every other visible text.
+		if sub, ok := commentRemainder(t, c.src); ok {
+			c.out = append(c.out, visibleEntries(blocks(sub), sub.src)...)
+		}
 	case *ast.Paragraph, *ast.TextBlock, *east.TableCell:
 		var e entry
 		var b strings.Builder
@@ -1351,6 +1385,7 @@ func TestInfraMatchesCode(t *testing.T) {
 		"comment between checklist items":        doc(app+"\n", app+"\n<!-- apply the SQL with psql -->\n"),
 		"comment after a bullet on its line":     doc("- Container runs as UID 4242\n", "- Container runs as UID 4242 <!-- apply the SQL with psql -->\n"),
 		"comment mid-paragraph":                  doc("The container runs as UID 4242.", "The container runs <!-- as UID 1000 --> as UID 4242."),
+		"comment opens a correct paragraph":      doc("The container runs as UID 4242.", "<!-- UID 1000 --> The container runs as UID 4242."),
 		"checklist names a longer word": approving(infraInput{swap(goodInfraDoc, app, app+"\n- No cleanup or clean-all step exists"),
 			goodDockerfile, swap(goodMakefile, "\trm -rf $(BIN_DIR)\n", "\t$(DEV_EXEC) rm -rf $(BIN_DIR)\n"), nil}, "No cleanup or clean-all step exists"),
 	}
@@ -1498,6 +1533,16 @@ func TestInfraMatchesCode(t *testing.T) {
 			"Container runs as UID 4242 ; apply the SQL files with psql"),
 		"comment then html on one line": doc("- Container runs as UID 4242\n", "- Container runs as UID 4242\n\n<!-- x --> <p>apply the SQL with psql</p>\n"),
 		"comment then text on one line": doc("## Makefile\n", "<!-- x --> The container runs as UID 1000.\n\n## Makefile\n"),
+		// Text after a leading comment is read as visible Markdown, so
+		// each kind of stale value there fails on its own fact rule.
+		"comment opens a stale UID paragraph":   doc("The container runs as UID 4242.", "<!-- UID 1000 --> The container runs as UID 1000."),
+		"comment then a stale image":            doc("The container runs", "<!-- x --> Image demo:dev. The container runs"),
+		"comment then a stale base image":       doc("The container runs", "<!-- x --> Built on golang:1.20-alpine.\n\nThe container runs"),
+		"comment then a stale ENTRYPOINT span":  doc("The container runs", "<!-- x --> The ^ENTRYPOINT [\"./app\"]^ runs.\n\nThe container runs"),
+		"comment then a stale build -o":         doc("The container runs", "<!-- x --> go build -o bin/app ./cmd/app\n\nThe container runs"),
+		"comment then a stale make target":      doc("The container runs", "<!-- x --> Run ^make deploy^.\n\nThe container runs"),
+		"comment then inline html":              doc("The container runs", "<!-- x --> The container <b>runs</b> as UID 4242.\n\nThe container runs"),
+		"comment then text after the checklist": doc("- Container runs as UID 4242\n", "- Container runs as UID 4242\n\n<!-- x --> Then apply the SQL files with psql.\n"),
 		"html details block":            doc("## Makefile\n", "<details>\n\nUID 1000\n\n</details>\n\n## Makefile\n"),
 		"html break in a table cell":    doc("| ^make clean^ | ^rm -rf ./out^ |", "| ^make clean^ | ^rm -rf ./out^<br>removes the output |"),
 		"html in a heading":             doc("# I\n", "# <b>x</b>\n"),
@@ -1557,7 +1602,15 @@ func TestInfraMatchesCode(t *testing.T) {
 			{bad["html paragraph after the checklist"], []string{"raw HTML", "doc line", "<p>Before switching traffic"}, []string{"approvedChecklist"}},
 			{bad["html span in an approved checklist item"], []string{"raw HTML", "doc line", "<span>"}, []string{"approvedChecklist"}},
 			{bad["comment then html on one line"], []string{"raw HTML", "doc line", "<p>apply the SQL with psql</p>"}, []string{"approvedChecklist"}},
-			{bad["comment then text on one line"], []string{"raw HTML", "doc line", "The container runs as UID 1000."}, []string{"approvedChecklist"}},
+			{bad["comment then text on one line"], []string{"doc says UID", "1000", "4242"}, []string{"raw HTML", "approvedChecklist"}},
+			{bad["comment opens a stale UID paragraph"], []string{"doc says UID", "1000", "4242"}, []string{"raw HTML", "approvedChecklist"}},
+			{bad["comment then a stale image"], []string{"doc says image demo:dev"}, []string{"raw HTML"}},
+			{bad["comment then a stale base image"], []string{"doc says base image golang:1.20-alpine"}, []string{"raw HTML"}},
+			{bad["comment then a stale ENTRYPOINT span"], []string{"doc says ENTRYPOINT"}, []string{"raw HTML"}},
+			{bad["comment then a stale build -o"], []string{"doc says go build -o bin/app"}, []string{"raw HTML"}},
+			{bad["comment then a stale make target"], []string{"doc says make deploy"}, []string{"raw HTML"}},
+			{bad["comment then inline html"], []string{"raw HTML", "doc line", "<!-- x -->"}, []string{"approvedChecklist"}},
+			{bad["comment then text after the checklist"], []string{"Then apply the SQL files with psql.", "outside its list"}, []string{"raw HTML"}},
 		}
 		for _, c := range cases {
 			err := c.in.check()
