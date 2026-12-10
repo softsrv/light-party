@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -244,6 +245,240 @@ func renderEditorWith(t *testing.T, d app.EditorDesign, tag string) string {
 	return w.Body.String()
 }
 
+// editorElement records the explicit tag nesting in our rendered templates.
+// This is a markup check, not a browser's HTML parser or layout engine.
+type editorElement struct {
+	name     string
+	attrs    map[string]string
+	parent   *editorElement
+	children []*editorElement
+	text     string
+}
+
+var (
+	editorTags  = regexp.MustCompile(`(?s)<!--.*?-->|<(/?)([a-zA-Z][\w-]*)((?:[^>"']|"[^"]*"|'[^']*')*)>`)
+	editorAttrs = regexp.MustCompile(`\s+([\w:-]+)(?:="([^"]*)"|='([^']*)'|=([^\s>]+))?`)
+)
+
+func editorMarkup(t *testing.T, body string) *editorElement {
+	t.Helper()
+	root := &editorElement{}
+	parent := root
+	last := 0
+	for _, loc := range editorTags.FindAllStringSubmatchIndex(body, -1) {
+		parent.text += body[last:loc[0]]
+		last = loc[1]
+		if loc[2] < 0 { // comment
+			continue
+		}
+		name := body[loc[4]:loc[5]]
+		if loc[2] != loc[3] {
+			if parent.name != name {
+				t.Fatalf("unexpected closing %s inside %s", name, parent.name)
+			}
+			parent = parent.parent
+			continue
+		}
+		raw := body[loc[6]:loc[7]]
+		e := &editorElement{name: name, attrs: map[string]string{}, parent: parent}
+		for _, a := range editorAttrs.FindAllStringSubmatch(raw, -1) {
+			e.attrs[a[1]] = html.UnescapeString(a[2] + a[3] + a[4])
+		}
+		parent.children = append(parent.children, e)
+		switch name {
+		case "meta", "link", "img", "input", "br", "hr", "source", "wbr":
+			continue
+		}
+		if !strings.HasSuffix(raw, "/") {
+			parent = e
+		}
+	}
+	if parent != root {
+		t.Fatalf("unclosed %s", parent.name)
+	}
+	return root
+}
+
+func (e *editorElement) find(name, attr, value string) *editorElement {
+	got, present := e.attrs[attr]
+	if (name == "" || e.name == name) && (attr == "" || present && (value == "" || got == value)) {
+		return e
+	}
+	for _, child := range e.children {
+		if found := child.find(name, attr, value); found != nil {
+			return found
+		}
+	}
+	return nil
+}
+
+func (e *editorElement) require(t *testing.T, name, attr, value string) *editorElement {
+	t.Helper()
+	found := e.find(name, attr, value)
+	if found == nil {
+		t.Fatalf("no %q with %s=%q in %s", name, attr, value, e.name)
+	}
+	return found
+}
+
+func (e *editorElement) checkClasses(t *testing.T, classes ...string) {
+	t.Helper()
+	for _, class := range classes {
+		if !slices.Contains(strings.Fields(e.attrs["class"]), class) {
+			t.Errorf("%s class=%q lacks %q", e.name, e.attrs["class"], class)
+		}
+	}
+}
+
+func TestDesignEditorWorkspace(t *testing.T) {
+	page := editorMarkup(t, renderProductionEditor(t, nil))
+	main := page.require(t, "main", "", "")
+	main.checkClasses(t, "max-w-7xl")
+	workspace := main.require(t, "div", "id", "design-editor")
+	workspace.checkClasses(t, "grid", "grid-cols-1", "lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]")
+	if len(workspace.children) != 2 {
+		t.Fatalf("workspace has %d regions, want photo and controls", len(workspace.children))
+	}
+	photo, controls := workspace.children[0], workspace.children[1]
+	if photo.name != "figure" || photo.find("div", "data-photo", "") == nil ||
+		controls.attrs["role"] != "region" || controls.attrs["aria-label"] != "Design controls" {
+		t.Fatal("workspace must present the photo first, then the controls region")
+	}
+	for id, title := range map[string]string{
+		"reference-heading": "Reference measurement", "estimates-heading": "Run estimates",
+		"shopping-heading": "Shopping list", "lights-heading": "Lights",
+	} {
+		panel := controls.require(t, "section", "aria-labelledby", id)
+		if heading := panel.require(t, "h2", "id", id); strings.TrimSpace(heading.text) != title {
+			t.Errorf("%s heading = %q, want %q", id, heading.text, title)
+		}
+	}
+	controls.require(t, "ul", "id", "light-picker")
+	ref := controls.require(t, "section", "aria-labelledby", "reference-heading")
+	for _, field := range []struct{ id, title, control string }{
+		{"reference-length", "Length", "input"}, {"reference-unit", "Unit", "select"},
+	} {
+		label := ref.require(t, "label", "for", field.id)
+		input := ref.require(t, field.control, "id", field.id)
+		label.checkClasses(t, "label")
+		input.checkClasses(t, field.control)
+		if strings.TrimSpace(label.text) != field.title || label.parent != input.parent {
+			t.Errorf("%s must have a visible %q label beside it", field.id, field.title)
+		}
+		input.parent.checkClasses(t, "fieldset")
+	}
+	save := controls.require(t, "button", "data-save", "")
+	save.checkClasses(t, "btn", "btn-primary")
+	if strings.TrimSpace(save.text) != "Save" {
+		t.Errorf("save button text = %q", save.text)
+	}
+
+	t.Run("script interface", func(t *testing.T) {
+		saveURL := workspace.attrs["data-save-url"]
+		if _, err := uuid.Parse(strings.TrimPrefix(saveURL, "/designs/")); !strings.HasPrefix(saveURL, "/designs/") || err != nil {
+			t.Fatalf("invalid save URL %q", saveURL)
+		}
+		for attr, want := range map[string]string{
+			"data-preview-url": saveURL + "/preview", "data-shopping-url": saveURL + "/shopping-list",
+			"data-layout": "[]", "data-reference": "null", "data-estimates": "[]",
+		} {
+			if got := workspace.attrs[attr]; got != want {
+				t.Errorf("%s = %q, want %q", attr, got, want)
+			}
+		}
+		if limit, err := strconv.Atoi(workspace.attrs["data-max-placements"]); err != nil || limit < 1 {
+			t.Error("workspace must supply a positive placement limit")
+		}
+		if geometry := workspace.attrs["data-mark-geometry"]; !strings.HasPrefix(geometry, "{") || !json.Valid([]byte(geometry)) {
+			t.Errorf("invalid mark geometry %q", geometry)
+		}
+		for hook, tag := range map[string]string{
+			"data-draw-reference": "button", "data-clear-reference": "button", "data-reference-length": "input",
+			"data-reference-unit": "select", "data-reference-status": "p", "data-estimates-status": "p",
+			"data-run-estimates": "ol", "data-save-status": "p", "data-shopping-list": "section",
+		} {
+			controls.require(t, tag, hook, "")
+		}
+		draw := ref.require(t, "button", "data-draw-reference", "")
+		clear := ref.require(t, "button", "data-clear-reference", "")
+		length := ref.require(t, "input", "data-reference-length", "")
+		unit := ref.require(t, "select", "data-reference-unit", "")
+		_, disabled := clear.attrs["disabled"]
+		if draw.attrs["aria-pressed"] != "false" || !disabled || length.attrs["type"] != "number" ||
+			length.attrs["step"] != "any" || length.attrs["value"] != "" || len(unit.children) != 2 ||
+			unit.children[0].attrs["value"] != "ft" || unit.children[1].attrs["value"] != "m" || unit.find("option", "selected", "") != nil {
+			t.Error("initial reference controls must allow drawing and entering an unset length in feet or metres")
+		}
+		picker := controls.require(t, "ul", "id", "light-picker")
+		if len(picker.children) != len(catalog.All()) {
+			t.Errorf("picker has %d entries for %d catalog lights", len(picker.children), len(catalog.All()))
+		}
+		for _, light := range catalog.All() {
+			item := picker.require(t, "button", "data-light-id", light.ID)
+			if _, ok := item.attrs["data-picker-item"]; !ok || item.attrs["data-hex"] != light.Hex ||
+				item.attrs["draggable"] != "true" || item.attrs["aria-pressed"] != "false" || item.attrs["type"] != "button" {
+				t.Errorf("picker item %s lost its script interface: %+v", light.ID, item.attrs)
+			}
+		}
+		marks := page.require(t, "script", "src", "/static/js/design-marks.js")
+		editor := page.require(t, "script", "src", "/static/js/design-editor.js")
+		_, marksDeferred := marks.attrs["defer"]
+		_, editorDeferred := editor.attrs["defer"]
+		if !marksDeferred || !editorDeferred || marks.parent != editor.parent ||
+			slices.Index(marks.parent.children, marks) >= slices.Index(editor.parent.children, editor) {
+			t.Error("marks script must be deferred and precede the deferred editor script")
+		}
+	})
+
+	t.Run("template scan tokens", func(t *testing.T) {
+		// Production Tailwind sees these embedded templates, not the editor scripts.
+		// Check the source so estimate and mark classes still count with an empty layout.
+		classAttr := regexp.MustCompile(`\b(?:class|data-class-ok|data-class-error)="([^"]*)"`)
+		for name, want := range map[string][]string{
+			"designs/editor.html": {
+				"list-decimal", "list-inside", "text-sm", "text-success", "text-error",
+				"text-primary", "cursor-move", "touch-none", "cursor-pointer", "fill-base-100", "select-none",
+			},
+			"partials/light-picker.html": {"rounded-field", "aria-pressed:border-primary", "aria-pressed:bg-primary/20"},
+		} {
+			source, err := web.FS.ReadFile("templates/" + name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tokens := make(map[string]bool)
+			for _, attr := range classAttr.FindAllStringSubmatch(string(source), -1) {
+				for _, token := range strings.Fields(attr[1]) {
+					tokens[token] = true
+				}
+			}
+			for _, token := range want {
+				if !tokens[token] {
+					t.Errorf("%s does not expose %q to the template scan", name, token)
+				}
+			}
+			if tokens["rounded-btn"] {
+				t.Errorf("%s uses retired rounded-btn", name)
+			}
+		}
+		status := controls.require(t, "p", "data-save-status", "")
+		if status.attrs["data-class-ok"] != "text-success" || status.attrs["data-class-error"] != "text-error" {
+			t.Error("Save status must map success and failure to their respective theme roles")
+		}
+		item := controls.require(t, "button", "data-picker-item", "")
+		item.checkClasses(t, "rounded-field", "aria-pressed:border-primary", "aria-pressed:bg-primary/20")
+	})
+
+	t.Run("empty picker", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		productionRenderer(t).Partial(w, http.StatusOK, "partials/light-picker.html", struct{ Lights []catalog.Light }{})
+		picker := editorMarkup(t, w.Body.String()).require(t, "ul", "id", "light-picker")
+		if w.Code != http.StatusOK || picker.find("button", "", "") != nil || len(picker.children) != 1 ||
+			strings.TrimSpace(picker.children[0].text) != "No lights in the catalog." {
+			t.Errorf("empty picker status=%d, body=%q", w.Code, w.Body)
+		}
+	})
+}
+
 // editShapes are the mark shapes the editor must keep editable, including end 2
 // on the right and top edges and in a corner, where the delete control extends
 // past the photo.
@@ -271,7 +506,7 @@ var (
 	deleteTag    = regexp.MustCompile(`<g[^>]* data-delete[^>]*>`)
 	translateRe  = regexp.MustCompile(`translate\((-?\d+)px, (-?\d+)px\)`)
 	inlineEvent  = regexp.MustCompile(`(?i)<[^>]*\s(?:on[a-z]+|hx-on[^=\s]*)\s*=`)
-	clipClassRe  = regexp.MustCompile(`overflow-(?:hidden|clip|auto|scroll)`)
+	clipClassRe  = regexp.MustCompile(`(?:^|:)!?overflow-(?:[xy]-)?(?:hidden|clip|auto|scroll)!?$`)
 	dataFraction = func(tag, name string) float64 {
 		m := regexp.MustCompile(` ` + name + `="([^"]*)"`).FindStringSubmatch(tag)
 		if m == nil {
@@ -337,6 +572,32 @@ func TestDesignEditorMarkMarkup(t *testing.T) {
 	}
 }
 
+func TestDesignEditorReferenceLine(t *testing.T) {
+	ref := &design.Reference{Segment: design.Segment{X1: 0.125, Y1: 0.25, X2: 0.625, Y2: 0.5}, Length: 25, Unit: design.Feet}
+	for _, tc := range []struct {
+		name string
+		ref  *design.Reference
+		want map[string]string
+	}{
+		{"unset", nil, map[string]string{"style": "display:none"}},
+		{"saved", ref, map[string]string{"x1": "12.5%", "y1": "25%", "x2": "62.5%", "y2": "50%", "style": ""}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			page := editorMarkup(t, renderEditorWith(t, app.EditorDesign{Reference: tc.ref}, ""))
+			overlay := page.require(t, "svg", "data-reference-overlay", "")
+			line := overlay.require(t, "line", "data-reference-line", "")
+			for attr, want := range tc.want {
+				if got := line.attrs[attr]; got != want {
+					t.Errorf("reference line %s = %q, want %q", attr, got, want)
+				}
+			}
+			if line.attrs["stroke-dasharray"] != "6 4" || overlay.attrs["aria-hidden"] != "true" {
+				t.Error("reference guide must remain dashed and decorative")
+			}
+		})
+	}
+}
+
 // An empty layout still draws the overlay the script draws into.
 func TestDesignEditorEmptyOverlay(t *testing.T) {
 	for _, layout := range [][]app.Placement{nil, {}} {
@@ -351,29 +612,39 @@ func TestDesignEditorEmptyOverlay(t *testing.T) {
 // the photo's figure must not clip it and no ancestor of the overlay may.
 func TestDesignEditorDoesNotClipOverlay(t *testing.T) {
 	body := renderProductionEditor(t, []app.Placement{editShapes[6].p})
-	svgAt := strings.Index(body, "data-overlay")
-	if svgAt < 0 {
-		t.Fatal("no overlay")
+	page := editorMarkup(t, body)
+	workspace := page.require(t, "div", "id", "design-editor")
+	card := workspace.parent
+	for card != nil && !slices.Contains(strings.Fields(card.attrs["class"]), "card") {
+		card = card.parent
 	}
-	editorAt := strings.Index(body, `id="design-editor"`)
-	if editorAt < 0 || editorAt > svgAt {
-		t.Fatal("overlay is not inside #design-editor")
+	if card == nil {
+		t.Fatal("no card enclosing #design-editor")
 	}
-	// Everything from the page's card to the overlay is its ancestors' markup.
-	cardAt := strings.Index(body, `class="card `)
-	if cardAt < 0 || cardAt > svgAt {
-		t.Fatal("overlay is not inside the card")
+	figure := workspace.require(t, "figure", "", "")
+	figure.checkClasses(t, "overflow-visible")
+	photo := figure.require(t, "div", "data-photo", "")
+	photo.checkClasses(t, "relative", "w-full")
+	img := photo.require(t, "img", "", "")
+	if img.parent != photo || img.attrs["class"] != "block h-auto w-full" || img.attrs["draggable"] != "false" {
+		t.Errorf("photo image must keep its sizing and not be draggable: %+v", img.attrs)
 	}
-	ancestors := body[cardAt:svgAt]
-	if clipClassRe.MatchString(ancestors) {
-		t.Errorf("an ancestor of the overlay clips: %s", clipClassRe.FindString(ancestors))
+	for _, hook := range []string{"data-overlay", "data-reference-overlay"} {
+		svg := photo.require(t, "svg", hook, "")
+		if svg.parent != photo || !strings.HasPrefix(svg.attrs["class"], "pointer-events-none absolute inset-0 h-full w-full") ||
+			(hook == "data-overlay" && svg.attrs["style"] != "overflow: visible") {
+			t.Errorf("%s must keep its positioning and overflow: %+v", hook, svg.attrs)
+		}
 	}
-	figure := regexp.MustCompile(`<figure[^>]*>`).FindString(ancestors)
-	if !strings.Contains(figure, "overflow-visible") {
-		t.Errorf("the photo's figure must carry overflow-visible, got %q", figure)
-	}
-	if !strings.Contains(body[svgAt:svgAt+120], "overflow: visible") {
-		t.Error("overlay svg must be overflow visible")
+	for ancestor := photo; ; ancestor = ancestor.parent {
+		for _, class := range strings.Fields(ancestor.attrs["class"]) {
+			if clipClassRe.MatchString(class) {
+				t.Errorf("%s on the overlay ancestor chain clips with %q", ancestor.name, class)
+			}
+		}
+		if ancestor == card {
+			break
+		}
 	}
 }
 
@@ -731,22 +1002,56 @@ func TestShoppingListRoute(t *testing.T) {
 			t.Fatalf("got %d, draft %+v", w.Code, got)
 		}
 		editor := renderEditorWith(t, app.EditorDesign{Layout: got.Layout, Shopping: shoppingFixture()}, "mytag-20")
-		if frag := strings.TrimSpace(w.Body.String()); !strings.Contains(editor, frag) || !strings.Contains(frag, "tag=mytag-20") || strings.Count(frag, "Find on Amazon") != 2 {
+		frag := strings.TrimSpace(w.Body.String())
+		if frag != shoppingSection(t, editor) || !strings.Contains(frag, "tag=mytag-20") || strings.Count(frag, "Find on Amazon") != 2 {
 			t.Errorf("fragment %q must appear verbatim in the editor page with its links", frag)
 		}
-	})
-	t.Run("empty draft", func(t *testing.T) {
-		w := postShoppingList(t, &shoppingStub{summary: app.ShoppingSummary{Calibrated: true, Lines: []app.ShoppingLine{}}}, "mytag-20", `{"placements":[]}`)
-		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), placeMsg) || strings.Contains(w.Body.String(), "amazon.com") {
-			t.Errorf("got %d %q", w.Code, w.Body)
+		page := editorMarkup(t, frag)
+		section := page.require(t, "section", "data-shopping-list", "")
+		if len(page.children) != 1 || section.parent != page || section.find("", "data-shopping-status", "") != nil {
+			t.Error("calibrated response must consist of the shopping section with rows instead of a status")
+		}
+		if heading := section.require(t, "h2", "id", "shopping-heading"); strings.TrimSpace(heading.text) != "Shopping list" || !strings.Contains(frag, captionText) {
+			t.Error("calibrated response must keep the heading and caption")
+		}
+		rows := section.require(t, "ul", "data-shopping-rows", "")
+		for _, row := range []struct{ id, text string }{
+			{"c9-warm-white-c9-25ft", "4 strands · 60 ft"},
+			{"mini-red-m5-50ft", "1 strand · 12.5 ft"},
+		} {
+			item := rows.require(t, "li", "data-light", row.id)
+			if _, ok := item.attrs["data-shopping-row"]; !ok || !strings.Contains(frag, `<li data-shopping-row data-light="`+row.id+`"`) {
+				t.Errorf("%s lost its shopping-row hook", row.id)
+			}
+			if !slices.ContainsFunc(item.children, func(e *editorElement) bool { return strings.TrimSpace(e.text) == row.text }) {
+				t.Errorf("%s must show %q", row.id, row.text)
+			}
 		}
 	})
-	t.Run("no scale", func(t *testing.T) {
-		w := postShoppingList(t, &shoppingStub{summary: app.ShoppingSummary{Placed: true}}, "", draft)
-		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), setRefMsg) || strings.Contains(w.Body.String(), "amazon.com") {
-			t.Errorf("got %d %q", w.Code, w.Body)
-		}
-	})
+	for _, tc := range []struct {
+		name, draft, message string
+		summary              app.ShoppingSummary
+	}{
+		{"empty draft", `{"placements":[]}`, placeMsg, app.ShoppingSummary{Calibrated: true}},
+		{"no scale", draft, setRefMsg, app.ShoppingSummary{Placed: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := postShoppingList(t, &shoppingStub{summary: tc.summary}, "", tc.draft)
+			frag := strings.TrimSpace(w.Body.String())
+			editor := renderEditorWith(t, app.EditorDesign{Shopping: tc.summary}, "")
+			if w.Code != http.StatusOK || frag != shoppingSection(t, editor) {
+				t.Fatalf("got %d %q; want the editor's shopping section", w.Code, frag)
+			}
+			page := editorMarkup(t, frag)
+			section := page.require(t, "section", "data-shopping-list", "")
+			status := section.require(t, "p", "data-shopping-status", "")
+			if len(page.children) != 1 || section.parent != page || strings.TrimSpace(status.text) != tc.message || status.attrs["role"] != "status" ||
+				!strings.Contains(frag, captionText) || section.find("a", "", "") != nil || section.find("li", "", "") != nil ||
+				section.find("", "data-shopping-rows", "") != nil {
+				t.Errorf("expected caption and status %q without products: %s", tc.message, frag)
+			}
+		})
+	}
 	t.Run("not found renders nothing", func(t *testing.T) {
 		w := postShoppingList(t, &shoppingStub{err: app.ErrDesignNotFound}, "mytag-20", draft)
 		if w.Code != http.StatusNotFound || strings.Contains(w.Body.String(), "shopping") || strings.Contains(w.Body.String(), "amazon") {

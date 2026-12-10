@@ -1,5 +1,5 @@
 {{define "partials/shopping-list.html"}}
-<section data-shopping-list class="space-y-2" aria-labelledby="shopping-heading">
+<section data-shopping-list class="space-y-2 rounded-box bg-base-200 p-4" aria-labelledby="shopping-heading">
   <h2 id="shopping-heading" class="font-semibold">Shopping list</h2>
   <p class="text-sm text-base-content/70">Shows the layout and reference on screen, including changes not yet saved.</p>
   {{if not .Placed}}
@@ -9,7 +9,7 @@
   {{else}}
   <ul data-shopping-rows class="space-y-2">
     {{range .Rows}}
-    <li data-shopping-row data-light="{{.LightID}}" class="flex flex-wrap items-center gap-x-3 gap-y-1">
+    <li data-shopping-row data-light="{{.LightID}}" class="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-box bg-base-100 p-3 text-sm wrap-anywhere">
       <span class="inline-block h-4 w-4 shrink-0 rounded-full border border-base-content/30" style="background-color: {{.Hex}}"></span>
       <span>{{.Name}}</span>
       <span>{{.Strands}} {{if eq .Strands 1}}strand{{else}}strands{{end}} · {{printf "%.6g" .Length}} {{.Unit}}</span>
