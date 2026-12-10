@@ -88,7 +88,11 @@ func TestSharedShell(t *testing.T) {
 			"User": app.User{Email: "member@example.com"}, "MaxMB": int64(10),
 		})
 		nav := assertSharedShell(t, output, "Dashboard", "max-w-3xl", "member@example.com")
-		assertContains(t, nav, `href="/dashboard"`, `>Dashboard</a>`, `href="/catalog"`, `>Catalog</a>`)
+		for _, link := range []struct{ path, label string }{{"/dashboard", "Dashboard"}, {"/catalog", "Catalog"}} {
+			if !regexp.MustCompile(`<a\s[^>]*\bhref="` + link.path + `"[^>]*>` + link.label + `</a>`).MatchString(nav) {
+				t.Errorf("missing %s navigation link to %s", link.label, link.path)
+			}
+		}
 		account := shellElement(t, nav, "details")
 		assertContains(t, account, `>Account</summary>`, `<a href="/profile">Profile</a>`)
 		logout := shellElement(t, account, "form")
@@ -108,6 +112,7 @@ func TestSharedShell(t *testing.T) {
 		output := renderPage(t, renderer, "fixture.html", map[string]any{})
 		nav := assertSharedShell(t, output, "Light Party", "max-w-md", "Fixture content")
 		assertContains(t, nav, `<a href="/login">Page action</a>`)
+		assertContains(t, shellElement(t, nav, "select"), `id="site-theme"`)
 	})
 }
 
@@ -134,6 +139,9 @@ func TestSharedFeedbackAlerts(t *testing.T) {
 }
 
 func TestSharedThemeMarkup(t *testing.T) {
+	if _, err := fs.Stat(web.FS, "static/js/theme.js"); err != nil {
+		t.Fatalf("theme initializer is not embedded: %v", err)
+	}
 	css, err := fs.ReadFile(web.FS, "static/css/app.css")
 	if err != nil {
 		t.Fatal(err)
@@ -203,7 +211,7 @@ func TestSharedThemePersistence(t *testing.T) {
 	} {
 		t.Run(tc.saved, func(t *testing.T) {
 			store := map[string]string{themeStorageKey: tc.saved}
-			page := loadThemeScript(t, store)
+			page := loadThemeScript(t, store, "")
 			assertThemeJS(t, page, "document.documentElement.dataset.theme", tc.saved)
 			runThemeJS(t, page, `ready()`)
 			assertThemeJS(t, page, "select.value", tc.saved)
@@ -213,7 +221,7 @@ func TestSharedThemePersistence(t *testing.T) {
 			if stored := store[themeStorageKey]; stored != tc.next {
 				t.Fatalf("stored preference = %q, want %q", stored, tc.next)
 			}
-			reload := loadThemeScript(t, store)
+			reload := loadThemeScript(t, store, "")
 			assertThemeJS(t, reload, "document.documentElement.dataset.theme", tc.next)
 			runThemeJS(t, reload, `ready()`)
 			assertThemeJS(t, reload, "select.value", tc.next)
@@ -228,17 +236,59 @@ func TestSharedThemePersistence(t *testing.T) {
 	}
 }
 
+func TestSharedThemeStorageFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name, saved, failure, initial, readStatus, writeStatus, stored string
+	}{
+		{name: "missing", initial: "dracula", stored: "light"},
+		{name: "empty", initial: "dracula", stored: "light"},
+		{name: "unrecognized", saved: "retired-theme", initial: "dracula", stored: "light"},
+		{name: "storage getter throws", saved: "dark", failure: "access", initial: "dracula", stored: "dark",
+			readStatus: "Could not read your saved theme.", writeStatus: "Could not save your theme preference. This change applies to this page only."},
+		{name: "read throws", saved: "dark", failure: "read", initial: "dracula", stored: "light",
+			readStatus: "Could not read your saved theme."},
+		{name: "write throws", saved: "dark", failure: "write", initial: "dark", stored: "dark",
+			writeStatus: "Could not save your theme preference. This change applies to this page only."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := map[string]string{}
+			if tc.name != "missing" {
+				store[themeStorageKey] = tc.saved
+			}
+			page := loadThemeScript(t, store, tc.failure)
+			assertThemeJS(t, page, "document.documentElement.dataset.theme", tc.initial)
+			runThemeJS(t, page, `ready()`)
+			assertThemeJS(t, page, "select.value", tc.initial)
+			assertThemeJS(t, page, "status.textContent", tc.readStatus)
+			if got, present := store[themeStorageKey]; got != tc.saved || present != (tc.name != "missing") {
+				t.Fatalf("initialization modified storage: present=%t, value=%q", present, got)
+			}
+
+			runThemeJS(t, page, `choose("light")`)
+			assertThemeJS(t, page, "document.documentElement.dataset.theme", "light")
+			assertThemeJS(t, page, "select.value", "light")
+			assertThemeJS(t, page, "status.textContent", tc.writeStatus)
+			if got := store[themeStorageKey]; got != tc.stored {
+				t.Errorf("stored preference = %q, want %q", got, tc.stored)
+			}
+		})
+	}
+}
+
 const themeStorageKey = "light-party-theme"
 
 // Model only the browser-owned boundaries. Each load starts with the HTML default
 // and has no controls until the fixture dispatches DOMContentLoaded.
-func loadThemeScript(t *testing.T, store map[string]string) *goja.Runtime {
+func loadThemeScript(t *testing.T, store map[string]string, failure string) *goja.Runtime {
 	t.Helper()
 	script, err := fs.ReadFile(web.FS, "static/js/theme.js")
 	if err != nil {
 		t.Fatal(err)
 	}
 	vm := goja.New()
+	if err := vm.Set("storageFailure", failure); err != nil {
+		t.Fatal(err)
+	}
 	if err := vm.Set("readPreference", func(key string) any {
 		if value, ok := store[key]; ok {
 			return value
@@ -266,7 +316,22 @@ func loadThemeScript(t *testing.T, store map[string]string) *goja.Runtime {
 				return { 'site-theme': select, 'site-theme-status': status }[id] || null;
 			}
 		};
-		const localStorage = { getItem: readPreference, setItem: writePreference };
+		const store = {
+			getItem(key) {
+				if (storageFailure === 'read') throw new Error('read unavailable');
+				return readPreference(key);
+			},
+			setItem(key, value) {
+				if (storageFailure === 'write') throw new Error('write unavailable');
+				writePreference(key, value);
+			}
+		};
+		Object.defineProperty(globalThis, 'localStorage', {
+			get() {
+				if (storageFailure === 'access') throw new Error('storage unavailable');
+				return store;
+			}
+		});
 		function ready() { isReady = true; onReady(); }
 		function choose(value) { select.value = value; onChange({ target: select }); }
 	`)

@@ -25,8 +25,12 @@
         return;
       }
       root.dataset.theme = theme;
-      localStorage.setItem(storageKey, theme);
-      status.textContent = '';
+      try {
+        localStorage.setItem(storageKey, theme);
+        status.textContent = '';
+      } catch {
+        status.textContent = 'Could not save your theme preference. This change applies to this page only.';
+      }
     });
   });
 })();
