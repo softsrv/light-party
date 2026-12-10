@@ -117,6 +117,19 @@ func TestSharedShellSignedOutNavigation(t *testing.T) {
 	}
 }
 
+func TestSharedFeedbackAlerts(t *testing.T) {
+	renderer := productionRenderer(t)
+	for _, tc := range []struct{ partial, field, style, message string }{
+		{"error", "Error", "alert-error", "Could not save changes."},
+		{"flash", "Message", "alert-success", "Your password has been changed."},
+	} {
+		t.Run(tc.partial, func(t *testing.T) {
+			output := strings.TrimSpace(renderPartial(t, renderer, "partials/"+tc.partial+".html", map[string]any{tc.field: tc.message}))
+			assertContains(t, output, `<div role="alert" class="alert `+tc.style+` alert-soft">`, `<span>`+tc.message+`</span>`, `<svg aria-hidden="true"`)
+		})
+	}
+}
+
 func assertSharedShell(t *testing.T, output, title, width, content string) string {
 	t.Helper()
 	body := shellElement(t, output, "body")
