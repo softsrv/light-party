@@ -7,6 +7,7 @@ bin/
 tmp/
 node_modules/
 web/static/css/dist/
+web/static/css/.daisyui.*
 coverage.out
 .air.toml
 data/
