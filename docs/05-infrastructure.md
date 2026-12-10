@@ -20,12 +20,13 @@ Stage 2: runtime
   Base:    gcr.io/distroless/static-debian13:nonroot (pinned by digest)
   Purpose: minimal attack surface — no shell, no package manager
   Steps:
+    - WORKDIR /app
     - Run as 65532:65532 (the distroless nonroot user)
     - Copy compiled binary from builder stage (`/build/bin/app` → `/app/app`)
     - Copy web/templates and web/static
     - Copy the empty photo storage dir (data/photos)
     - EXPOSE 8080
-    - ENTRYPOINT ["./app"]   (WORKDIR /app)
+    - ENTRYPOINT ["./app"]
 ```
 
 - **Builder:** `Dockerfile` pins the Alpine Go image by tag and digest. Its
@@ -55,17 +56,7 @@ digest does not pin packages fetched by `apk add`.
 
 ### `.dockerignore`
 
-```
-.env*
-.git/
-.gitignore
-*.md
-bin/
-tmp/
-node_modules/
-web/static/css/dist/    # Tailwind output (rebuilt in Docker build)
-web/static/css/.daisyui.* # Temporary DaisyUI downloads
-```
+The ignore list lives in [`.dockerignore`](../.dockerignore); it keeps `.env` files, `.git/`, build output and local tooling files out of the build context.
 
 ---
 
@@ -80,18 +71,22 @@ All development and deployment workflows are driven by `make`. No `bash` scripts
 | `make run` | `go run ./cmd/app` — run without live-reload |
 | `make build` | `go build -ldflags="-s -w" -o ./bin/light-party ./cmd/app` |
 | `make test` | `go test ./...` |
-| `make fmt` | `gofmt -w .` and `goimports -w .` |
+| `make test-integration` | `go test -tags integration ./...` |
+| `make test-cover` | `go test -coverprofile=coverage.out ./...`, then `go tool cover -html=coverage.out` |
+| `make fmt` | `gofmt -w .` |
 | `make lint` | `golangci-lint run` |
+| `make daisyui-install` | Download `daisyui.mjs` and `daisyui-theme.mjs` into `web/static/css/`, publishing them only after both pass their SHA-256 check |
+| `make daisyui-ensure` | Verify the installed DaisyUI bundles against the pinned hashes and install them again when either is missing or stale; the dev, dev-up, docker-build and prod targets run it first |
 | `make tailwind` | One-shot Tailwind CSS build (minified) |
 | `make migrate-up` | `migrate … up`, run inside the dev app container |
 | `make migrate-down` | `migrate … down 1`, run inside the dev app container |
 | `make migrate-create NAME=x` | `migrate create -ext sql -dir db/migrations -seq x`, in a throwaway dev container |
 | `make migrate-status` | `migrate … version`, run inside the dev app container |
-| `make sqlc-generate` | `sqlc generate` |
+| `make sqlc-generate` | `sqlc generate -f db/sqlc.yaml` |
 | `make docker-build` | `docker build -t light-party:dev .` |
-| `make docker-run` | Run `light-party:dev` detached with `.env` and a volume for photo storage |
+| `make docker-run` | Run `light-party:dev` detached with `--env-file .env`, publishing the port (default 8080) and mounting the volume `light-party-photos:/app/data/photos` for photo storage |
 | `make prod` | `docker build -t light-party:prod --build-arg APP_ENV=production .` |
-| `make clean` | `rm -rf bin/ tmp/` |
+| `make clean` | `rm -rf ./bin tmp/` |
 
 `.air.toml` is configured to watch `**/*.go`, `web/templates/**`, and rebuild on change.
 
@@ -230,12 +225,11 @@ Run `go test -coverprofile=coverage.out ./...` then `go tool cover -html=coverag
 
 ```
 # One-time setup
-make migrate-up         # apply DB schema
 make sqlc-generate      # generate DB code
 make tailwind           # initial CSS build
 
 # Day-to-day
-make dev                # hot-reload Go + Tailwind watch (concurrent)
+make dev                # hot-reload Go + Tailwind watch (concurrent); applies DB migrations on start
 
 # Before committing
 make fmt                # format all Go files
@@ -253,9 +247,9 @@ docker run --env-file .env light-party:prod
 - `APP_ENV=production` is set
 - `JWT_SECRET` is ≥32 bytes of random data
 - `DATABASE_URL` points to a production Postgres instance
-- Migrations have been run (`make migrate-up`) before deploying a new image
+- Migrations are applied to the production database before the new image serves traffic; how this is done is not decided yet (see [Release](#release))
 - SMTP credentials are configured and tested
-- Container runs as UID 1000 (enforced by Dockerfile)
+- Container runs as UID 65532 (enforced by Dockerfile)
 - No `.env` files are present inside the image
 - `/ready` endpoint is wired to the load balancer health check
 - Configure the hosting platform to collect both stdout and stderr. App logs are JSON on stdout with `APP_ENV=production` and text on stdout otherwise; early configuration failures are plain text on stderr. No hosting platform or log collector has been selected yet. See [Logs](#logs).
