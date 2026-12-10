@@ -6,6 +6,8 @@ import (
 	"io/fs"
 	"reflect"
 	"regexp"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/dop251/goja"
@@ -103,6 +105,8 @@ var document = {
   }
 };
 var window = this;
+var windowListeners = {};
+function addEventListener(t, f) { (windowListeners[t] = windowListeners[t] || []).push(f); }
 `
 
 var (
@@ -177,6 +181,9 @@ func takeCalls(t *testing.T, vm *goja.Runtime, js string) []sentRequest {
 	sent := make([]sentRequest, len(raw))
 	for i, r := range raw {
 		sent[i] = sentRequest{URL: r.URL, Method: r.Method}
+		if r.Body == "" {
+			continue // a request with no draft, such as POST /auth/refresh
+		}
 		if err := json.Unmarshal([]byte(r.Body), &sent[i].Draft); err != nil {
 			t.Fatalf("request body %q: %v", r.Body, err)
 		}
@@ -321,7 +328,7 @@ func TestDesignEditorScriptShoppingOutOfDateRefreshFails(t *testing.T) {
 	}{
 		{"HTTP 500", `reply(500, 'boom')`, "The shopping list is out of date. It could not be refreshed."},
 		{"HTTP 404", `reply(404, '')`, "The shopping list is out of date. It could not be refreshed."},
-		{"session ended (redirect)", `(function () { var r = reply(0); r.type = 'opaqueredirect'; r.ok = false; return r; })()`, "The shopping list is out of date. Your session ended; sign in again."},
+		{"session ended (redirect, refresh refused too)", `(function () { var r = reply(0); r.type = 'opaqueredirect'; r.ok = false; return r; })()`, "The shopping list is out of date. Your session ended; sign in again in another tab."},
 		{"network error", `Promise.reject(new Error('offline'))`, "The shopping list is out of date. Check your connection and try again."},
 		{"200 without a section", `reply(200, '<p>nope</p>')`, "The shopping list is out of date. It could not be refreshed."},
 	}
@@ -335,5 +342,156 @@ func TestDesignEditorScriptShoppingOutOfDateRefreshFails(t *testing.T) {
 				t.Fatalf("after a failed refresh: status %q, rows %v; want %q and no rows", status, rows, tc.want)
 			}
 		})
+	}
+}
+
+// expiredSession makes the fake server answer as the real one does once the
+// 15-minute access cookie has expired: every editor route answers 303 to
+// /login (an opaqueredirect under redirect: 'manual') until POST /auth/refresh
+// succeeds, which it does only while the refresh token is valid.
+const expiredSession = `
+var session = { access: false, refreshValid: REFRESH_VALID };
+var ordinary = respond;
+respond = function (url, opts) {
+  if (url === '/auth/refresh') {
+    if (opts.method !== 'POST' || !session.refreshValid) return reply(401, 'Unauthorized');
+    session.access = true;
+    return reply(200);
+  }
+  if (!session.access) { var r = reply(0); r.type = 'opaqueredirect'; r.ok = false; return r; }
+  return ordinary(url, opts);
+};
+function leaveGuarded() {
+  var evt = { prevented: false, preventDefault: function () { this.prevented = true; } };
+  (windowListeners.beforeunload || []).forEach(function (f) { f(evt); });
+  return evt.prevented;
+}
+`
+
+type editorView struct {
+	Save, Estimates string
+	Marks           int
+	Guarded         bool
+}
+
+// viewEditor reads what the user sees: the save status, the estimates note,
+// the overlay marks drawn (four per light) and whether leaving is guarded.
+func viewEditor(t *testing.T, vm *goja.Runtime) editorView {
+	t.Helper()
+	v, err := vm.RunString(`JSON.stringify({ Save: root.sel['[data-save-status]'].textContent, Estimates: root.sel['[data-estimates-status]'].textContent,
+		Marks: root.sel['[data-overlay]'].children.length, Guarded: leaveGuarded() })`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var e editorView
+	if err := json.Unmarshal([]byte(v.String()), &e); err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+// Finding editor-session-expiry: every editor request (save, run-estimate
+// preview, shopping-list refresh) that meets an expired access cookie renews
+// the session through POST /auth/refresh and retries once, so it lands while
+// the refresh token is valid; requests in flight together share one refresh.
+// Only when the refresh is refused does each say the session ended, and the
+// unsaved layout stays on screen with leaving the page guarded. Runs the real
+// script; reverting sessionFetch to a plain fetch fails every valid case.
+func TestDesignEditorScriptRenewsExpiredSession(t *testing.T) {
+	ref := &design.Reference{Segment: design.Segment{X1: 0.125, Y1: 0.25, X2: 0.625, Y2: 0.25}, Length: 25, Unit: design.Feet, PhotoW: 1200, PhotoH: 600}
+	layout := []app.Placement{{LightID: c9Warm25ID, X1: 0.1, Y1: 0.1, X2: 0.5, Y2: 0.1}}
+	const edit = `fire(picker, 'click'); fire(photo, 'click', { clientX: 300, clientY: 100 }); runTimers();`
+	routes := []struct {
+		name, action, urlKey, method string
+		lights                       int // lights on screen after the action
+	}{
+		{"save", `fire(saveButton, 'click');`, "saveUrl", "PUT", 1},
+		{"preview", edit, "previewUrl", "POST", 2},
+		{"shopping list", edit, "shoppingUrl", "POST", 2},
+	}
+	for _, rt := range routes {
+		for _, refreshValid := range []bool{true, false} {
+			name := rt.name + "/refresh token valid"
+			if !refreshValid {
+				name = rt.name + "/refresh refused"
+			}
+			t.Run(name, func(t *testing.T) {
+				vm, _ := editorScript(t, app.EditorDesign{Layout: layout, Reference: ref, Shopping: shoppingFixture()})
+				if _, err := vm.RunString(strings.Replace(expiredSession, "REFRESH_VALID", strconv.FormatBool(refreshValid), 1)); err != nil {
+					t.Fatal(err)
+				}
+				url := vm.Get("page").ToObject(vm).Get(rt.urlKey).String()
+				sent := takeCalls(t, vm, rt.action)
+
+				var tries, refreshes int
+				for _, s := range sent {
+					switch {
+					case s.URL == "/auth/refresh" && s.Method == "POST":
+						refreshes++
+					case s.URL == url && s.Method == rt.method:
+						tries++
+					}
+				}
+				if refreshes != 1 {
+					t.Errorf("POST /auth/refresh sent %d times, want exactly 1: %+v", refreshes, sent)
+				}
+				wantTries := 1
+				if refreshValid {
+					wantTries = 2 // the expired try, then one retry
+				}
+				if tries != wantTries {
+					t.Errorf("%s %s sent %d times, want %d: %+v", rt.method, url, tries, wantTries, sent)
+				}
+
+				view := viewEditor(t, vm)
+				shop, rows := shoppingState(t, vm)
+				switch {
+				case rt.name == "save" && refreshValid:
+					if view.Save != "Saved." {
+						t.Errorf("save status %q, want %q", view.Save, "Saved.")
+					}
+				case rt.name == "save":
+					if !strings.Contains(view.Save, "session ended") || !strings.Contains(view.Save, "another tab") {
+						t.Errorf("save status %q, want the session-ended message pointing to another tab", view.Save)
+					}
+				case rt.name == "preview" && refreshValid:
+					if view.Estimates != "Place lights to see run estimates." {
+						t.Errorf("estimates note %q, want the server's answer", view.Estimates)
+					}
+				case rt.name == "preview":
+					if !strings.Contains(view.Estimates, "session ended") {
+						t.Errorf("estimates note %q, want the session-ended message", view.Estimates)
+					}
+				case refreshValid:
+					swapped, err := vm.RunString(`root.sel['[data-shopping-list]'] !== shopping`)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if shop != "" || !swapped.ToBoolean() {
+						t.Errorf("shopping list: note %q swapped %v, want the server's fresh list swapped in", shop, swapped.ToBoolean())
+					}
+				default:
+					if !strings.Contains(shop, "session ended") || rows {
+						t.Errorf("shopping list: note %q rows %v, want the session-ended note and no rows", shop, rows)
+					}
+				}
+
+				// The layout on screen is never dropped, and an unsaved edit
+				// guards leaving the page.
+				if view.Marks != 4*rt.lights {
+					t.Errorf("overlay holds %d marks, want %d (%d lights)", view.Marks, 4*rt.lights, rt.lights)
+				}
+				if want := rt.name != "save"; view.Guarded != want {
+					t.Errorf("leaving the page guarded = %v, want %v", view.Guarded, want)
+				}
+				// Once the session is good again, a Save lands and lifts the guard.
+				if rt.name != "save" {
+					takeCalls(t, vm, `session.refreshValid = true; fire(saveButton, 'click');`)
+					if v := viewEditor(t, vm); v.Save != "Saved." || v.Guarded {
+						t.Errorf("after a later save: status %q guarded %v, want Saved. and unguarded", v.Save, v.Guarded)
+					}
+				}
+			})
+		}
 	}
 }

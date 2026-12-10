@@ -467,6 +467,44 @@
     return JSON.stringify({ placements: placementsOnScreen(), reference: referenceOnScreen() });
   }
 
+  // sessionFetch is the one way this editor calls the server. The access
+  // cookie lives 15 minutes; once it expires the auth middleware answers 303
+  // to /login, which redirect: 'manual' shows here as an opaqueredirect.
+  // sessionFetch then renews the session once through POST /auth/refresh (the
+  // endpoint app.js uses for HTMX requests) and retries the request once. It
+  // hands back the opaqueredirect only when the refresh itself fails, so the
+  // caller says the session ended. Concurrent callers share one refresh.
+  var refreshing = null;
+  function refreshSession() {
+    if (!refreshing) {
+      var controller = new AbortController();
+      var timer = setTimeout(function () { controller.abort(); }, SAVE_TIMEOUT_MS);
+      refreshing = fetch('/auth/refresh', {
+        method: 'POST', redirect: 'manual', credentials: 'same-origin', signal: controller.signal
+      }).then(function (res) { return res.ok; }, function () { return false; })
+        .then(function (ok) { clearTimeout(timer); refreshing = null; return ok; });
+    }
+    return refreshing;
+  }
+
+  async function sessionFetch(url, opts) {
+    var res = await fetch(url, opts);
+    if (res.type !== 'opaqueredirect') return res;
+    if (!(await refreshSession())) return res;
+    return fetch(url, opts);
+  }
+
+  // The layout lives only on this page until a Save returns 204. Signing in
+  // again in this tab would navigate away and drop it, so the session-ended
+  // messages send the user to another tab, and leaving with unsaved edits asks
+  // first.
+  var savedRevision = 0;
+  window.addEventListener('beforeunload', function (evt) {
+    if (state.revision === savedRevision) return;
+    evt.preventDefault();
+    evt.returnValue = '';
+  });
+
   function showEstimates(estimates, message) {
     estimatesList.replaceChildren();
     estimatesStatus.textContent = message;
@@ -508,12 +546,12 @@
     var timer = setTimeout(function () { controller.abort(); }, SAVE_TIMEOUT_MS);
     var fragment = '', message = '';
     try {
-      var res = await fetch(shoppingUrl, {
+      var res = await sessionFetch(shoppingUrl, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: previewBody(),
         redirect: 'manual', credentials: 'same-origin', signal: controller.signal
       });
       if (res.type === 'opaqueredirect') {
-        message = 'The shopping list is out of date. Your session ended; sign in again.';
+        message = 'The shopping list is out of date. Your session ended; sign in again in another tab.';
       } else if (res.ok) {
         fragment = await res.text();
       } else {
@@ -564,12 +602,12 @@
     var results = [], message = '';
     refreshShopping();
     try {
-      var res = await fetch(previewUrl, {
+      var res = await sessionFetch(previewUrl, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: previewBody(),
         redirect: 'manual', credentials: 'same-origin', signal: controller.signal
       });
       if (res.type === 'opaqueredirect') {
-        message = 'Your session ended. Sign in again to preview estimates.';
+        message = 'Your session ended. Sign in again in another tab to preview estimates.';
       } else if (res.ok) {
         results = await res.json();
         if (!results.length) message = 'Place lights to see run estimates.';
@@ -587,7 +625,8 @@
   }
 
   // save counts as saved only on 204. A redirect (an ended sign-in answers
-  // 303 to /login or /verify-email) is not followed, and every other outcome
+  // 303 to /login or /verify-email) is not followed: sessionFetch renews an
+  // expired session and retries once, and every other outcome
   // keeps the layout on screen and shows a failure message.
   async function save() {
     if (state.referenceChanged && state.reference && !Number.isFinite(lengthInput.valueAsNumber)) {
@@ -603,7 +642,7 @@
     saveButton.disabled = true;
     showStatus('Saving…', true);
     try {
-      var res = await fetch(saveUrl, {
+      var res = await sessionFetch(saveUrl, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: saveBody(),
@@ -612,8 +651,9 @@
         signal: controller.signal
       });
       if (res.type === 'opaqueredirect') {
-        showStatus('Your session ended. Sign in again, then press Save.', false);
+        showStatus('Your session ended. Sign in again in another tab, then press Save here; this layout stays on screen.', false);
       } else if (res.status === 204) {
+        savedRevision = sentRevision;
         if (state.revision === sentRevision) {
           state.referenceChanged = false;
           showStatus('Saved.', true);

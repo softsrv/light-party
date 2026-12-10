@@ -215,7 +215,7 @@ func TestDesignEditorScriptRefreshesShoppingList(t *testing.T) {
 
 	refresh := funcBody(t, src, "refreshShopping")
 	for _, want := range []string{
-		"fetch(shoppingUrl", "method: 'POST'", // the draft on screen; its body is TestDesignEditorScriptSendsReferenceOnScreen's
+		"sessionFetch(shoppingUrl", "method: 'POST'", // the draft on screen; its body is TestDesignEditorScriptSendsReferenceOnScreen's
 		"[data-shopping-list]", "replaceWith(", // the section is swapped for the server's fragment
 		"out of date",                                                  // a failure says so
 		"revision !== state.revision", "activeShopping !== controller", // a stale reply never lands
@@ -223,6 +223,21 @@ func TestDesignEditorScriptRefreshesShoppingList(t *testing.T) {
 		if !strings.Contains(refresh, want) {
 			t.Errorf("refreshShopping lacks %q:\n%s", want, refresh)
 		}
+	}
+	// Every server call goes through sessionFetch, which renews an expired
+	// session (finding editor-session-expiry): the only bare fetch calls are
+	// sessionFetch's own and refreshSession's, and design-marks.js makes none.
+	if n := strings.Count(src, "fetch("); n != 3 {
+		t.Errorf("design-editor.js has %d bare fetch( calls, want 3 (sessionFetch's try and retry, refreshSession's)", n)
+	}
+	for _, name := range []string{"refreshShopping", "preview", "save"} {
+		body := funcBody(t, src, name)
+		if strings.Count(body, "sessionFetch(") != 1 || strings.Count(body, "fetch(") != 0 {
+			t.Errorf("%s does not call the server through sessionFetch alone:\n%s", name, body)
+		}
+	}
+	if marks, err := fs.ReadFile(web.FS, "static/js/design-marks.js"); err != nil || strings.Contains(string(marks), "fetch(") || strings.Contains(string(marks), "XMLHttpRequest") {
+		t.Errorf("design-marks.js calls the server (err %v); it must go through sessionFetch", err)
 	}
 	if n := strings.Count(refresh, "out of date"); n < 3 {
 		t.Errorf("refreshShopping names %d out-of-date outcomes (redirect, bad status, network, no fragment), want at least 3", n)
