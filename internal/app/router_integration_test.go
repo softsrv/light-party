@@ -25,7 +25,8 @@ import (
 
 func TestRouter_ProfileUsesUserService(t *testing.T) {
 	pool := testDB(t)
-	ctx := context.Background()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
 	queries := db.New(pool)
 	blobs, err := storage.NewLocalDisk(t.TempDir())
 	if err != nil {
@@ -36,7 +37,7 @@ func TestRouter_ProfileUsesUserService(t *testing.T) {
 	authSvc := app.NewAuthService(queries, pool, &email.NoopMailer{}, app.AuthServiceConfig{JWTSecret: secret, AccessExpiry: time.Hour, RefreshExpiry: 24 * time.Hour, BCryptCost: 4, PasswordMinLen: 8, AppBaseURL: "http://localhost", AppName: "test"})
 	userSvc := app.NewUserService(queries, blobs)
 	photoSvc := app.NewPhotoService(queries, blobs, app.PhotoServiceConfig{MaxBytes: 1 << 20, MaxPerUser: 5})
-	base, err := template.ParseFS(web.FS, "templates/base.html", "templates/partials/*.html", "templates/profile.html")
+	base, err := template.ParseFS(web.FS, "templates/base.html", "templates/partials/*.html")
 	if err != nil {
 		t.Fatalf("parse templates: %v", err)
 	}

@@ -41,11 +41,11 @@ func TestUserService_RevokeSession(t *testing.T) {
 		_, _ = pool.Exec(ctx, "DELETE FROM users WHERE id = ANY($1)", []uuid.UUID{owner.ID, foreign.ID})
 	})
 
-	tokens := make([]struct {
+	var tokens [3]struct {
 		id  uuid.UUID
 		raw string
-	}, 0, 2)
-	for i := 0; i < 2; i++ {
+	}
+	for i := range tokens {
 		raw, hash, err := auth.GenerateRefreshToken()
 		if err != nil {
 			t.Fatalf("generate token: %v", err)
@@ -54,10 +54,8 @@ func TestUserService_RevokeSession(t *testing.T) {
 		if _, err := queries.InsertRefreshToken(ctx, db.InsertRefreshTokenParams{ID: id, UserID: owner.ID, TokenHash: hash, ExpiresAt: pgtype.Timestamptz{Time: time.Now().Add(time.Hour), Valid: true}}); err != nil {
 			t.Fatalf("insert owner session: %v", err)
 		}
-		tokens = append(tokens, struct {
-			id  uuid.UUID
-			raw string
-		}{id: id, raw: raw})
+		tokens[i].id = id
+		tokens[i].raw = raw
 	}
 	foreignRaw, foreignHash, err := auth.GenerateRefreshToken()
 	if err != nil {
@@ -72,12 +70,18 @@ func TestUserService_RevokeSession(t *testing.T) {
 	if err != nil || !current {
 		t.Fatalf("matching revoke current=%v err=%v, want true/nil", current, err)
 	}
-	_, current, err = users.RevokeSession(ctx, owner.ID, tokens[1].id, tokens[0].raw)
+	_, current, err = users.RevokeSession(ctx, owner.ID, tokens[1].id, tokens[2].raw)
 	if err != nil || current {
 		t.Fatalf("nonmatching revoke current=%v err=%v, want false/nil", current, err)
 	}
-	if _, current, err := users.RevokeSession(ctx, owner.ID, tokens[0].id, tokens[0].raw); err != app.ErrTokenNotFound || current {
-		t.Fatalf("revoked session current=%v err=%v, want false/ErrTokenNotFound", current, err)
+	if _, current, err := users.RevokeSession(ctx, owner.ID, tokens[2].id, ""); err != nil || current {
+		t.Fatalf("absent cookie revoke current=%v err=%v, want false/nil", current, err)
+	}
+	for _, token := range tokens {
+		row, err := queries.GetRefreshTokenByID(ctx, token.id)
+		if err != nil || !row.RevokedAt.Valid {
+			t.Errorf("owner session %s revoked=%v err=%v, want revoked/nil", token.id, row.RevokedAt.Valid, err)
+		}
 	}
 	missingID := uuid.New()
 	if _, current, err := users.RevokeSession(ctx, owner.ID, missingID, tokens[0].raw); err != app.ErrTokenNotFound || current {
