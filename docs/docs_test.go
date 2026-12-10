@@ -1543,9 +1543,9 @@ func TestInfraMatchesCode(t *testing.T) {
 		"comment then a stale make target":      doc("The container runs", "<!-- x --> Run ^make deploy^.\n\nThe container runs"),
 		"comment then inline html":              doc("The container runs", "<!-- x --> The container <b>runs</b> as UID 4242.\n\nThe container runs"),
 		"comment then text after the checklist": doc("- Container runs as UID 4242\n", "- Container runs as UID 4242\n\n<!-- x --> Then apply the SQL files with psql.\n"),
-		"html details block":            doc("## Makefile\n", "<details>\n\nUID 1000\n\n</details>\n\n## Makefile\n"),
-		"html break in a table cell":    doc("| ^make clean^ | ^rm -rf ./out^ |", "| ^make clean^ | ^rm -rf ./out^<br>removes the output |"),
-		"html in a heading":             doc("# I\n", "# <b>x</b>\n"),
+		"html details block":                    doc("## Makefile\n", "<details>\n\nUID 1000\n\n</details>\n\n## Makefile\n"),
+		"html break in a table cell":            doc("| ^make clean^ | ^rm -rf ./out^ |", "| ^make clean^ | ^rm -rf ./out^<br>removes the output |"),
+		"html in a heading":                     doc("# I\n", "# <b>x</b>\n"),
 	}
 
 	t.Run("good fixture", func(t *testing.T) {
