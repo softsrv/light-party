@@ -482,7 +482,7 @@ func walkFiles(fsys fs.FS, dir string, fn func(p string)) error {
 // requiredTreeFiles lists every file the Directory Structure tree must name:
 // the non-test .go files under cmd/ and internal/, every file under
 // web/templates and db/queries, web/embed.go, and the root Dockerfile* and
-// compose* files.
+// Compose files (rootTreeFile).
 func requiredTreeFiles(fsys fs.FS) ([]string, error) {
 	req := []string{"web/embed.go"}
 	for _, dir := range []string{"cmd", "internal"} {
@@ -505,12 +505,24 @@ func requiredTreeFiles(fsys fs.FS) ([]string, error) {
 		return nil, err
 	}
 	for _, e := range root {
-		if !e.IsDir() && (strings.HasPrefix(e.Name(), "Dockerfile") || strings.HasPrefix(e.Name(), "compose")) {
+		if !e.IsDir() && rootTreeFile(e.Name()) {
 			req = append(req, e.Name())
 		}
 	}
 	sort.Strings(req)
 	return req, nil
+}
+
+// rootTreeFile reports whether a file at the repo root must be in the tree:
+// a Dockerfile* or a Compose file under either name Docker Compose reads,
+// compose* or the legacy docker-compose*.
+func rootTreeFile(name string) bool {
+	for _, prefix := range []string{"Dockerfile", "compose", "docker-compose"} {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // checkDirectoryTree reads the fenced trees directly under
@@ -594,12 +606,12 @@ const goodTree = `.
 └── compose.dev.yaml
 `
 
-func treeFS() fs.FS {
-	files := []string{
+func treeFS(extra ...string) fs.FS {
+	files := append([]string{
 		"cmd/app/main.go", "cmd/app/main_test.go", "internal/app/svc.go", "internal/app/svc_test.go",
 		"web/embed.go", "web/templates/a.html", "web/templates/auth/b.html", "db/queries/q.sql",
 		"db/migrations/000001_x.up.sql", "Dockerfile", "compose.dev.yaml", "README.md",
-	}
+	}, extra...)
 	m := fstest.MapFS{}
 	for _, f := range files {
 		m[f] = &fstest.MapFile{Data: []byte("x")}
@@ -652,6 +664,19 @@ func TestDirectoryTree(t *testing.T) {
 	for name, doc := range bad {
 		if err := checkDirectoryTree(doc, treeFS()); err == nil {
 			t.Errorf("%s: check passed, want failure", name)
+		}
+	}
+
+	// Each root file the tree must name, added on disk but not to the tree.
+	for _, f := range []string{"Dockerfile.dev", "compose.test.yml", "docker-compose.test.yml", "docker-compose.yaml"} {
+		if err := checkDirectoryTree(treeDoc(goodTree), treeFS(f)); err == nil {
+			t.Errorf("root %s not listed: check passed, want failure", f)
+		}
+	}
+	// Root files outside those names need no tree entry.
+	for _, f := range []string{"Makefile", "go.mod", ".dockerignore", "my-compose.yaml"} {
+		if err := checkDirectoryTree(treeDoc(goodTree), treeFS(f)); err != nil {
+			t.Errorf("root %s not listed: good fixture rejected: %v", f, err)
 		}
 	}
 
@@ -795,13 +820,21 @@ func boundaryUnits(nodes []ast.Node, src []byte) []boundaryUnit {
 
 var (
 	dbTypeSpan = regexp.MustCompile(`^db\.[A-Z][A-Za-z0-9]*$`)
-	typesStay  = regexp.MustCompile(`(?i)\btypes?\s+(stay|stays|remain|remains)(\s+only)?\s+in\s+internal/db`)
+	// typesStay matches a statement that database types are confined to
+	// internal/db, in the indicative or as a rule (must, should, ...).
+	typesStay = regexp.MustCompile(`(?i)\btypes?\s+` +
+		`(?:(?:must|should|shall|will|need\s+to|needs\s+to|have\s+to|has\s+to|are\s+to|is\s+to|can\s+only|may\s+only)\s+)?` +
+		`(?:only\s+)?(?:stay|stays|remain|remains|be\s+kept|are\s+kept|is\s+kept|be\s+confined|are\s+confined|is\s+confined)` +
+		`(?:\s+only)?\s+(?:in|inside|within)\s+internal/db`)
+	// negation matches a word that turns a statement of use into a denial.
+	negation = regexp.MustCompile(`(?i)\b(?:not|never|no|none|nor|without|cannot)\b|n't\b`)
 )
 
 // checkModuleBoundaries requires, for each package in importers (the packages
 // that import internal/db), one unit of "## Module Boundaries" that names the
 // package path in a code span and holds a db.<Type> code span, and forbids
-// any unit that says database types stay in internal/db.
+// any unit that says database types stay in internal/db and any unit that
+// names an importer with a db.<Type> span but denies the use (a negation).
 func checkModuleBoundaries(doc string, importers []string) error {
 	if len(importers) == 0 {
 		return errors.New("no package importing internal/db was found: the import scan is broken")
@@ -821,6 +854,13 @@ func checkModuleBoundaries(doc string, importers []string) error {
 		}
 	}
 	for _, pkg := range importers {
+		for _, u := range units {
+			if unitNamesPackageWithDBType(u, pkg) && negation.MatchString(u.text) {
+				return fmt.Errorf("## Module Boundaries denies that `%s` uses a db.<Type>: %q", pkg, strings.TrimSpace(u.text))
+			}
+		}
+	}
+	for _, pkg := range importers {
 		if !unitsNamePackageWithDBType(units, pkg) {
 			return fmt.Errorf("## Module Boundaries has no item naming `%s` with a db.<Type> code span", pkg)
 		}
@@ -830,20 +870,24 @@ func checkModuleBoundaries(doc string, importers []string) error {
 
 func unitsNamePackageWithDBType(units []boundaryUnit, pkg string) bool {
 	for _, u := range units {
-		var named, typed bool
-		for _, s := range u.spans {
-			if strings.TrimSuffix(strings.TrimSpace(s), "/") == pkg {
-				named = true
-			}
-			if dbTypeSpan.MatchString(strings.TrimSpace(s)) {
-				typed = true
-			}
-		}
-		if named && typed {
+		if unitNamesPackageWithDBType(u, pkg) {
 			return true
 		}
 	}
 	return false
+}
+
+func unitNamesPackageWithDBType(u boundaryUnit, pkg string) bool {
+	var named, typed bool
+	for _, s := range u.spans {
+		if strings.TrimSuffix(strings.TrimSpace(s), "/") == pkg {
+			named = true
+		}
+		if dbTypeSpan.MatchString(strings.TrimSpace(s)) {
+			typed = true
+		}
+	}
+	return named && typed
 }
 
 const goodBoundaries = "# O\n\n## Module Boundaries\n\n" +
@@ -871,6 +915,8 @@ func TestModuleBoundaries(t *testing.T) {
 		"paragraph":                  "# O\n\n## Module Boundaries\n\n`internal/http/handlers` and `internal/http/middleware` use sqlc types directly: `db.User`.\n",
 		"trailing slash and wrapped": sub(handlers, "- `internal/http/handlers/` uses sqlc\n  types directly: `db.Photo`.\n"),
 		"nested item holds both":     sub(middleware, "- Others:\n  - `internal/http/middleware` uses `db.User`.\n"),
+		"negation in other unit":     sub("- **Handlers** are thin.\n", "- **Handlers** are thin: no business logic, not a `db.User` check.\n"),
+		"types stay elsewhere":       sub("- **Handlers** are thin.\n", "- Domain types stay in `internal/app/`.\n"),
 	}
 	for name, doc := range good {
 		if err := checkModuleBoundaries(doc, boundaryImporters); err != nil {
@@ -884,6 +930,17 @@ func TestModuleBoundaries(t *testing.T) {
 		"old bullet as paragraph":                 sub(handlers, handlers+"\n"+oldBullet[2:]+"\n"),
 		"old bullet worded sqlc types remain":     sub(handlers, handlers+"- sqlc types remain only in `internal/db`.\n"),
 		"old bullet wrapped across lines":         sub(handlers, handlers+"- Database types stay\n  in `internal/db/`.\n"),
+		"old rule with must":                      sub(handlers, handlers+"- Database types must stay in `internal/db/`.\n"),
+		"old rule with should remain":             sub(handlers, handlers+"- sqlc types should remain inside `internal/db`.\n"),
+		"old rule need to be kept":                sub(handlers, handlers+"- Database types need to be kept within `internal/db/`.\n"),
+		"old rule are confined":                   sub(handlers, handlers+"- Database types are confined within `internal/db/`.\n"),
+		"old rule may only stay":                  sub(handlers, handlers+"- DB types may only stay in `internal/db/`.\n"),
+		"denies direct use":                       sub(handlers, "- `internal/http/handlers` does not use `db.User` directly.\n"),
+		"denies with contraction":                 sub(handlers, "- `internal/http/handlers` doesn't touch `db.User`.\n"),
+		"denies with never":                       sub(handlers, "- `internal/http/handlers` never sees a `db.Photo`.\n"),
+		"denies with no longer":                   sub(handlers, "- `internal/http/handlers` no longer takes `db.User`.\n"),
+		"denial next to correct bullet":           sub(handlers, handlers+"- `internal/http/handlers` does not use `db.User` directly.\n"),
+		"denial for middleware":                   sub(middleware, "- `internal/http/middleware` cannot see `db.User`.\n"),
 		"package in unrelated bullet":             sub(handlers, "- `internal/http/handlers` are thin.\n- Types are `db.User`.\n"),
 		"db type in a different bullet":           sub(middleware, "- `internal/http/middleware` uses sqlc types directly.\n- Other: `db.User`.\n"),
 		"package named without code span":         sub(handlers, "- internal/http/handlers uses sqlc types directly: `db.User`.\n"),
