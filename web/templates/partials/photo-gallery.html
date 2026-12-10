@@ -5,7 +5,7 @@
   {{if .Photos}}
   <ul class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
     {{range .Photos}}
-    <li class="card card-compact card-border bg-base-100 shadow-sm">
+    <li class="card card-sm card-border bg-base-100 shadow-sm">
       <figure class="aspect-[4/3] bg-base-300">
         <img src="/photos/{{.ID}}" alt="House photo uploaded {{.CreatedAt.Format "Jan 2, 2006"}}"
              loading="lazy" class="h-full w-full object-cover" />

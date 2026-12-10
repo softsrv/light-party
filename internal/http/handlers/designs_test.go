@@ -152,6 +152,7 @@ func assertDesignCreateForm(t *testing.T, main, action string) uuid.UUID {
 		t.Fatalf("create form needs a nonzero submission key, got %q", value)
 	}
 	assertBrowseAttrs(t, nameField, "input", map[string]string{"id": "design-name", "type": "text", "name": "name", "required": ""})
+	assertBrowseClasses(t, nameField, "input", "input", "input-bordered")
 	label := shellElement(t, form, "label")
 	assertBrowseAttrs(t, label, "label", map[string]string{"for": "design-name"})
 	assertContains(t, label, `>Design name</label>`)

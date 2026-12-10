@@ -39,13 +39,13 @@ func TestDomainModelTemplates(t *testing.T) {
 		assertContains(t, output, "member@example.com", "Member since January 2, 2024", "Sign Out", "</html>")
 	})
 	t.Run("dashboard", func(t *testing.T) {
-		output := renderPage(t, renderer, "dashboard.html", map[string]any{"User": user, "MaxMB": int64(10), "Photos": []app.Photo{}})
+		output := renderPage(t, renderer, "dashboard.html", map[string]any{"User": user, "MaxMB": int64(17), "Photos": []app.Photo{}})
 		main := shellElement(t, output, "main")
 		assertContains(t, shellElement(t, main, "h1"), `>Welcome back</h1>`)
 		assertContains(t, main, `>member@example.com</p>`)
 		photos := shellElement(t, main, "section")
 		assertContains(t, shellElement(t, photos, "h2"), `>Your house photos</h2>`)
-		assertContains(t, photos, "JPEG, PNG, or WebP up to 10 MB.", "No photos yet. Upload one to get started.")
+		assertContains(t, photos, "JPEG, PNG, or WebP up to 17 MB.", "No photos yet. Upload one to get started.")
 		form := shellElement(t, photos, "form")
 		assertBrowseAttrs(t, form, "form", map[string]string{
 			"action": "/photos", "method": "post", "enctype": "multipart/form-data", "data-reset-on-success": "",
@@ -54,12 +54,18 @@ func TestDomainModelTemplates(t *testing.T) {
 		assertBrowseAttrs(t, form, "input", map[string]string{
 			"id": "house-photo", "name": "photo", "type": "file", "accept": "image/jpeg,image/png,image/webp", "required": "",
 		})
+		assertBrowseClasses(t, form, "input", "file-input", "file-input-bordered")
 		label := shellElement(t, form, "label")
 		assertBrowseAttrs(t, label, "label", map[string]string{"for": "house-photo"})
 		assertContains(t, label, `>House photo</label>`)
 		button := shellElement(t, form, "button")
 		assertBrowseAttrs(t, button, "button", map[string]string{"type": "submit"})
-		assertContains(t, button, "htmx-indicator", "Upload")
+		indicator := shellElement(t, button, "span")
+		assertBrowseClasses(t, indicator, "span", "htmx-indicator", "")
+		_, afterIndicator, _ := strings.Cut(button, indicator)
+		if label := strings.TrimSpace(strings.TrimSuffix(afterIndicator, "</button>")); label != "Upload" {
+			t.Errorf("submit button label = %q, want Upload", label)
+		}
 		if strings.Index(photos, form) >= strings.Index(photos, `id="photo-gallery"`) {
 			t.Error("upload form should precede the gallery")
 		}
@@ -103,6 +109,7 @@ func TestDomainModelTemplates(t *testing.T) {
 					return
 				}
 				card := shellElement(t, output, "li")
+				assertBrowseClasses(t, card, "li", "card-sm", "card-compact")
 				photoPath := "/photos/" + photo.ID.String()
 				assertBrowseAttrs(t, card, "img", map[string]string{"src": photoPath, "alt": "House photo uploaded Jan 2, 2024"})
 				assertContains(t, shellElement(t, card, "time"), `>Jan 2, 2024</time>`)
@@ -496,6 +503,17 @@ func assertBrowseAttrs(t *testing.T, fragment, tag string, want map[string]strin
 		if got, ok := attrs[name]; !ok || got != value {
 			t.Errorf("<%s> %s = %q (present: %v), want %q", tag, name, got, ok, value)
 		}
+	}
+}
+
+func assertBrowseClasses(t *testing.T, fragment, tag, want, obsolete string) {
+	t.Helper()
+	classes := strings.Fields(browseAttrs(t, fragment, tag)["class"])
+	if !slices.Contains(classes, want) {
+		t.Errorf("<%s> classes %v missing %q", tag, classes, want)
+	}
+	if obsolete != "" && slices.Contains(classes, obsolete) {
+		t.Errorf("<%s> classes %v contain obsolete %q", tag, classes, obsolete)
 	}
 }
 
