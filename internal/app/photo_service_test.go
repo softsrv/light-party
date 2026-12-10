@@ -97,7 +97,7 @@ func newPhotoService(t *testing.T, cfg app.PhotoServiceConfig) (*app.PhotoServic
 }
 
 func TestPhotoService_UploadOpenDelete(t *testing.T) {
-	svc, _ := newPhotoService(t, app.PhotoServiceConfig{MaxBytes: 1 << 20, MaxPerUser: 5})
+	svc, q := newPhotoService(t, app.PhotoServiceConfig{MaxBytes: 1 << 20, MaxPerUser: 5})
 	ctx := context.Background()
 	owner, other := uuid.New(), uuid.New()
 	data := testPNG(t)
@@ -109,8 +109,20 @@ func TestPhotoService_UploadOpenDelete(t *testing.T) {
 	if photo.ContentType != "image/png" || photo.SizeBytes != int64(len(data)) {
 		t.Fatalf("got type=%q size=%d", photo.ContentType, photo.SizeBytes)
 	}
-	if !strings.HasPrefix(photo.StorageKey, "users/"+owner.String()+"/") {
-		t.Fatalf("storage key %q not namespaced by user", photo.StorageKey)
+	q.mu.Lock()
+	var storedKey string
+	for _, row := range q.photos {
+		if row.ID == photo.ID {
+			storedKey = row.StorageKey
+			break
+		}
+	}
+	q.mu.Unlock()
+	if storedKey == "" {
+		t.Fatal("uploaded photo row not found")
+	}
+	if !strings.HasPrefix(storedKey, "users/"+owner.String()+"/") {
+		t.Fatalf("stored key %q not namespaced by user", storedKey)
 	}
 
 	_, rc, err := svc.Open(ctx, owner, photo.ID)

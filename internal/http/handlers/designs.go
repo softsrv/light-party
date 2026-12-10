@@ -14,27 +14,26 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/softsrv/light-party/internal/app"
-	"github.com/softsrv/light-party/internal/db"
 	"github.com/softsrv/light-party/internal/http/middleware"
 )
 
 type designServicer interface {
-	List(ctx context.Context, userID, photoID uuid.UUID) ([]db.Design, error)
-	Create(ctx context.Context, userID, photoID, submissionKey uuid.UUID, name string) (db.Design, error)
+	List(ctx context.Context, userID, photoID uuid.UUID) ([]app.Design, error)
+	Create(ctx context.Context, userID, photoID, submissionKey uuid.UUID, name string) (app.Design, error)
 	Get(ctx context.Context, userID, designID uuid.UUID) (app.EditorDesign, error)
 	SavePlacements(ctx context.Context, userID, designID uuid.UUID, layout []app.Placement) error
 }
 
 type designListPage struct {
-	User          db.User
+	User          app.User
 	PhotoID       uuid.UUID
-	Designs       []db.Design
+	Designs       []app.Design
 	SubmissionKey uuid.UUID
 	Error         string
 }
 
 type designEditorPage struct {
-	User   db.User
+	User   app.User
 	Design app.EditorDesign
 	Marks  []placementMark
 }
@@ -79,7 +78,7 @@ const designFormReusedMessage = "That form was already used to create a design. 
 
 // renderList renders the photo's designs with a freshly minted submission key.
 // The page is never cached, so Back reloads it with a new key.
-func (h *DesignHandler) renderList(w http.ResponseWriter, r *http.Request, user db.User, photoID uuid.UUID, status int, formError string) {
+func (h *DesignHandler) renderList(w http.ResponseWriter, r *http.Request, user app.User, photoID uuid.UUID, status int, formError string) {
 	designs, err := h.designs.List(r.Context(), user.ID, photoID)
 	if err != nil {
 		writeDesignError(w, r, err)
@@ -202,16 +201,16 @@ func decodePlacements(body []byte) ([]app.Placement, error) {
 	return layout, nil
 }
 
-func designRequest(w http.ResponseWriter, r *http.Request) (db.User, uuid.UUID, bool) {
+func designRequest(w http.ResponseWriter, r *http.Request) (app.User, uuid.UUID, bool) {
 	user, ok := middleware.UserFromContext(r.Context())
 	if !ok {
 		http.Redirect(w, r, "/login", http.StatusSeeOther)
-		return db.User{}, uuid.Nil, false
+		return app.User{}, uuid.Nil, false
 	}
 	id, err := uuid.Parse(r.PathValue("id"))
 	if err != nil {
 		http.NotFound(w, r)
-		return db.User{}, uuid.Nil, false
+		return app.User{}, uuid.Nil, false
 	}
 	return user, id, true
 }

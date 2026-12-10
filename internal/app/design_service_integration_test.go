@@ -30,7 +30,7 @@ func seedDesignPhoto(t *testing.T, ctx context.Context, queries *db.Queries, use
 	return photo
 }
 
-func createTestDesign(t *testing.T, ctx context.Context, svc *app.DesignService, photo db.Photo) db.Design {
+func createTestDesign(t *testing.T, ctx context.Context, svc *app.DesignService, photo db.Photo) app.Design {
 	t.Helper()
 	design, err := svc.Create(ctx, photo.UserID, photo.ID, uuid.New(), "Roofline")
 	if err != nil {
@@ -124,7 +124,7 @@ func TestIntegration_DesignAccountDeletion(t *testing.T) {
 		EXISTS (SELECT 1 FROM photos WHERE id = $2),
 		EXISTS (SELECT 1 FROM designs WHERE id = $3)`
 	for _, tc := range []struct {
-		design db.Design
+		design app.Design
 		want   bool
 	}{
 		{design: deletedDesign, want: false},

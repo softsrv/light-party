@@ -1,0 +1,121 @@
+package handlers_test
+
+import (
+	"bytes"
+	"fmt"
+	"html/template"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"strings"
+	"testing"
+	"testing/fstest"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/softsrv/light-party/internal/app"
+	"github.com/softsrv/light-party/internal/http/handlers"
+	"github.com/softsrv/light-party/web"
+)
+
+func TestDomainModelTemplates(t *testing.T) {
+	base, err := template.ParseFS(web.FS, "templates/base.html", "templates/partials/*.html")
+	if err != nil {
+		t.Fatalf("parse production base and partial templates: %v", err)
+	}
+	renderer := handlers.NewTemplateRenderer(base, web.FS, "templates")
+	created := time.Date(2024, time.January, 2, 15, 4, 0, 0, time.UTC)
+	user := app.User{ID: uuid.New(), Email: "member@example.com", EmailVerified: true, CreatedAt: created}
+
+	t.Run("profile", func(t *testing.T) {
+		output := renderPage(t, renderer, "profile.html", map[string]any{"User": user})
+		assertContains(t, output, "member@example.com", "Member since January 2, 2024", "Sign Out", "</html>")
+	})
+	t.Run("dashboard", func(t *testing.T) {
+		output := renderPage(t, renderer, "dashboard.html", map[string]any{"User": user, "MaxMB": int64(10), "Photos": []app.Photo{}})
+		assertContains(t, output, "member@example.com", "No photos yet. Upload one to get started.")
+	})
+	t.Run("populated and empty session list", func(t *testing.T) {
+		ip := netip.MustParseAddr("192.0.2.4")
+		deviceName := "Laptop"
+		session := app.Session{ID: uuid.New(), DeviceName: &deviceName, IpAddress: &ip, LastUsedAt: created, CreatedAt: created}
+		output := renderPartial(t, renderer, "partials/session-list.html", map[string]any{"Sessions": []app.Session{session}})
+		assertContains(t, output, "Laptop", "192.0.2.4", "Last used Jan 2, 2024 15:04", "Created Jan 2, 2024", "/auth/sessions/"+session.ID.String())
+		unknown := app.Session{ID: uuid.New(), LastUsedAt: created, CreatedAt: created}
+		output = renderPartial(t, renderer, "partials/session-list.html", map[string]any{"Sessions": []app.Session{unknown}})
+		assertContains(t, output, "Unknown device", "/auth/sessions/"+unknown.ID.String())
+		if strings.Contains(output, "&lt;nil&gt;") {
+			t.Error("absent session IP should not render a nil value")
+		}
+		output = renderPartial(t, renderer, "partials/session-list.html", map[string]any{"Sessions": []app.Session{}})
+		assertContains(t, output, "No active sessions.")
+	})
+	t.Run("populated and empty photo gallery", func(t *testing.T) {
+		photo := app.Photo{ID: uuid.New(), ContentType: "image/png", SizeBytes: 12, CreatedAt: created}
+		output := renderPartial(t, renderer, "partials/photo-gallery.html", map[string]any{"Photos": []app.Photo{photo}})
+		assertContains(t, output, "/photos/"+photo.ID.String(), "House photo uploaded Jan 2, 2024", "Jan 2, 2024")
+		output = renderPartial(t, renderer, "partials/photo-gallery.html", map[string]any{"Photos": []app.Photo{}})
+		assertContains(t, output, "No photos yet. Upload one to get started.")
+	})
+}
+
+func TestDomainModelTemplatesDetectLateExecutionError(t *testing.T) {
+	base := template.Must(template.New("base.html").Parse(`{{template "content" .}}`))
+	fsys := fstest.MapFS{
+		"templates/broken.html": {Data: []byte(`{{define "content"}}already written{{.MissingField}}{{end}}`)},
+	}
+	renderer := handlers.NewTemplateRenderer(base, fsys, "templates")
+	response, err := recordTemplate(renderer.Page, "broken.html", app.User{})
+	if response.Code != http.StatusOK || response.Body.String() != "already written" {
+		t.Fatalf("fixture did not fail after committing 200 and writing HTML: %d %q", response.Code, response.Body.String())
+	}
+	if err == nil || !strings.Contains(err.Error(), "MissingField") {
+		t.Fatalf("late execution error was not detected: %v", err)
+	}
+}
+
+func renderPage(t *testing.T, renderer *handlers.TemplateRenderer, page string, data any) string {
+	t.Helper()
+	return renderTemplate(t, renderer.Page, page, data)
+}
+
+func renderPartial(t *testing.T, renderer *handlers.TemplateRenderer, name string, data any) string {
+	t.Helper()
+	return renderTemplate(t, renderer.Partial, name, data)
+}
+
+func renderTemplate(t *testing.T, render func(http.ResponseWriter, int, string, any), name string, data any) string {
+	t.Helper()
+	response, err := recordTemplate(render, name, data)
+	if err != nil {
+		t.Fatalf("render %s: %v", name, err)
+	}
+	return response.Body.String()
+}
+
+// The renderer reports execution errors through slog after committing the status.
+// Keep callers serial while temporarily capturing the process-wide default logger.
+func recordTemplate(render func(http.ResponseWriter, int, string, any), name string, data any) (*httptest.ResponseRecorder, error) {
+	var logs bytes.Buffer
+	logger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelError})))
+	defer slog.SetDefault(logger)
+
+	response := httptest.NewRecorder()
+	render(response, http.StatusOK, name, data)
+	if response.Code != http.StatusOK || logs.Len() != 0 {
+		return response, fmt.Errorf("status %d; renderer errors: %s", response.Code, &logs)
+	}
+	return response, nil
+}
+
+func assertContains(t *testing.T, output string, wants ...string) {
+	t.Helper()
+	for _, want := range wants {
+		if !strings.Contains(output, want) {
+			t.Errorf("rendered output does not contain %q: %s", want, output)
+		}
+	}
+}

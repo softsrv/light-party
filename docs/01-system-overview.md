@@ -62,6 +62,10 @@ Cross-cutting concerns (auth, logging, security headers, body-size limit, rate l
 │   │   ├── models.go            # Generated struct types for each table
 │   │   └── queries.sql.go       # Generated typed query functions
 │   │
+│   ├── catalog/                 # Built-in light catalog: compiled-in seed data, read directly by handlers
+│   │   ├── catalog.go           # Styles, colours, bulb sizes, lengths; All/Get/Filter
+│   │   └── catalog_test.go
+│   │
 │   ├── users/                   # User domain helpers (not the service layer)
 │   │   └── validate.go          # Email normalization, password validation
 │   │
@@ -83,7 +87,8 @@ Cross-cutting concerns (auth, logging, security headers, body-size limit, rate l
 │       │   ├── auth.go          # Login, register, logout, refresh, reset handlers
 │       │   ├── sessions.go      # Session list and revocation handlers
 │       │   ├── photos.go        # Photo gallery, upload, serving and deletion
-│       │   ├── designs.go       # List, create and reopen named designs
+│       │   ├── designs.go       # List, create, reopen and save named designs
+│       │   ├── catalog.go       # /catalog page: lists internal/catalog
 │       │   └── health.go        # /health (liveness), /ready (readiness) endpoints
 │       │
 │       └── router.go            # Route registration, middleware composition
@@ -100,9 +105,11 @@ Cross-cutting concerns (auth, logging, security headers, body-size limit, rate l
 │   │   │   ├── register.html
 │   │   │   ├── forgot-password.html
 │   │   │   └── reset-password.html
+│   │   ├── catalog.html         # /catalog page
 │   │   └── partials/            # HTMX swap targets (form errors, flash messages)
 │   │       ├── error.html
-│   │       └── flash.html
+│   │       ├── flash.html
+│   │       └── light-catalog.html # Catalog table; reusable, no scripts
 │   │
 │   └── static/
 │       ├── css/

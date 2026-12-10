@@ -204,7 +204,7 @@ func TestIntegration_DesignPhotoDeletion(t *testing.T) {
 			t.Fatalf("design %s exists = %t, want %t", id, exists, want)
 		}
 	}
-	for _, design := range []db.Design{first, second, control} {
+	for _, design := range []app.Design{first, second, control} {
 		assertExists(design.ID, true)
 	}
 	requireDesignResponse(t, designRequest(router, http.MethodDelete, photoPath, token, ""), http.StatusOK)

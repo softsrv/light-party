@@ -7,11 +7,11 @@
     {{range .Photos}}
     <li class="card card-compact bg-base-200">
       <figure class="aspect-[4/3] bg-base-300">
-        <img src="/photos/{{.ID}}" alt="House photo uploaded {{.CreatedAt.Time.Format "Jan 2, 2006"}}"
+        <img src="/photos/{{.ID}}" alt="House photo uploaded {{.CreatedAt.Format "Jan 2, 2006"}}"
              loading="lazy" class="h-full w-full object-cover" />
       </figure>
       <div class="card-body flex-row items-center justify-between">
-        <span class="text-sm text-base-content/70">{{.CreatedAt.Time.Format "Jan 2, 2006"}}</span>
+        <span class="text-sm text-base-content/70">{{.CreatedAt.Format "Jan 2, 2006"}}</span>
         <a href="/photos/{{.ID}}/designs" class="btn btn-ghost btn-sm">Manage designs</a>
         <button type="button" class="btn btn-ghost btn-sm text-error"
                 hx-delete="/photos/{{.ID}}" hx-target="#photo-gallery" hx-swap="outerHTML"

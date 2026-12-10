@@ -9,16 +9,14 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/softsrv/light-party/internal/app"
-	"github.com/softsrv/light-party/internal/auth"
-	"github.com/softsrv/light-party/internal/db"
 	"github.com/softsrv/light-party/internal/http/middleware"
 )
 
 // userServicer defines the subset of app.UserService that SessionHandler requires.
 // Accepting an interface makes the handler independently testable.
 type userServicer interface {
-	ListSessions(ctx context.Context, userID uuid.UUID) ([]db.RefreshToken, error)
-	RevokeSession(ctx context.Context, userID, tokenID uuid.UUID) (db.RefreshToken, error)
+	ListSessions(ctx context.Context, userID uuid.UUID) ([]app.Session, error)
+	RevokeSession(ctx context.Context, userID, tokenID uuid.UUID, rawRefreshToken string) (app.Session, bool, error)
 }
 
 // SessionHandler groups session management HTTP handlers.
@@ -72,7 +70,11 @@ func (h *SessionHandler) RevokeSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	revoked, err := h.users.RevokeSession(r.Context(), user.ID, tokenID)
+	var refreshToken string
+	if cookie, cookieErr := r.Cookie("refresh_token"); cookieErr == nil {
+		refreshToken = cookie.Value
+	}
+	_, current, err := h.users.RevokeSession(r.Context(), user.ID, tokenID, refreshToken)
 	if err != nil {
 		if errors.Is(err, app.ErrForbidden) || errors.Is(err, app.ErrTokenNotFound) {
 			http.Error(w, "Not Found", http.StatusNotFound)
@@ -86,19 +88,19 @@ func (h *SessionHandler) RevokeSession(w http.ResponseWriter, r *http.Request) {
 	// If the user just revoked their own current session, clear cookies and
 	// force a login. The JWT is still technically valid until it expires, but
 	// this prevents the browser from continuing to use a revoked session.
-	if cookie, cookieErr := r.Cookie("refresh_token"); cookieErr == nil {
-		if auth.CompareTokenHash(cookie.Value, revoked.TokenHash) {
-			clearAuthCookies(w, h.secure)
-			w.Header().Set("HX-Redirect", "/login")
-			w.WriteHeader(http.StatusOK)
-			return
-		}
+	if current {
+		clearAuthCookies(w, h.secure)
+		w.Header().Set("HX-Redirect", "/login")
+		w.WriteHeader(http.StatusOK)
+		return
 	}
 
 	// Return updated session list fragment for HTMX swap.
 	sessions, err := h.users.ListSessions(r.Context(), user.ID)
 	if err != nil {
 		slog.ErrorContext(r.Context(), "list sessions after revoke", "user_id", user.ID, "error", err)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
 	}
 	h.renderer.Partial(w, http.StatusOK, "partials/session-list.html", map[string]any{
 		"Sessions": sessions,

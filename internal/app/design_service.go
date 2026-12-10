@@ -36,9 +36,21 @@ type Placement struct {
 	Y2      float64 `json:"y2"`
 }
 
+// Design is the metadata for an owned photo design.
+type Design struct {
+	ID      uuid.UUID
+	UserID  uuid.UUID
+	PhotoID uuid.UUID
+	Name    string
+}
+
+func designFromDB(row db.Design) Design {
+	return Design{ID: row.ID, UserID: row.UserID, PhotoID: row.PhotoID, Name: row.Name}
+}
+
 // EditorDesign pairs an owned design with its decoded layout.
 type EditorDesign struct {
-	db.Design
+	Design
 	Layout []Placement
 }
 
@@ -72,30 +84,30 @@ func normalizeDesignName(name string) (string, error) {
 // same name returns the existing design, leaving its name and layout unchanged.
 // Reusing a spent key with a different name returns ErrDesignSubmissionReused
 // and creates nothing, so a stale form never silently opens the old design.
-func (s *DesignService) Create(ctx context.Context, userID, photoID, submissionKey uuid.UUID, name string) (db.Design, error) {
+func (s *DesignService) Create(ctx context.Context, userID, photoID, submissionKey uuid.UUID, name string) (Design, error) {
 	name, err := normalizeDesignName(name)
 	if err != nil || submissionKey == uuid.Nil {
-		return db.Design{}, ErrDesignInvalid
+		return Design{}, ErrDesignInvalid
 	}
 	design, err := s.queries.CreateDesign(ctx, db.CreateDesignParams{
 		UserID: userID, PhotoID: photoID, Name: name, SubmissionKey: submissionKey,
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
-		return db.Design{}, ErrDesignNotFound
+		return Design{}, ErrDesignNotFound
 	}
 	// A deletion racing the INSERT's photo SELECT can surface via a foreign key.
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && pgErr.Code == "23503" &&
 		(pgErr.ConstraintName == "designs_photo_owner_fkey" || pgErr.ConstraintName == "designs_user_id_fkey") {
-		return db.Design{}, ErrDesignNotFound
+		return Design{}, ErrDesignNotFound
 	}
 	if err != nil {
-		return db.Design{}, fmt.Errorf("create design: %w", err)
+		return Design{}, fmt.Errorf("create design: %w", err)
 	}
 	if err := checkReplay(design, name); err != nil {
-		return db.Design{}, err
+		return Design{}, err
 	}
-	return design, nil
+	return designFromDB(design), nil
 }
 
 // checkReplay accepts the row CreateDesign returned only when it carries the
@@ -120,7 +132,7 @@ func (s *DesignService) Get(ctx context.Context, userID, designID uuid.UUID) (Ed
 	if err := json.Unmarshal(design.Placements, &layout); err != nil {
 		return EditorDesign{}, fmt.Errorf("decode stored placements: %w", err)
 	}
-	return EditorDesign{Design: design, Layout: layout}, nil
+	return EditorDesign{Design: designFromDB(design), Layout: layout}, nil
 }
 
 // SavePlacements replaces the complete layout of an owned design in one update.
@@ -168,7 +180,7 @@ func validatePlacements(layout []Placement) error {
 }
 
 // List returns the user's designs for a photo. An owned photo may have no designs.
-func (s *DesignService) List(ctx context.Context, userID, photoID uuid.UUID) ([]db.Design, error) {
+func (s *DesignService) List(ctx context.Context, userID, photoID uuid.UUID) ([]Design, error) {
 	_, err := s.queries.GetPhotoForUser(ctx, db.GetPhotoForUserParams{ID: photoID, UserID: userID})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrDesignNotFound
@@ -180,5 +192,9 @@ func (s *DesignService) List(ctx context.Context, userID, photoID uuid.UUID) ([]
 	if err != nil {
 		return nil, fmt.Errorf("list designs: %w", err)
 	}
-	return designs, nil
+	result := make([]Design, len(designs))
+	for i, design := range designs {
+		result[i] = designFromDB(design)
+	}
+	return result, nil
 }

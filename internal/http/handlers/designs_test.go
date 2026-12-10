@@ -12,7 +12,6 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/softsrv/light-party/internal/app"
-	"github.com/softsrv/light-party/internal/db"
 	"github.com/softsrv/light-party/internal/http/handlers"
 	"github.com/softsrv/light-party/internal/http/middleware"
 )
@@ -24,8 +23,8 @@ type placementSaveStub struct {
 }
 
 type unusedDesignMethods interface {
-	List(context.Context, uuid.UUID, uuid.UUID) ([]db.Design, error)
-	Create(context.Context, uuid.UUID, uuid.UUID, uuid.UUID, string) (db.Design, error)
+	List(context.Context, uuid.UUID, uuid.UUID) ([]app.Design, error)
+	Create(context.Context, uuid.UUID, uuid.UUID, uuid.UUID, string) (app.Design, error)
 	Get(context.Context, uuid.UUID, uuid.UUID) (app.EditorDesign, error)
 }
 
@@ -38,12 +37,12 @@ type createListStub struct {
 	createErr error
 }
 
-func (s createListStub) List(context.Context, uuid.UUID, uuid.UUID) ([]db.Design, error) {
-	return []db.Design{{ID: uuid.New(), Name: "Roof line"}}, nil
+func (s createListStub) List(context.Context, uuid.UUID, uuid.UUID) ([]app.Design, error) {
+	return []app.Design{{ID: uuid.New(), Name: "Roof line"}}, nil
 }
 
-func (s createListStub) Create(context.Context, uuid.UUID, uuid.UUID, uuid.UUID, string) (db.Design, error) {
-	return db.Design{}, s.createErr
+func (s createListStub) Create(context.Context, uuid.UUID, uuid.UUID, uuid.UUID, string) (app.Design, error) {
+	return app.Design{}, s.createErr
 }
 
 func (s createListStub) SavePlacements(context.Context, uuid.UUID, uuid.UUID, []app.Placement) error {

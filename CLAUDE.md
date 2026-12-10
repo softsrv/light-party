@@ -59,15 +59,14 @@ Inside the stack, `DATABASE_URL`/`SMTP_*` are fixed to the container network and
 
 ### Layer flow
 
+```mermaid
+graph TD
+  H[HTTP handlers / middleware / router] --> S[Service layer internal/app/]
+  S --> D[DB layer internal/db/ - sqlc-generated, pgx/v5]
+  H -. forbidden, guarded by layering test .-> D
 ```
-HTTP handlers (internal/http/handlers/)
-    ↓
-Service layer (internal/app/)          ← business logic + orchestration
-    ↓
-DB layer (internal/db/)                ← sqlc-generated, pgx/v5 driver
-    ↑
-Middleware (internal/http/middleware/)  ← auth, rate limiting, security headers, body limit, logging, request ID
-```
+
+The HTTP layer depends on app-owned domain types; database row types stay in the service and repository layers.
 
 ### Key packages
 
@@ -75,6 +74,7 @@ Middleware (internal/http/middleware/)  ← auth, rate limiting, security header
 |---|---|
 | `internal/app/` | `AuthService`, `UserService`, `PhotoService`, `DesignService` — account flows, photos and owner-scoped designs |
 | `internal/auth/` | JWT issue/validate, token hashing (SHA-256), refresh/reset/verification token generation |
+| `internal/catalog/` | Built-in light catalog: styles, colours, bulb sizes and strand lengths compiled into the app; read directly by the `/catalog` handler (no service, no DB) |
 | `internal/db/` | sqlc-generated repository code; never edit by hand — regenerate with `make sqlc-generate` |
 | `internal/email/` | `Mailer` interface + `SMTPMailer` impl + `NoopMailer` for tests; email templates |
 | `internal/http/` | Router wiring in `router.go`; handlers and middleware in sub-packages |

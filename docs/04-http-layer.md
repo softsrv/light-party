@@ -72,6 +72,7 @@ Protected routes (auth middleware applied):
 
 Verified account required:
   GET  /dashboard                 → house photo gallery
+  GET  /catalog                   → built-in light catalog page (reads internal/catalog)
   POST /photos                    → upload a photo
   GET  /photos/{id}               → serve an owned photo
   DELETE /photos/{id}             → delete an owned photo and its designs
@@ -160,6 +161,14 @@ This JSON route returns explanatory plain-text errors, not HTMX fragments: 400 f
 | `HandleLiveness` | GET | `/health` | Always 200 OK |
 | `HandleReadiness` | GET | `/ready` | 200 if DB ping succeeds; 503 otherwise |
 
+### `handlers/catalog.go`
+
+The catalog is fixed data compiled into the app, so this handler reads `internal/catalog` directly (no service layer).
+
+| Handler | Method | Path | Description |
+|---|---|---|---|
+| `CatalogHandler.Page` | GET | `/catalog` | Render every built-in light; redirect to `/login` when no user is in context |
+
 ---
 
 ## Service Layer (`internal/app/`)
@@ -186,14 +195,24 @@ AuthService
 UserService
   ├── GetByID(ctx, id) → (User, error)
   ├── ListSessions(ctx, userID) → ([]Session, error)
-  └── RevokeSession(ctx, userID, tokenID) → error
+  ├── RevokeSession(ctx, userID, tokenID, rawRefreshToken) → (Session, bool, error)
+  └── DeleteAccount(ctx, userID) → error
+```
+
+### `PhotoService`
+
+```
+PhotoService
+  Upload(ctx, userID, reader) → (Photo, error)
+  List(ctx, userID) → ([]Photo, error)
+  Open(ctx, userID, photoID) → (Photo, reader, error)
 ```
 
 ### `DesignService`
 
 `List(ctx, userID, photoID)`, `Create(ctx, userID, photoID, submissionKey, name)`, `Get(ctx, userID, designID)`, and `SavePlacements(ctx, userID, designID, layout)` scope each operation to the current user. Create trims and validates the name (at most 100 Unicode code points) and returns the original design on a replay of the same form (same key and name); a spent key with a different name returns `ErrDesignSubmissionReused` and creates nothing. Save validates the complete layout before issuing a single owner-scoped update with a database deadline; it does not retry on failure.
 
-Services receive a `*db.Queries` instance (or a DB transaction factory) via constructor injection. They never accept raw `http.Request` objects — they work only with typed Go values.
+Services receive repository dependencies via constructor injection. They map database rows to app-owned types such as `app.User`, `app.Session`, `app.Photo`, and `app.Design` before returning them to the HTTP layer. Middleware uses `UserService.GetByID` for authenticated requests. The `RevokeSession` boolean tells the handler whether to clear the auth cookies; the token hash stays inside the service. Services never accept raw `http.Request` objects.
 
 ---
 
