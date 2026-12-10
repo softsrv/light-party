@@ -4272,9 +4272,18 @@ var (
 	// idPairRe finds a numeric uid:gid pair by its shape alone, so a pair
 	// with no UID, GID or USER keyword (`65532:65532`, `--user 1000:1000`)
 	// is checked too; idPairs drops a pair that is part of a larger token.
-	idPairRe   = regexp.MustCompile(`\d+:\d+`)
-	entryRe    = regexp.MustCompile(`\bENTRYPOINT\s*(\[[^\]]*\])`)
-	buildOutRe = regexp.MustCompile(`\bgo build\b.*?\s-o\s+(\S+)`)
+	idPairRe = regexp.MustCompile(`\d+:\d+`)
+	// dockerUserFlagRe matches Docker's user flag by its own (pflag)
+	// grammar: --user X, --user=X, -u X, -u=X or -uX, X being UID or
+	// UID:GID, so a UID-only flag is a user value too.
+	dockerUserFlagRe = regexp.MustCompile(`(?:^|[\s"'(\[])(?:--user(?:=|\s+)|-u(?:=|\s+)?)(\d+)(?::(\d+))?\b`)
+	// dockerPublishFlagRe matches Docker's publish flag and its argument
+	// (-p X, -p=X, -pX, --publish X, --publish=X), X starting as a port
+	// spec does (8080:8080, 127.0.0.1:8080:80, [::1]:8080:80): a port
+	// mapping, never a uid:gid pair.
+	dockerPublishFlagRe = regexp.MustCompile(`(?:^|[\s"'(\[])(?:--publish(?:=|\s+)|-p(?:=|\s+)?)[\d\[][^\s"'` + "`" + `]*`)
+	entryRe             = regexp.MustCompile(`\bENTRYPOINT\s*(\[[^\]]*\])`)
+	buildOutRe          = regexp.MustCompile(`\bgo build\b.*?\s-o\s+(\S+)`)
 	// imageRefRe matches an image reference repo:tag as a whole word: a
 	// lowercase repository path not preceded by a path, URL or option
 	// character, and the full tag up to its last word character, so
@@ -4497,6 +4506,31 @@ func idPairs(s string) []string {
 		out = append(out, s[r[0]:r[1]])
 	}
 	return out
+}
+
+// dockerUserValues returns the UID and GID ("" when absent) of each Docker
+// user flag in s, and s with every user flag and publish flag (and its
+// argument) blanked, so the keyword and bare-pair rules neither read a
+// user flag twice nor read a published port mapping as a uid:gid pair.
+func dockerUserValues(s string) (users [][2]string, rest string) {
+	b := []byte(s)
+	blank := func(r []int) {
+		for i := r[0]; i < r[1]; i++ {
+			b[i] = ' '
+		}
+	}
+	for _, m := range dockerUserFlagRe.FindAllStringSubmatchIndex(s, -1) {
+		u := [2]string{s[m[2]:m[3]], ""}
+		if m[4] >= 0 {
+			u[1] = s[m[4]:m[5]]
+		}
+		users = append(users, u)
+		blank(m[:2])
+	}
+	for _, m := range dockerPublishFlagRe.FindAllStringIndex(s, -1) {
+		blank(m)
+	}
+	return users, string(b)
 }
 
 func isWordByte(b byte) bool {
@@ -4953,12 +4987,18 @@ func checkInfraCode(doc, dockerfile, makefile string, checklist []checklistItem)
 				bad("doc says %s %s, the Dockerfile USER sets %q", u[1], u[2], want)
 			}
 		}
-		for _, u := range userRe.FindAllStringSubmatch(e, -1) {
+		users, rest := dockerUserValues(e)
+		for _, u := range users {
+			if u[0] != d.uid || (u[1] != "" && u[1] != d.gid) {
+				bad("doc says docker user flag %s:%s, the Dockerfile USER is %s:%s (UID %s)", u[0], u[1], d.uid, d.gid, d.uid)
+			}
+		}
+		for _, u := range userRe.FindAllStringSubmatch(rest, -1) {
 			if u[1] != d.uid || (u[2] != "" && u[2] != d.gid) {
 				bad("doc says USER %s:%s, the Dockerfile USER is %s:%s", u[1], u[2], d.uid, d.gid)
 			}
 		}
-		for _, pr := range idPairs(e) {
+		for _, pr := range idPairs(rest) {
 			if pr != d.uid+":"+d.gid {
 				bad("doc says user %s, the Dockerfile USER is %s:%s", pr, d.uid, d.gid)
 			}
@@ -5279,6 +5319,15 @@ func TestInfraMatchesCode(t *testing.T) {
 		"urls, volumes and ports are not images": doc("The container runs", "See ^https://h.example:8443/x^, ^demo-photos:/srv/data^, ^postgres://u@h:5432/db^. The container runs"),
 		"colon numbers inside a token are not user IDs": doc("The container runs",
 			"See ^127.0.0.1:8080^, ^[::1]:8080^, ^1.2:3^, ^1:2:3^ and ^0x10:20^. The container runs"),
+		// Docker's publish flag takes a port mapping, never a uid:gid
+		// pair: each form Docker accepts, as the Makefile's docker-run
+		// recipe writes it (-p 8080:8080), in a table cell and a fence.
+		"publish flag in a table cell": doc("| ^GET /health^ | Always 200 |",
+			"| ^GET /health^ | Always 200 |\n| ^PORT^ | default 8080, published with ^-p 8080:8080^ or ^--publish 9090:9090^ |"),
+		"publish flag in a docker run fence": doc("## Production Deployment Checklist\n",
+			"~~~bash\ndocker run --rm -d \\\n  --env-file .env \\\n  -p 8080:8080 \\\n  --publish 9090:9090 --publish=7070:7070 -p=6060:6060 -p5050:5050 \\\n  -p 127.0.0.1:8081:8081 \\\n  demo:prod\n~~~\n\n## Production Deployment Checklist\n"),
+		"docker user flag with the Dockerfile user": doc("The container runs",
+			"Use ^--user 4242^, ^--user=4242:4243^, ^-u 4242:4243^ or ^-u=4242^. The container runs"),
 		"checklist names a host-only target":    approving(doc(app, app+"\n- Run ^clean^ and ^make build^"), "Run clean and make build"),
 		"checklist item emphasis and wrapping":  doc("how this is done is not decided yet", "how this is done\n  is **not decided yet**"),
 		"checklist item hidden comment":         doc("(see [Release](#release))", "(see [Release](#release))<!-- run migrate on the host -->"),
@@ -5302,16 +5351,29 @@ func TestInfraMatchesCode(t *testing.T) {
 		"USER gid in fence": doc("USER 4242:4243", "USER 4242:1000"),
 		// A uid:gid pair is a user ID by its shape, with or without a
 		// keyword, in a fence, a code span, prose or a table cell.
-		"bare uid:gid in fence":        doc("  USER 4242:4243\n", "  USER 4242:4243\n  Run as 1000:1000\n"),
-		"bare uid:gid in code span":    doc("The container runs", "The container (^1000:1000^) runs"),
-		"bare uid:gid in prose":        doc("The container runs", "It runs as 1000:1000. The container runs"),
-		"bare uid:gid in table cell":   doc("run inside the dev app container", "run as 1000:1000"),
-		"bare uid:gid gid only stale":  doc("The container runs", "The container (^4242:1000^) runs"),
-		"bare uid:gid via --user":      doc("The container runs", "Use ^docker run --user 1000:4243^. The container runs"),
-		"lowercase uid in prose":       doc("The container runs", "It runs as uid 1000. The container runs"),
-		"code USER changed, bare pair": {swap(goodInfraDoc, "  USER 4242:4243\n", "  Run as 4242:4243\n"), swap(goodDockerfile, "USER 4242:4243", "USER 4242:5000"), goodMakefile, nil},
-		"UID in code span":             doc("The container runs", "The container (^UID 1000^) runs"),
-		"UID in table cell":            doc("run inside the dev app container", "run as UID 1000"),
+		"bare uid:gid in fence":       doc("  USER 4242:4243\n", "  USER 4242:4243\n  Run as 1000:1000\n"),
+		"bare uid:gid in code span":   doc("The container runs", "The container (^1000:1000^) runs"),
+		"bare uid:gid in prose":       doc("The container runs", "It runs as 1000:1000. The container runs"),
+		"bare uid:gid in table cell":  doc("run inside the dev app container", "run as 1000:1000"),
+		"bare uid:gid gid only stale": doc("The container runs", "The container (^4242:1000^) runs"),
+		"bare uid:gid via --user":     doc("The container runs", "Use ^docker run --user 1000:4243^. The container runs"),
+		// Docker's user flag in every form it accepts, UID only or
+		// UID:GID, is a user value checked against the Dockerfile USER.
+		"user flag --user uid":          doc("The container runs", "Use ^docker run --user 1000 demo:prod^. The container runs"),
+		"user flag --user=uid":          doc("The container runs", "Use ^docker run --user=1000 demo:prod^. The container runs"),
+		"user flag --user=uid:gid":      doc("The container runs", "Use ^docker run --user=1000:4243 demo:prod^. The container runs"),
+		"user flag --user=gid stale":    doc("The container runs", "Use ^docker run --user=4242:1000 demo:prod^. The container runs"),
+		"user flag -u uid":              doc("The container runs", "Use ^docker run -u 1000 demo:prod^. The container runs"),
+		"user flag -u uid:gid":          doc("The container runs", "Use ^docker run -u 1000:1000 demo:prod^. The container runs"),
+		"user flag -u=uid":              doc("The container runs", "Use ^docker run -u=1000 demo:prod^. The container runs"),
+		"user flag -u=uid:gid":          doc("The container runs", "Use ^docker run -u=1000:4243 demo:prod^. The container runs"),
+		"user flag --user=uid in fence": doc("## Production Deployment Checklist\n", "~~~\ndocker run --rm --user=1000 -p 8080:8080 demo:prod\n~~~\n\n## Production Deployment Checklist\n"),
+		"user flag -u uid in prose":     doc("The container runs", "Run it with -u 1000 if needed. The container runs"),
+		"user flag in a table cell":     doc("run inside the dev app container", "run inside the dev app container with ^--user=1000^"),
+		"lowercase uid in prose":        doc("The container runs", "It runs as uid 1000. The container runs"),
+		"code USER changed, bare pair":  {swap(goodInfraDoc, "  USER 4242:4243\n", "  Run as 4242:4243\n"), swap(goodDockerfile, "USER 4242:4243", "USER 4242:5000"), goodMakefile, nil},
+		"UID in code span":              doc("The container runs", "The container (^UID 1000^) runs"),
+		"UID in table cell":             doc("run inside the dev app container", "run as UID 1000"),
 		"UID in checklist": {swap(goodInfraDoc, "Container runs as UID 4242", "Container runs as UID 1000"), goodDockerfile, goodMakefile,
 			[]checklistItem{fixtureChecklist[0], fixtureChecklist[1], {text: "Container runs as UID 1000"}}},
 		"UID in indented code":                doc("The container runs", "    UID 1000\n\nThe container runs"),
@@ -5522,6 +5584,11 @@ func TestInfraMatchesCode(t *testing.T) {
 			{bad["bare uid:gid in code span"], []string{"doc says user 1000:1000", "4242:4243"}, []string{"approvedChecklist"}},
 			{bad["bare uid:gid gid only stale"], []string{"doc says user 4242:1000", "4242:4243"}, nil},
 			{bad["code USER changed, bare pair"], []string{"doc says user 4242:4243", "4242:5000"}, nil},
+			// A UID-only Docker user flag in its equals form names the
+			// doc value and the Dockerfile's UID.
+			{bad["user flag --user=uid"], []string{"doc says docker user flag 1000:", "UID 4242"}, []string{"approvedChecklist"}},
+			{bad["user flag -u uid"], []string{"doc says docker user flag 1000:", "UID 4242"}, []string{"approvedChecklist"}},
+			{bad["user flag --user=gid stale"], []string{"doc says docker user flag 4242:1000", "4242:4243"}, nil},
 			// A comment hides the binary path; the fixture fails on the
 			// missing path, not on raw HTML.
 			{bad["runtime binary path only in comment"], []string{"does not state the runtime binary path /app/demo"}, []string{"raw HTML"}},
