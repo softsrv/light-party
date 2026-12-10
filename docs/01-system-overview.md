@@ -87,7 +87,7 @@ Cross-cutting concerns (auth, logging, security headers, body-size limit, rate l
 │       │   ├── auth.go          # Login, register, logout, refresh, reset handlers
 │       │   ├── sessions.go      # Session list and revocation handlers
 │       │   ├── photos.go        # Photo gallery, upload, serving and deletion
-│       │   ├── designs.go       # List, create, reopen and save named designs
+│       │   ├── designs.go       # List, create, edit and save named designs
 │       │   ├── catalog.go       # /catalog page: lists internal/catalog
 │       │   └── health.go        # /health (liveness), /ready (readiness) endpoints
 │       │
@@ -99,7 +99,7 @@ Cross-cutting concerns (auth, logging, security headers, body-size limit, rate l
 │   │   ├── dashboard.html       # House photo gallery
 │   │   ├── designs/
 │   │   │   ├── list.html        # Designs for a photo and the create form
-│   │   │   └── editor.html      # Saved design name and its photo
+│   │   │   └── editor.html      # Design name, photo with editable placement overlay, light picker and Save
 │   │   ├── auth/
 │   │   │   ├── login.html
 │   │   │   ├── register.html
@@ -109,13 +109,16 @@ Cross-cutting concerns (auth, logging, security headers, body-size limit, rate l
 │   │   └── partials/            # HTMX swap targets (form errors, flash messages)
 │   │       ├── error.html
 │   │       ├── flash.html
-│   │       └── light-catalog.html # Catalog table; reusable, no scripts
+│   │       ├── light-catalog.html # Catalog table; reusable, no scripts
+│   │       └── light-picker.html  # Catalog lights the design editor places
 │   │
 │   └── static/
 │       ├── css/
 │       │   └── app.css          # Tailwind input file (source); output goes to dist/
 │       └── js/
-│           └── app.js           # Minimal JS: HTMX config, token-refresh listener
+│           ├── app.js           # Minimal JS: HTMX config, token-refresh listener
+│           ├── design-marks.js  # Design editor mark builder (runs, rings, delete controls); a Go test compares it with the server's markup
+│           └── design-editor.js # Design editor: place, move, stretch and delete lights on the photo, Save
 │
 ├── db/
 │   ├── migrations/              # golang-migrate numbered SQL files

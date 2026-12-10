@@ -113,11 +113,11 @@ Users upload house photos on the dashboard (`POST /photos`, multipart field `pho
 - **Ownership**: every query is scoped by `user_id`; another user's photo returns 404, not 403. Responses are `Cache-Control: private`.
 - **Uploads stream** via `r.MultipartReader()` (no memory/temp-file buffering). `POST /photos` gets a larger body limit through `BodyLimitWithOverrides`, and the handler extends its read deadline past the server's 10s `ReadTimeout`.
 - **Account deletion** removes blobs after the cascade deletes rows; blob delete failures are logged, not fatal (orphaned blobs are harmless).
-- **CSP**: `hx-on` attributes need eval and are blocked; put JS behaviour in `web/static/js/app.js` (e.g. `data-reset-on-success`).
+- **CSP**: `hx-on` attributes and inline scripts are blocked; put JS behaviour in `web/static/js/app.js` (e.g. `data-reset-on-success`), or, for one page, in its own static file loaded with `<script src defer>` (the design editor's `design-editor.js`).
 
 ### Designs
 
-From the gallery, a verified owner can list and create named designs at `GET` and `POST /photos/{id}/designs`, and reopen one on its photo at `GET /designs/{id}`. Foreign IDs return 404. Replaying the same create form opens the original design; a fresh form can create another. Deleting the photo or account cascades to its designs.
+From the gallery, a verified owner can list and create named designs at `GET` and `POST /photos/{id}/designs`, and open one on its photo at `GET /designs/{id}`, where `web/static/js/design-editor.js` lets them drag or click catalog lights onto the photo, move, stretch (by the end rings) and delete them, and Save (`PUT /designs/{id}`, 204). The server refuses an unknown catalog light or a coordinate outside 0..1 and stores coordinates rounded to four decimals. Foreign IDs return 404. Replaying the same create form opens the original design; a fresh form can create another. Deleting the photo or account cascades to its designs.
 
 ### Rate limiting
 

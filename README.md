@@ -1,6 +1,6 @@
 # Light Party
 
-Upload a photo of the front of your house. Light Party will help you find holiday light displays that fit it, show the lights on your real photo, and link to matching Amazon products of the right colour, length and size. Today you can upload exterior photos, browse the built-in light catalog, create named designs, and reopen their saved layouts. Drag-and-drop placement and the other tools below are still planned, and they cover the outside of the house only (see [Goals](#goals) and [Non-goals](#non-goals)).
+Upload a photo of the front of your house. Light Party will help you find holiday light displays that fit it, show the lights on your real photo, and link to matching Amazon products of the right colour, length and size. Today you can upload exterior photos, browse the built-in light catalog, create named designs, place lights from the catalog on a photo by drag and drop, move, stretch and delete them, and save and reopen the layout. The other tools below are still planned, and they cover the outside of the house only (see [Goals](#goals) and [Non-goals](#non-goals)).
 
 This README is the single source for what Light Party is for. [CLAUDE.md](CLAUDE.md) and [docs/01-system-overview.md](docs/01-system-overview.md) link here instead of repeating it.
 
@@ -11,11 +11,10 @@ This README is the single source for what Light Party is for. [CLAUDE.md](CLAUDE
 - Sign up, log in and manage your account (email verification, password reset, sessions).
 - Upload a photo of your house (JPEG, PNG or WebP; the size and per-user count limits are set by `PHOTO_MAX_MB` and `PHOTO_MAX_PER_USER`, read in `cmd/app/main.go`), view it and delete it. Routes: `POST /photos`, `GET /photos/{id}`, `DELETE /photos/{id}` (`internal/http/router.go`).
 - Browse the built-in light catalog: every style (C9, mini, icicle, net), colour, bulb size and strand length, with a colour swatch. Route: `GET /catalog` (verified users only). The data lives in the `internal/catalog` package, compiled into the app.
-- Create and reopen several named designs per exterior photo from the gallery. The editor displays saved placements as read-only marks. Routes: `GET /photos/{id}/designs`, `POST /photos/{id}/designs`, `GET /designs/{id}`, `PUT /designs/{id}` (replace the layout with JSON). Only the photo owner can access its designs; deleting the photo deletes its designs.
+- Create and reopen several named designs per exterior photo from the gallery. In the editor you drag a catalog light onto the photo (or select it and click the photo), then move it, drag its end rings to stretch it, or delete it with its × control, and press Save. Routes: `GET /photos/{id}/designs`, `POST /photos/{id}/designs`, `GET /designs/{id}`, `PUT /designs/{id}` (replace the layout with JSON; the server refuses a light that is not in the catalog or a point outside the photo, and keeps coordinates to four decimals). Only the photo owner can access its designs; deleting the photo deletes its designs.
 
 **Planned (light design tools):**
 
-- Place lights on a real photo of the exterior of your house by drag and drop.
 - Work out the dimensions from one measurement you give.
 - Get links to matching Amazon products.
 

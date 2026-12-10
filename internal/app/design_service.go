@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"github.com/softsrv/light-party/internal/catalog"
 	"github.com/softsrv/light-party/internal/db"
 )
 
@@ -23,11 +24,13 @@ const MaxDesignNameLength = 100
 const (
 	MaxDesignPlacements = 256
 	MaxLightIDBytes     = 128
-	designSaveTimeout   = 3 * time.Second
+	// coordinateScale rounds saved coordinates to four decimal places.
+	coordinateScale   = 1e4
+	designSaveTimeout = 3 * time.Second
 )
 
 // Placement describes a light segment on the full photo, in fractions of its width and height.
-// LightID is opaque until the catalog is introduced.
+// LightID is the ID of a light in the built-in catalog.
 type Placement struct {
 	LightID string  `json:"light_id"`
 	X1      float64 `json:"x1"`
@@ -140,7 +143,7 @@ func (s *DesignService) SavePlacements(ctx context.Context, userID, designID uui
 	if err := validatePlacements(layout); err != nil {
 		return err
 	}
-	encoded, err := json.Marshal(layout)
+	encoded, err := json.Marshal(normalizePlacements(layout))
 	if err != nil {
 		return fmt.Errorf("encode placements: %w", err)
 	}
@@ -159,6 +162,29 @@ func (s *DesignService) SavePlacements(ctx context.Context, userID, designID uui
 	return nil
 }
 
+// normalizePlacements returns a copy of layout with every coordinate rounded to
+// four decimal places and negative zero stored as 0. Order is untouched.
+// It expects a layout that passed validatePlacements.
+func normalizePlacements(layout []Placement) []Placement {
+	out := make([]Placement, len(layout))
+	for i, p := range layout {
+		out[i] = Placement{
+			LightID: p.LightID,
+			X1:      roundCoordinate(p.X1), Y1: roundCoordinate(p.Y1),
+			X2: roundCoordinate(p.X2), Y2: roundCoordinate(p.Y2),
+		}
+	}
+	return out
+}
+
+func roundCoordinate(v float64) float64 {
+	v = math.Round(v*coordinateScale) / coordinateScale
+	if v == 0 {
+		return 0 // folds -0 into +0
+	}
+	return v
+}
+
 func validatePlacements(layout []Placement) error {
 	if layout == nil {
 		return fmt.Errorf("%w: placements must be an array", ErrDesignPlacementsInvalid)
@@ -169,6 +195,9 @@ func validatePlacements(layout []Placement) error {
 	for i, p := range layout {
 		if strings.TrimSpace(p.LightID) == "" || len(p.LightID) > MaxLightIDBytes || !utf8.ValidString(p.LightID) || strings.ContainsRune(p.LightID, 0) {
 			return fmt.Errorf("%w: placement %d light_id must be nonblank UTF-8, at most %d bytes, and contain no NUL", ErrDesignPlacementsInvalid, i+1, MaxLightIDBytes)
+		}
+		if _, ok := catalog.Get(p.LightID); !ok {
+			return fmt.Errorf("%w: placement %d light_id %q is not in the light catalog", ErrDesignPlacementsInvalid, i+1, p.LightID)
 		}
 		for _, coord := range [...]float64{p.X1, p.Y1, p.X2, p.Y2} {
 			if math.IsNaN(coord) || coord < 0 || coord > 1 {

@@ -142,7 +142,7 @@ Each design stores a UUID, `user_id`, `photo_id`, `name`, `submission_key`, non-
 
 The unique key `(user_id, photo_id, submission_key)` makes repeated create submissions return the original design without replacing its name or placements. A fresh form can create a different design for the same photo.
 
-`placements` is an ordered array of segments, each containing `light_id` and `x1`, `y1`, `x2`, `y2` as fractions of the uncropped photo. A save replaces the entire array in a single update scoped by `(id, user_id)`; `[]` clears it. Concurrent saves use last-writer-wins replacement, not a merge. Replaying the same layout succeeds without changing `updated_at`.
+`placements` is an ordered array of segments, each containing `light_id` (the ID of a catalog light) and `x1`, `y1`, `x2`, `y2` as fractions of the uncropped photo, rounded to four decimals when saved. A save replaces the entire array in a single update scoped by `(id, user_id)`; `[]` clears it. Concurrent saves use last-writer-wins replacement, not a merge. Replaying the same layout succeeds without changing `updated_at`.
 
 ---
 

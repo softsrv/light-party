@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/softsrv/light-party/internal/app"
+	"github.com/softsrv/light-party/internal/catalog"
 	"github.com/softsrv/light-party/internal/http/middleware"
 )
 
@@ -36,19 +37,86 @@ type designEditorPage struct {
 	User   app.User
 	Design app.EditorDesign
 	Marks  []placementMark
+	// Lights is the picker's content: every built-in catalog light.
+	Lights []catalog.Light
+	// MaxPlacements is the most lights a layout may hold; the script stops there.
+	MaxPlacements int
+	// LayoutJSON is the saved layout the editor script starts from, in the
+	// same shape the save route accepts.
+	LayoutJSON string
+	// Geometry sizes the server-drawn marks; GeometryJSON is the same value
+	// rendered for design-editor.js, which draws marks from it and keeps no
+	// copy of its own.
+	Geometry     markGeometry
+	GeometryJSON string
+}
+
+// markGeometry is the one owner of an editor mark's sizes, in screen pixels:
+// the template draws with these fields and the script reads them from the
+// page (data-mark-geometry), so the two renderers cannot drift apart.
+type markGeometry struct {
+	DotR       int `json:"dot_r"`       // a single point's dot radius
+	RunStroke  int `json:"run_stroke"`  // a line run's stroke width
+	RingR      int `json:"ring_r"`      // an end handle ring's radius
+	RingStroke int `json:"ring_stroke"` // its stroke width; it is hit from RingR-RingStroke/2 to RingR+RingStroke/2
+	ControlR   int `json:"control_r"`   // the delete control's radius
+	// DeleteOffset is how far, on each axis, the delete control sits from
+	// end 2, on the side away from end 1. DeleteTieX and DeleteTieY are the
+	// side (+1 right or down, -1 left or up) when the ends share that axis.
+	DeleteOffset int `json:"delete_offset"`
+	DeleteTieX   int `json:"delete_tie_x"`
+	DeleteTieY   int `json:"delete_tie_y"`
+}
+
+// editorMarkGeometry gives a single point its delete control right and up.
+var editorMarkGeometry = markGeometry{
+	DotR: 3, RunStroke: 4, RingR: 6, RingStroke: 6, ControlR: 9,
+	DeleteOffset: 18, DeleteTieX: 1, DeleteTieY: -1,
+}
+
+// deleteOffset returns the delete control's pixel offset from end 2: on the
+// side away from end 1 on each axis, or the tie side where the ends share an
+// axis. The control is then at least DeleteOffset from end 1 on an axis, and
+// the run's nearest point to it is end 2, so it never covers the run or
+// either end handle.
+func (g markGeometry) deleteOffset(x1, y1, x2, y2 float64) (dx, dy int) {
+	return awaySide(x1, x2, g.DeleteTieX) * g.DeleteOffset, awaySide(y1, y2, g.DeleteTieY) * g.DeleteOffset
+}
+
+func awaySide(a, b float64, tie int) int {
+	switch {
+	case b > a:
+		return 1
+	case b < a:
+		return -1
+	default:
+		return tie
+	}
 }
 
 type placementMark struct {
-	X1, Y1, X2, Y2 float64
-	Dot            bool
+	LightID string
+	Hex     string // the catalog colour; empty for a light the catalog does not know
+	// X1..Y2 are percentages of the photo for drawing; RX1..RY2 are the stored
+	// fractions, carried to the script as data attributes.
+	X1, Y1, X2, Y2     float64
+	RX1, RY1, RX2, RY2 float64
+	Dot                bool
+	// DX, DY are the delete control's pixel offset from end 2.
+	DX, DY int
 }
 
 func placementMarks(layout []app.Placement) []placementMark {
 	marks := make([]placementMark, 0, len(layout))
 	for _, p := range layout {
+		light, _ := catalog.Get(p.LightID)
+		dx, dy := editorMarkGeometry.deleteOffset(p.X1, p.Y1, p.X2, p.Y2)
 		marks = append(marks, placementMark{
+			LightID: p.LightID, Hex: light.Hex,
 			X1: p.X1 * 100, Y1: p.Y1 * 100, X2: p.X2 * 100, Y2: p.Y2 * 100,
+			RX1: p.X1, RY1: p.Y1, RX2: p.X2, RY2: p.Y2,
 			Dot: p.X1 == p.X2 && p.Y1 == p.Y2,
+			DX:  dx, DY: dy,
 		})
 	}
 	return marks
@@ -136,7 +204,29 @@ func (h *DesignHandler) Editor(w http.ResponseWriter, r *http.Request) {
 		writeDesignError(w, r, err)
 		return
 	}
-	h.renderer.Page(w, http.StatusOK, "designs/editor.html", designEditorPage{User: user, Design: design, Marks: placementMarks(design.Layout)})
+	layout := design.Layout
+	if layout == nil {
+		layout = []app.Placement{}
+	}
+	// A layout the script cannot read would show an empty editor, and a Save
+	// from it would wipe the stored layout, so fail the page instead.
+	layoutJSON, err := json.Marshal(layout)
+	if err != nil {
+		slog.ErrorContext(r.Context(), "encode design layout", "resource_id", id.String(), "error", err)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
+	geometryJSON, err := json.Marshal(editorMarkGeometry)
+	if err != nil {
+		slog.ErrorContext(r.Context(), "encode mark geometry", "resource_id", id.String(), "error", err)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
+	h.renderer.Page(w, http.StatusOK, "designs/editor.html", designEditorPage{
+		User: user, Design: design, Marks: placementMarks(layout),
+		Lights: catalog.All(), MaxPlacements: app.MaxDesignPlacements, LayoutJSON: string(layoutJSON),
+		Geometry: editorMarkGeometry, GeometryJSON: string(geometryJSON),
+	})
 }
 
 func (h *DesignHandler) SavePlacements(w http.ResponseWriter, r *http.Request) {
