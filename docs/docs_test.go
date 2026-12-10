@@ -9,7 +9,6 @@ import (
 	"io/fs"
 	"os"
 	"path"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -704,8 +703,8 @@ func moduleOf(fsys fs.FS) (string, error) {
 	return "", errors.New("go.mod has no module line")
 }
 
-// goFiles parses each non-test .go file directly in dir.
-func goFiles(fsys fs.FS, dir string) ([]*goast.File, error) {
+// goFiles parses each non-test .go file directly in dir with mode.
+func goFiles(fsys fs.FS, dir string, mode parser.Mode) ([]*goast.File, error) {
 	entries, err := fs.ReadDir(fsys, dir)
 	if err != nil {
 		return nil, err
@@ -721,7 +720,7 @@ func goFiles(fsys fs.FS, dir string) ([]*goast.File, error) {
 		if err != nil {
 			return nil, err
 		}
-		f, err := parser.ParseFile(fset, name, src, parser.SkipObjectResolution)
+		f, err := parser.ParseFile(fset, path.Join(dir, name), src, mode|parser.SkipObjectResolution)
 		if err != nil {
 			return nil, err
 		}
@@ -730,114 +729,148 @@ func goFiles(fsys fs.FS, dir string) ([]*goast.File, error) {
 	return out, nil
 }
 
-// dbTypeNames returns the exported type names internal/db declares.
-func dbTypeNames(fsys fs.FS) (map[string]bool, error) {
-	files, err := goFiles(fsys, "internal/db")
-	if err != nil {
-		return nil, err
-	}
-	names := map[string]bool{}
-	for _, f := range files {
-		for _, d := range f.Decls {
-			g, ok := d.(*goast.GenDecl)
-			if !ok || g.Tok != token.TYPE {
-				continue
-			}
-			for _, s := range g.Specs {
-				if ts := s.(*goast.TypeSpec); ts.Name.IsExported() {
-					names[ts.Name.Name] = true
-				}
-			}
-		}
-	}
-	return names, nil
+// boundaryFacts are the facts of the code that "## Module Boundaries" in
+// docs/01 states: which packages import internal/db, which types
+// internal/app/models.go declares, and whether the layering test exists.
+type boundaryFacts struct {
+	importers    []string // dirs under cmd/ and internal/ (not internal/db) whose non-test files import internal/db, sorted
+	models       []string // exported type names internal/app/models.go declares, in source order
+	layeringTest bool     // internal/http/layering_test.go exists
 }
 
-// dbImporter is a package that imports internal/db, with the internal/db
-// types its non-test files reference, sorted.
-type dbImporter struct {
-	dir   string
-	types []string
-}
+const (
+	modelsFile   = "internal/app/models.go"
+	layeringFile = "internal/http/layering_test.go"
+)
 
-// dbImporters returns the directories among dirs whose non-test .go files
-// import <module>/internal/db, each with the internal/db types it references.
-// Imports are matched by their path, so an alias or a blank import still
-// counts; a reference is a selector on the file's own name for the import
-// whose name internal/db declares as a type, so a shadowing local or a
-// function such as db.New is not a type. A dot import is refused: its uses
-// cannot be told apart by selector.
-func dbImporters(fsys fs.FS, dirs []string) ([]dbImporter, error) {
+// scanBoundaryFacts reads boundaryFacts from the repository in fsys. An
+// import is matched by its path alone, so an alias, a blank or a dot import
+// counts; a path in a comment or a string does not, nor does a test file.
+// Reading no Go file at all is an error; finding no importer is not.
+func scanBoundaryFacts(fsys fs.FS) (boundaryFacts, error) {
+	var f boundaryFacts
 	mod, err := moduleOf(fsys)
 	if err != nil {
-		return nil, err
+		return f, err
 	}
 	want := mod + "/internal/db"
-	typeNames, err := dbTypeNames(fsys)
-	if err != nil {
-		return nil, err
-	}
-	var out []dbImporter
-	for _, dir := range dirs {
-		files, err := goFiles(fsys, dir)
+	read := 0
+	for _, root := range []string{"cmd", "internal"} {
+		err := fs.WalkDir(fsys, root, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				if p == root && errors.Is(err, fs.ErrNotExist) {
+					return nil
+				}
+				return err
+			}
+			if !d.IsDir() {
+				return nil
+			}
+			if p == "internal/db" {
+				return fs.SkipDir
+			}
+			files, err := goFiles(fsys, p, parser.ImportsOnly)
+			if err != nil {
+				return err
+			}
+			read += len(files)
+			for _, file := range files {
+				if importsPath(file, want) {
+					f.importers = append(f.importers, p)
+					break
+				}
+			}
+			return nil
+		})
 		if err != nil {
-			return nil, err
+			return f, err
 		}
-		imports := false
-		used := map[string]bool{}
-		for _, f := range files {
-			local := ""
-			for _, imp := range f.Imports {
-				if p, err := strconv.Unquote(imp.Path.Value); err != nil || p != want {
-					continue
-				}
-				imports = true
-				local = path.Base(want)
-				if imp.Name != nil {
-					local = imp.Name.Name
-				}
-			}
-			if local == "." {
-				return nil, fmt.Errorf("%s dot-imports internal/db", dir)
-			}
-			if local == "" || local == "_" {
-				continue
-			}
-			goast.Inspect(f, func(n goast.Node) bool {
-				if s, ok := n.(*goast.SelectorExpr); ok {
-					if x, ok := s.X.(*goast.Ident); ok && x.Name == local && typeNames[s.Sel.Name] {
-						used[s.Sel.Name] = true
-					}
-				}
-				return true
-			})
-		}
-		if !imports {
+	}
+	if read == 0 {
+		return f, errors.New("the scan read no Go files under cmd/ and internal/")
+	}
+	sort.Strings(f.importers)
+
+	src, err := fs.ReadFile(fsys, modelsFile)
+	if err != nil {
+		return f, err
+	}
+	file, err := parser.ParseFile(token.NewFileSet(), modelsFile, src, parser.SkipObjectResolution)
+	if err != nil {
+		return f, err
+	}
+	for _, d := range file.Decls {
+		g, ok := d.(*goast.GenDecl)
+		if !ok || g.Tok != token.TYPE {
 			continue
 		}
-		imp := dbImporter{dir: dir}
-		for name := range used {
-			imp.types = append(imp.types, name)
+		for _, s := range g.Specs {
+			if ts := s.(*goast.TypeSpec); ts.Name.IsExported() {
+				f.models = append(f.models, ts.Name.Name)
+			}
 		}
-		sort.Strings(imp.types)
-		out = append(out, imp)
 	}
+	if len(f.models) == 0 {
+		return f, fmt.Errorf("%s declares no exported type", modelsFile)
+	}
+	_, statErr := fs.Stat(fsys, layeringFile)
+	f.layeringTest = statErr == nil
+	return f, nil
+}
+
+// importsPath reports whether f has an import whose path is exactly want.
+func importsPath(f *goast.File, want string) bool {
+	for _, imp := range f.Imports {
+		if p, err := strconv.Unquote(imp.Path.Value); err == nil && p == want {
+			return true
+		}
+	}
+	return false
+}
+
+// canonicalBoundary returns the exact sentences "## Module Boundaries" must
+// hold for f: one per importer of internal/db; when no package under
+// internal/http imports it, the sentence citing the layering test that keeps
+// it so (an error when that test is gone); and the sentence naming the models.
+func canonicalBoundary(f boundaryFacts) ([]string, error) {
+	var out []string
+	httpImports := false
+	for _, d := range f.importers {
+		out = append(out, "`"+d+"` imports `internal/db`.")
+		if d == "internal/http" || strings.HasPrefix(d, "internal/http/") {
+			httpImports = true
+		}
+	}
+	if !httpImports {
+		if !f.layeringTest {
+			return nil, fmt.Errorf("%s is missing: the doc cannot cite it", layeringFile)
+		}
+		out = append(out, "No package under `internal/http` imports `internal/db`; `"+layeringFile+"` fails if one does.")
+	}
+	if len(f.models) == 0 {
+		return nil, fmt.Errorf("%s declares no exported type", modelsFile)
+	}
+	names := make([]string, len(f.models))
+	for i, m := range f.models {
+		names[i] = "`app." + m + "`"
+	}
+	list := names[len(names)-1]
+	if len(names) > 1 {
+		list = strings.Join(names[:len(names)-1], ", ") + " and " + list
+	}
+	out = append(out, "`"+modelsFile+"` defines the types "+list+"; the HTTP layer uses them instead of the sqlc row types.")
 	return out, nil
 }
 
-// httpDirs are the packages whose imports of internal/db the Module
-// Boundaries section must account for: the HTTP layer, router included.
-var httpDirs = []string{"internal/http", "internal/http/handlers", "internal/http/middleware"}
-
 // boundaryUnit is one list item (without its nested lists) or one paragraph
-// outside any list: the span of prose a reader takes as one statement.
+// outside any list: the span of prose a reader takes as one statement. Its
+// text is the visible text, whitespace-normalised, with code spans kept in
+// backticks and autolinks kept as <url>, so all a reader sees is compared.
 type boundaryUnit struct {
-	text  string
-	spans []string
+	text string
 }
 
 func unitOf(n ast.Node, src []byte) boundaryUnit {
-	var u boundaryUnit
 	var b strings.Builder
 	_ = ast.Walk(n, func(c ast.Node, entering bool) (ast.WalkStatus, error) {
 		if !entering {
@@ -847,9 +880,10 @@ func unitOf(n ast.Node, src []byte) boundaryUnit {
 		case *ast.List:
 			return ast.WalkSkipChildren, nil
 		case *ast.CodeSpan:
-			s := textOf(t, src)
-			u.spans = append(u.spans, s)
-			b.WriteString("`" + s + "`")
+			b.WriteString("`" + textOf(t, src) + "`")
+			return ast.WalkSkipChildren, nil
+		case *ast.AutoLink:
+			b.WriteString("<" + string(t.URL(src)) + ">")
 			return ast.WalkSkipChildren, nil
 		case *ast.Text:
 			b.Write(t.Value(src))
@@ -861,8 +895,7 @@ func unitOf(n ast.Node, src []byte) boundaryUnit {
 		}
 		return ast.WalkContinue, nil
 	})
-	u.text = b.String()
-	return u
+	return boundaryUnit{text: strings.Join(strings.Fields(b.String()), " ")}
 }
 
 func inListItem(n ast.Node) bool {
@@ -875,7 +908,7 @@ func inListItem(n ast.Node) bool {
 }
 
 // boundaryUnits returns each list item and each paragraph outside a list
-// found in nodes. Raw HTML and comments are not units; headings are labels.
+// found in nodes. Every other node kind is judged by checkBoundaryNodes.
 func boundaryUnits(nodes []ast.Node, src []byte) []boundaryUnit {
 	var out []boundaryUnit
 	for _, n := range nodes {
@@ -899,51 +932,103 @@ func boundaryUnits(nodes []ast.Node, src []byte) []boundaryUnit {
 	return out
 }
 
-var dbTypeSpan = regexp.MustCompile(`^db\.[A-Z][A-Za-z0-9]*$`)
-
-// boundaryAllowed are the only sentences, besides each importer's canonical
-// sentence, that may mention internal/db or its types in "## Module
-// Boundaries". Any other unit that does is a free statement about where db
-// types live, and fails: the guard never judges such prose by its wording.
+// boundaryAllowed is, with the canonicalBoundary sentences, the closed set of
+// statements "## Module Boundaries" may hold, each as its rendered unit text.
+// A new sentence in the section is added here together with its doc text: no
+// test of wording decides whether a statement is allowed.
 var boundaryAllowed = map[string]bool{
-	"Repositories (`internal/db/`) are generated by sqlc: pure data access, no logic.": true,
-	"Blob storage (`internal/storage/`) is a `BlobStore` interface plus a local-disk implementation. Photo metadata lives in Postgres through `internal/db/`; the photo bytes live behind `BlobStore`, which `internal/app/` calls.": true,
+	"The codebase is organized around a strict layering rule:":                                 true,
+	"Handlers are thin: parse input, call a service method, render output. No business logic.": true,
+	"Repositories (`internal/db/`) are generated by sqlc: pure data access, no logic.":         true,
+	"Services (`internal/app/`) orchestrate: validate business rules, call one or more repository " +
+		"functions, and return application-owned types converted from the sqlc rows. Most results are " +
+		"the models in `internal/app/models.go`; small types `internal/app` defines where no model fits " +
+		"(such as `TokenResult` in `auth_service.go`) and values such as the blob reader (`io.ReadCloser`) " +
+		"that `PhotoService.Open` returns beside the photo are returned too. No exported service method " +
+		"returns an sqlc row type.": true,
+	"Blob storage (`internal/storage/`) is a `BlobStore` interface plus a local-disk implementation. " +
+		"Photo metadata lives in Postgres through `internal/db/`; the photo bytes live behind `BlobStore`, " +
+		"which `internal/app/` calls.": true,
+	"Cross-cutting concerns (auth, logging, security headers, body-size limit, rate limiting) live in " +
+		"middleware and are composed on the router. There are no CSRF tokens; CSRF is mitigated by " +
+		"`SameSite=Lax` cookies plus same-origin form posts.": true,
 }
 
-// canonicalBoundary is the one sentence that states imp uses sqlc types.
-func canonicalBoundary(imp dbImporter) string {
-	spans := make([]string, len(imp.types))
-	for i, t := range imp.types {
-		spans[i] = "`db." + t + "`"
+// boundaryDiagram is the content of the one code block the section may hold.
+const boundaryDiagram = "HTTP Handlers  →  Service Layer (internal/app/)  →  Repository (internal/db/)  →  PostgreSQL"
+
+// isHTMLComment reports whether s, trimmed, is exactly one HTML comment: it
+// opens with <!-- and its first --> closes it at the very end.
+func isHTMLComment(s string) bool {
+	s = strings.TrimSpace(s)
+	i := strings.Index(s, "-->")
+	return strings.HasPrefix(s, "<!--") && i >= len("<!--") && i+len("-->") == len(s)
+}
+
+func segmentsText(l *text.Segments, src []byte) string {
+	var b strings.Builder
+	for i := 0; i < l.Len(); i++ {
+		seg := l.At(i)
+		b.Write(seg.Value(src))
 	}
-	return "`" + imp.dir + "` uses the sqlc types (" + strings.Join(spans, ", ") + ") directly."
+	return b.String()
 }
 
-// mentionsDBTypes reports whether u speaks of internal/db or its types at all.
-func mentionsDBTypes(u boundaryUnit) bool {
-	for _, s := range u.spans {
-		s = strings.TrimSpace(s)
-		if strings.TrimSuffix(s, "/") == "internal/db" || dbTypeSpan.MatchString(s) {
-			return true
+// checkBoundaryNodes decides every node of the section by its kind alone.
+// Prose lives only in list items and paragraphs (judged as units); the one
+// code block is the diagram; HTML is allowed only as one whole comment. Any
+// other kind (a heading, a block quote, a thematic break, ...) fails.
+func checkBoundaryNodes(nodes []ast.Node, src []byte) error {
+	var bad error
+	for _, n := range nodes {
+		_ = ast.Walk(n, func(c ast.Node, entering bool) (ast.WalkStatus, error) {
+			if !entering {
+				return ast.WalkContinue, nil
+			}
+			switch t := c.(type) {
+			case *ast.Paragraph, *ast.TextBlock, *ast.List, *ast.ListItem, *ast.Text, *ast.String,
+				*ast.Emphasis, *ast.Link, *ast.AutoLink:
+				return ast.WalkContinue, nil
+			case *ast.CodeSpan:
+				return ast.WalkSkipChildren, nil
+			case *ast.FencedCodeBlock, *ast.CodeBlock:
+				got := strings.TrimRight(segmentsText(t.Lines(), src), "\n")
+				if got == boundaryDiagram {
+					return ast.WalkSkipChildren, nil
+				}
+				bad = fmt.Errorf("## Module Boundaries holds a %s other than the layer diagram: %q", c.Kind(), got)
+			case *ast.HTMLBlock:
+				s := segmentsText(t.Lines(), src)
+				if t.HasClosure() {
+					s += string(t.ClosureLine.Value(src))
+				}
+				if isHTMLComment(s) {
+					return ast.WalkSkipChildren, nil
+				}
+				bad = fmt.Errorf("## Module Boundaries holds an %s that is not one HTML comment (only comments are allowed): %q", c.Kind(), strings.TrimSpace(s))
+			case *ast.RawHTML:
+				s := segmentsText(t.Segments, src)
+				if isHTMLComment(s) {
+					return ast.WalkSkipChildren, nil
+				}
+				bad = fmt.Errorf("## Module Boundaries holds %s that is not one HTML comment (only comments are allowed): %q", c.Kind(), s)
+			default:
+				bad = fmt.Errorf("## Module Boundaries holds a %s: only list items, paragraphs, the layer diagram and HTML comments are allowed", c.Kind())
+			}
+			return ast.WalkStop, nil
+		})
+		if bad != nil {
+			return bad
 		}
 	}
-	low := strings.ToLower(u.text)
-	for _, w := range []string{"database type", "db type", "sqlc type"} {
-		if strings.Contains(low, w) {
-			return true
-		}
-	}
-	return false
+	return nil
 }
 
-// checkModuleBoundaries requires, for each package in importers (the packages
-// that import internal/db), a unit of "## Module Boundaries" whose visible
-// text is exactly its canonical sentence, and refuses any other unit that
-// mentions internal/db or db types unless boundaryAllowed names it.
-func checkModuleBoundaries(doc string, importers []dbImporter) error {
-	if len(importers) == 0 {
-		return errors.New("no package importing internal/db was found: the import scan is broken")
-	}
+// checkModuleBoundaries requires "## Module Boundaries" to be a closed set:
+// every node passes checkBoundaryNodes, every unit is a canonicalBoundary
+// sentence for f or a boundaryAllowed sentence, and every canonical sentence
+// is present.
+func checkModuleBoundaries(doc string, f boundaryFacts) error {
 	p := parse(doc)
 	body, found := section(blocks(p), p.src, 2, "Module Boundaries")
 	if !found {
@@ -953,41 +1038,69 @@ func checkModuleBoundaries(doc string, importers []dbImporter) error {
 	if len(units) == 0 {
 		return errors.New("## Module Boundaries holds no list item or paragraph")
 	}
-	canonical := map[string]bool{}
-	for _, imp := range importers {
-		canonical[canonicalBoundary(imp)] = true
+	if err := checkBoundaryNodes(body, p.src); err != nil {
+		return err
+	}
+	canonical, err := canonicalBoundary(f)
+	if err != nil {
+		return err
+	}
+	want := map[string]bool{}
+	for _, s := range canonical {
+		want[s] = true
 	}
 	seen := map[string]bool{}
 	for _, u := range units {
-		text := strings.Join(strings.Fields(u.text), " ")
 		switch {
-		case canonical[text]:
-			seen[text] = true
-		case boundaryAllowed[text]:
-		case mentionsDBTypes(u):
-			return fmt.Errorf("## Module Boundaries holds a statement about db types that is not a canonical sentence: %q", text)
+		case want[u.text]:
+			seen[u.text] = true
+		case boundaryAllowed[u.text]:
+		default:
+			return fmt.Errorf("## Module Boundaries holds a statement that is neither generated from the code nor allowed: %q (if it belongs, add it to boundaryAllowed in docs/docs_test.go)", u.text)
 		}
 	}
-	for _, imp := range importers {
-		if s := canonicalBoundary(imp); !seen[s] {
+	for _, s := range canonical {
+		if !seen[s] {
 			return fmt.Errorf("## Module Boundaries lacks the sentence %q", s)
 		}
 	}
 	return nil
 }
 
-var boundaryImporters = []dbImporter{
-	{dir: "internal/http/handlers", types: []string{"Photo", "User"}},
-	{dir: "internal/http/middleware", types: []string{"User"}},
+var boundaryFixtureFacts = boundaryFacts{
+	importers:    []string{"cmd/app", "internal/app"},
+	models:       []string{"User", "Photo", "Session"},
+	layeringTest: true,
 }
 
 const (
-	bHandlers   = "- `internal/http/handlers` uses the sqlc types (`db.Photo`, `db.User`) directly.\n"
-	bMiddleware = "- `internal/http/middleware` uses the sqlc types (`db.User`) directly.\n"
-	bThin       = "- **Handlers** are thin.\n"
+	bIntro    = "The codebase is organized around a strict layering rule:\n"
+	bDiagram  = "```\n" + boundaryDiagram + "\n```\n"
+	bHandlers = "- **Handlers** are thin: parse input, call a service method, render output. No business logic.\n"
+	bRepos    = "- **Repositories** (`internal/db/`) are generated by sqlc: pure data access, no logic.\n"
+	bCmd      = "- `cmd/app` imports `internal/db`.\n"
+	bApp      = "- `internal/app` imports `internal/db`.\n"
+	bHTTP     = "- No package under `internal/http` imports `internal/db`; `internal/http/layering_test.go` fails if one does.\n"
+	bModels   = "- `internal/app/models.go` defines the types `app.User`, `app.Photo` and `app.Session`; the HTTP layer uses them instead of the sqlc row types.\n"
+	bCross    = "Cross-cutting concerns (auth, logging, security headers, body-size limit, rate limiting) live in middleware and are composed on the router. There are no CSRF tokens; CSRF is mitigated by `SameSite=Lax` cookies plus same-origin form posts.\n"
 )
 
-const goodBoundaries = "# O\n\n## Module Boundaries\n\n" + bThin + bHandlers + bMiddleware + "\n## Next\n\nText.\n"
+const goodBoundaries = "# O\n\n## Module Boundaries\n\n" + bIntro + "\n" + bDiagram + "\n" +
+	bHandlers + bRepos + bCmd + bApp + bHTTP + bModels + "\n" + bCross + "\n## Next\n\nText.\n"
+
+// hasKind reports whether doc parses to at least one node of kind k.
+func hasKind(doc string, k ast.NodeKind) bool {
+	p := parse(doc)
+	found := false
+	_ = ast.Walk(p.doc, func(c ast.Node, entering bool) (ast.WalkStatus, error) {
+		if entering && c.Kind() == k {
+			found = true
+			return ast.WalkStop, nil
+		}
+		return ast.WalkContinue, nil
+	})
+	return found
+}
 
 func TestModuleBoundaries(t *testing.T) {
 	t.Parallel()
@@ -998,115 +1111,233 @@ func TestModuleBoundaries(t *testing.T) {
 		}
 		return strings.Replace(goodBoundaries, old, repl, 1)
 	}
-	appendRule := func(rule string) string { return sub(bMiddleware, bMiddleware+rule) }
+	appendRule := func(rule string) string { return sub(bModels, bModels+rule) }
+	afterCross := func(block string) string { return sub(bCross, bCross+"\n"+block) }
+	para := func(item string) string { return strings.TrimPrefix(item, "- ") }
+	reposPlus := func(tail string) string { return sub(bRepos, strings.TrimSuffix(bRepos, "\n")+tail+"\n") }
 
 	good := map[string]string{
 		"list items":           goodBoundaries,
-		"paragraphs":           "# O\n\n## Module Boundaries\n\n" + bHandlers[2:] + "\n" + bMiddleware[2:],
-		"wrapped across lines": sub(bHandlers, "- `internal/http/handlers` uses the sqlc\n  types (`db.Photo`, `db.User`) directly.\n"),
-		"allowed repositories": sub(bThin, "- **Repositories** (`internal/db/`) are generated by sqlc: pure data access, no logic.\n"),
-		"types elsewhere":      sub(bThin, "- Domain types stay in `internal/app/`.\n"),
+		"paragraphs":           sub(bCmd+bApp, "\n"+para(bCmd)+"\n"+para(bApp)+"\n"),
+		"wrapped across lines": sub(bHTTP, "- No package under `internal/http` imports\n  `internal/db`; `internal/http/layering_test.go`\n  fails if one does.\n"),
+		"reordered":            sub(bHandlers+bRepos+bCmd, bCmd+bRepos+bHandlers),
+		"comment block":        sub(bRepos, bRepos+"\n<!-- a note -->\n\n"),
+		"multi-line comment":   sub(bRepos, bRepos+"\n<!--\na note\nover lines\n-->\n\n"),
+		"inline comment":       reposPlus(" <!-- note -->"),
 	}
 	for name, doc := range good {
-		if err := checkModuleBoundaries(doc, boundaryImporters); err != nil {
+		if err := checkModuleBoundaries(doc, boundaryFixtureFacts); err != nil {
 			t.Errorf("%s: good fixture rejected: %v", name, err)
 		}
 	}
 
 	bad := map[string]string{
-		"old bullet kept":                 appendRule("- **Domain types** flow upward; database types stay in `internal/db/`.\n"),
-		"rule must always stay":           appendRule("- Database types must always stay in `internal/db/`.\n"),
-		"rule remain confined":            appendRule("- sqlc types remain confined to `internal/db`.\n"),
-		"rule as paragraph":               sub(bMiddleware, bMiddleware+"\nDB types belong to `internal/db` alone.\n"),
-		"rule naming a type only":         appendRule("- A `db.User` never leaves the repository.\n"),
-		"instead of replaces handlers":    sub(bHandlers, "- `internal/http/handlers` uses an app-defined user type instead of `db.User`.\n"),
-		"denial next to canonical":        appendRule("- `internal/http/handlers` does not use `db.User` directly.\n"),
-		"one word changed":                sub(bHandlers, "- `internal/http/handlers` avoids the sqlc types (`db.Photo`, `db.User`) directly.\n"),
-		"type list short":                 sub(bHandlers, "- `internal/http/handlers` uses the sqlc types (`db.User`) directly.\n"),
-		"type list reordered":             sub(bHandlers, "- `internal/http/handlers` uses the sqlc types (`db.User`, `db.Photo`) directly.\n"),
-		"canonical plus a clause":         sub(bHandlers, "- `internal/http/handlers` uses the sqlc types (`db.Photo`, `db.User`) directly. Not really.\n"),
-		"allowed sentence edited":         sub(bThin, "- **Repositories** (`internal/db/`) are generated by sqlc and hold every type.\n"),
-		"package named without code span": sub(bHandlers, "- internal/http/handlers uses the sqlc types (`db.Photo`, `db.User`) directly.\n"),
-		"item only in a comment":          sub(bHandlers, "<!-- "+strings.TrimSpace(bHandlers)+" -->\n"),
-		"item only in a fence":            sub(bHandlers, "```\n"+bHandlers+"```\n"),
-		"item only under a heading":       sub(bHandlers, "### "+bHandlers[2:]),
-		"item in another section":         sub(bHandlers, "") + "\n## Other\n\n" + bHandlers,
-		"empty list item":                 sub(bHandlers, "-\n"),
-		"no section":                      "# O\n\n## Other\n\n" + bHandlers + bMiddleware,
-		"empty section":                   "# O\n\n## Module Boundaries\n\n## Next\n\nText.\n",
-		"heading in comment":              "# O\n\n<!--\n## Module Boundaries\n-->\n" + bHandlers + bMiddleware,
+		// The old rule, in any wording, beside the correct sentences.
+		"old bullet kept":       appendRule("- **Domain types** flow upward; database types stay in `internal/db/`.\n"),
+		"rule must always stay": appendRule("- Database types must always stay in `internal/db/`.\n"),
+		"rule remain confined":  appendRule("- sqlc types remain confined to `internal/db`.\n"),
+		"rule as paragraph":     afterCross("DB types belong to `internal/db` alone.\n"),
+		"rule naming a type":    appendRule("- A `db.User` never leaves the repository.\n"),
+		"rule no keyword":       appendRule("- Generated database model types must stay in internal/db.\n"),
+		"rule no keyword para":  afterCross("Generated database model types must stay in internal/db.\n"),
+		"instead of":            appendRule("- `internal/http/handlers` uses an app-defined user type instead of `db.User`.\n"),
+		"denial":                appendRule("- `internal/app` does not import `internal/db`.\n"),
+		"unrelated sentence":    appendRule("- Services are fast.\n"),
+		"types elsewhere":       appendRule("- Domain types stay in `internal/app/`.\n"),
+		// Generated and allowed sentences edited or missing.
+		"one word changed":        sub(bApp, "- `internal/app` avoids `internal/db`.\n"),
+		"canonical plus a clause": sub(bApp, "- `internal/app` imports `internal/db`. Not really.\n"),
+		"allowed sentence edited": sub(bRepos, "- **Repositories** (`internal/db/`) are generated by sqlc and hold every type.\n"),
+		"package without span":    sub(bApp, "- internal/app imports `internal/db`.\n"),
+		"missing importer":        sub(bApp, ""),
+		"missing http sentence":   sub(bHTTP, ""),
+		"missing models sentence": sub(bModels, ""),
+		"models list short":       sub(bModels, "- `internal/app/models.go` defines the types `app.User` and `app.Photo`; the HTTP layer uses them instead of the sqlc row types.\n"),
+		"autolink in allowed":     reposPlus(" <https://example.com/db-types-stay-in-db>"),
+		// Statements hidden, misplaced or in another node kind.
+		"only in a comment":    sub(bApp, "<!-- "+strings.TrimSpace(bApp)+" -->\n"),
+		"only in a fence":      sub(bApp, "```\n"+bApp+"```\n"),
+		"only under a heading": sub(bApp, "### "+para(bApp)),
+		"in another section":   sub(bApp, "") + "\n## Other\n\n" + bApp,
+		"empty list item":      sub(bApp, bApp+"-\n"),
+		"no section":           "# O\n\n## Other\n\n" + bCmd + bApp + bHTTP + bModels,
+		"empty section":        "# O\n\n## Module Boundaries\n\n## Next\n\nText.\n",
+		"heading in comment":   "# O\n\n<!--\n## Module Boundaries\n-->\n" + bCmd + bApp + bHTTP + bModels,
+		"rule heading":         afterCross("### Database types stay in internal/db\n"),
+		"second fence":         afterCross("```\nDatabase types stay in internal/db.\n```\n"),
+		"indented code":        afterCross("    Database types stay in internal/db.\n"),
+		"block quote":          afterCross("> Database types stay in internal/db.\n"),
+		"table":                afterCross("| Types | Live in |\n|---|---|\n| db | internal/db |\n"),
+		"thematic break":       afterCross("---\n"),
+		"quote in item":        sub(bRepos, bRepos+"  > Database types stay in internal/db.\n"),
+		"fence in item":        sub(bRepos, bRepos+"\n  ```\n  Database types stay in internal/db.\n  ```\n"),
+		"diagram edited":       sub(bDiagram, "```\nHTTP Handlers  →  Repository (internal/db/)\n```\n"),
+		"html p block":         afterCross("<p>Generated database model types must stay in internal/db.</p>\n"),
+		"html div one line":    afterCross("<div>Database types stay in internal/db.</div>\n"),
+		"html div multi-line":  afterCross("<div>\nDatabase types stay in internal/db.\n</div>\n"),
+		"comment then text":    afterCross("<!-- note --> Database types stay in internal/db.\n"),
+		"two comments":         afterCross("<!-- a --> <!-- b -->\n"),
+		"html block in item":   sub(bRepos, bRepos+"\n  <div>Database types stay in internal/db.</div>\n"),
+		"inline b tag":         sub(bApp, "- `internal/app` <b>imports</b> `internal/db`.\n"),
+		"inline span tag":      sub(bApp, "- <span>`internal/app` imports `internal/db`.</span>\n"),
+		"inline br tag":        reposPlus("<br>"),
+		"inline img tag":       reposPlus(` <img src="x.png" alt="db types stay in db">`),
 	}
 	for name, doc := range bad {
-		if err := checkModuleBoundaries(doc, boundaryImporters); err == nil {
+		if err := checkModuleBoundaries(doc, boundaryFixtureFacts); err == nil {
 			t.Errorf("%s: check passed, want failure", name)
 		}
 	}
-	if err := checkModuleBoundaries(goodBoundaries, nil); err == nil {
-		t.Error("no importers: check passed, want failure")
+
+	// Each node-kind fixture parses to a real node of that kind, so it
+	// reaches the node pass and not only the closed set of units.
+	kinds := map[string]ast.NodeKind{
+		"html p block": ast.KindHTMLBlock, "html div one line": ast.KindHTMLBlock,
+		"html div multi-line": ast.KindHTMLBlock, "comment then text": ast.KindHTMLBlock,
+		"two comments": ast.KindHTMLBlock, "html block in item": ast.KindHTMLBlock,
+		"inline b tag": ast.KindRawHTML, "inline span tag": ast.KindRawHTML,
+		"inline br tag": ast.KindRawHTML, "inline img tag": ast.KindRawHTML,
+		"autolink in allowed": ast.KindAutoLink, "block quote": ast.KindBlockquote,
+		"quote in item": ast.KindBlockquote, "indented code": ast.KindCodeBlock,
+		"fence in item": ast.KindFencedCodeBlock, "thematic break": ast.KindThematicBreak,
+		"rule heading": ast.KindHeading,
 	}
-	extra := append([]dbImporter{{dir: "internal/http", types: []string{"Queries"}}}, boundaryImporters...)
-	if err := checkModuleBoundaries(goodBoundaries, extra); err == nil {
-		t.Error("extra importer not named: check passed, want failure")
+	for name, k := range kinds {
+		if !hasKind(bad[name], k) {
+			t.Errorf("%s: fixture holds no %s node", name, k)
+		}
+	}
+
+	// The http sentence is false once a package under internal/http imports
+	// internal/db; that package's own sentence replaces it.
+	httpImports := boundaryFixtureFacts
+	httpImports.importers = []string{"cmd/app", "internal/app", "internal/http/handlers"}
+	if err := checkModuleBoundaries(goodBoundaries, httpImports); err == nil {
+		t.Error("http importer: check passed, want failure")
+	}
+	if err := checkModuleBoundaries(sub(bHTTP, "- `internal/http/handlers` imports `internal/db`.\n"), httpImports); err != nil {
+		t.Errorf("http importer named: good fixture rejected: %v", err)
+	}
+	noLayering := boundaryFixtureFacts
+	noLayering.layeringTest = false
+	if err := checkModuleBoundaries(goodBoundaries, noLayering); err == nil {
+		t.Error("layering test missing: check passed, want failure")
 	}
 
 	real, err := os.ReadFile("01-system-overview.md")
 	if err != nil {
 		t.Fatal(err)
 	}
-	importers, err := dbImporters(os.DirFS(".."), httpDirs)
+	facts, err := scanBoundaryFacts(os.DirFS(".."))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := checkModuleBoundaries(string(real), importers); err != nil {
+	if err := checkModuleBoundaries(string(real), facts); err != nil {
 		t.Errorf("01-system-overview.md: %v", err)
 	}
 }
 
-func TestDBImporters(t *testing.T) {
+func TestScanBoundaryFacts(t *testing.T) {
 	t.Parallel()
 
 	file := func(imports, body string) *fstest.MapFile {
 		return &fstest.MapFile{Data: []byte("package p\n\nimport (\n" + imports + ")\n\n" + body + "\n")}
 	}
-	const dbPath = "\t\"example.com/m/internal/db\"\n"
+	const (
+		goMod  = "// c\nmodule example.com/m\n\ngo 1.27\n"
+		dbPath = "\t\"example.com/m/internal/db\"\n"
+		models = "package app\n\nimport (\n" + dbPath + ")\n\ntype User struct{}\n\ntype Photo struct{}\n\ntype row struct{}\n\ntype (\n\tSession struct{}\n)\n\nfunc New() {}\n\nvar _ db.User\n"
+	)
 	fsys := fstest.MapFS{
-		"go.mod":            {Data: []byte("// c\nmodule example.com/m\n\ngo 1.27\n")},
-		"internal/db/m.go":  {Data: []byte("package db\n\ntype User struct{}\ntype Photo struct{}\ntype Queries struct{}\ntype private struct{}\n\nfunc New() *Queries { return nil }\n")},
-		"a/plain.go":        file(dbPath, "var _ db.User\nvar _ = db.New()\n"),
-		"a/two.go":          file(dbPath, "var _ *db.Queries\n"),
-		"b/alias.go":        file("\tstore \"example.com/m/internal/db\"\n", "var _ store.Photo\n"),
-		"b/shadow.go":       file("\t\"fmt\"\n", "type db struct{ User int }\nvar x db\nvar _ = x.User\nvar _ = fmt.Sprint\n"),
-		"c/blank.go":        file("\t_ \"example.com/m/internal/db\"\n", ""),
-		"d/other.go":        file("\t\"example.com/m/internal/app\"\n\t\"example.com/m/internal/dbx\"\n", "var _ dbx.User\nvar _ app.X\n"),
-		"e/testonly.go":     file("\t\"fmt\"\n", "var _ = fmt.Sprint"),
-		"e/x_test.go":       file(dbPath, "var _ db.User\n"),
-		"f/comment.go":      {Data: []byte("package p\n\n// import \"example.com/m/internal/db\"\nvar s = \"example.com/m/internal/db\"\n")},
-		"g/sub/deep.go":     file(dbPath, "var _ db.User\n"),
-		"g/shallow.go":      file("\t\"fmt\"\n", "var _ = fmt.Sprint"),
-		"h/foreign.go":      file("\t\"other.com/x/internal/db\"\n", "var _ db.User\n"),
-		"i/dot/dot.go":      file("\t. \"example.com/m/internal/db\"\n", "var _ User\n"),
-		"j/private/priv.go": file(dbPath, "var _ = db.private\n"),
+		"go.mod":                         {Data: []byte(goMod)},
+		"internal/db/x.go":               {Data: []byte("package db\n\ntype User struct{}\n")},
+		"internal/db/sub/y.go":           file(dbPath, "var _ db.User"),
+		modelsFile:                       {Data: []byte(models)},
+		"cmd/app/main.go":                file("\tstore \"example.com/m/internal/db\"\n", "var _ store.User"),
+		"internal/blank/b.go":            file("\t_ \"example.com/m/internal/db\"\n", ""),
+		"internal/dot/d.go":              file("\t. \"example.com/m/internal/db\"\n", "var _ User"),
+		"internal/testonly/t.go":         file("\t\"fmt\"\n", "var _ = fmt.Sprint"),
+		"internal/testonly/t_test.go":    file(dbPath, "var _ db.User"),
+		"internal/comment/c.go":          {Data: []byte("package p\n\n// import \"example.com/m/internal/db\"\nvar s = \"example.com/m/internal/db\"\n")},
+		"internal/near/n.go":             file("\t\"example.com/m/internal/dbx\"\n\t\"other.com/x/internal/db\"\n", "var _ dbx.User\nvar _ db.User"),
+		"internal/http/router.go":        file("\t\"fmt\"\n", "var _ = fmt.Sprint"),
+		layeringFile:                     file(dbPath, "var _ db.User"),
+		"internal/http/handlers/h.go":    file("\t\"example.com/m/internal/app\"\n", "var _ app.User"),
+		"internal/http/handlers/h.md":    {Data: []byte("# not go\n")},
+		"internal/deep/a/b/c/deeper.go":  file(dbPath, "var _ db.User"),
+		"internal/http/middleware/m.go":  file("\t\"net/http\"\n", "var _ http.Handler"),
+		"internal/http/middleware/m2.go": file("\t\"example.com/m/internal/app\"\n", "var _ app.User"),
 	}
-	got, err := dbImporters(fsys, []string{"a", "b", "c", "d", "e", "f", "g", "h", "j/private"})
+	got, err := scanBoundaryFacts(fsys)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []dbImporter{
-		{dir: "a", types: []string{"Queries", "User"}},
-		{dir: "b", types: []string{"Photo"}},
-		{dir: "c"},
-		{dir: "j/private"},
+	want := boundaryFacts{
+		importers:    []string{"cmd/app", "internal/app", "internal/blank", "internal/deep/a/b/c", "internal/dot"},
+		models:       []string{"User", "Photo", "Session"},
+		layeringTest: true,
 	}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
-		t.Errorf("dbImporters = %v, want %v", got, want)
+		t.Errorf("scanBoundaryFacts = %v, want %v", got, want)
 	}
-	if _, err := dbImporters(fsys, []string{"i/dot"}); err == nil {
-		t.Error("dot import: want error")
+
+	// No importer at all is a fact, not an error.
+	none := fstest.MapFS{
+		"go.mod":          {Data: []byte(goMod)},
+		modelsFile:        {Data: []byte("package app\n\ntype User struct{}\n")},
+		"cmd/app/main.go": file("\t\"fmt\"\n", "var _ = fmt.Sprint"),
 	}
-	if _, err := dbImporters(fsys, []string{"missing"}); err == nil {
-		t.Error("missing dir: want error")
+	if f, err := scanBoundaryFacts(none); err != nil || len(f.importers) != 0 || f.layeringTest {
+		t.Errorf("no importer: got %v, %v; want no importers, no layering test, no error", f, err)
 	}
-	if _, err := dbImporters(fstest.MapFS{}, []string{"a"}); err == nil {
-		t.Error("no go.mod: want error")
+
+	// Each error case asserts its own message, so it fails on its own path.
+	errCases := map[string]struct {
+		fsys fstest.MapFS
+		want string
+	}{
+		"zero go files": {fstest.MapFS{
+			"go.mod":             {Data: []byte(goMod)},
+			"cmd/README.md":      {Data: []byte("x")},
+			"internal/README.md": {Data: []byte("x")},
+			modelsFile + ".txt":  {Data: []byte("x")},
+		}, "the scan read no Go files"},
+		"no go.mod": {fstest.MapFS{
+			modelsFile: {Data: []byte(models)},
+		}, "go.mod"},
+		"no models.go": {fstest.MapFS{
+			"go.mod":          {Data: []byte(goMod)},
+			"cmd/app/main.go": file(dbPath, "var _ db.User"),
+		}, "models.go"},
+		"models.go without exported type": {fstest.MapFS{
+			"go.mod":   {Data: []byte(goMod)},
+			modelsFile: {Data: []byte("package app\n\ntype row struct{}\n\nfunc New() {}\n")},
+		}, "declares no exported type"},
+	}
+	for name, c := range errCases {
+		_, err := scanBoundaryFacts(c.fsys)
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: err = %v, want one containing %q", name, err, c.want)
+		}
+	}
+
+	// canonicalBoundary needs the layering test only when it generates the
+	// http sentence; an http importer gets its own sentence instead.
+	if _, err := canonicalBoundary(boundaryFacts{importers: []string{"internal/app"}, models: []string{"User"}}); err == nil {
+		t.Error("layering test missing, http sentence generated: want error")
+	}
+	s, err := canonicalBoundary(boundaryFacts{importers: []string{"internal/http/handlers"}, models: []string{"User"}})
+	if err != nil {
+		t.Fatalf("http importer without layering test: %v", err)
+	}
+	wantS := []string{
+		"`internal/http/handlers` imports `internal/db`.",
+		"`internal/app/models.go` defines the types `app.User`; the HTTP layer uses them instead of the sqlc row types.",
+	}
+	if strings.Join(s, "\n") != strings.Join(wantS, "\n") {
+		t.Errorf("canonicalBoundary = %q, want %q", s, wantS)
+	}
+	if _, err := canonicalBoundary(boundaryFacts{layeringTest: true}); err == nil {
+		t.Error("no models: want error")
 	}
 }
