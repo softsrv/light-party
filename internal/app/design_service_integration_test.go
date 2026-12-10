@@ -11,7 +11,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/softsrv/light-party/internal/app"
 	"github.com/softsrv/light-party/internal/db"
@@ -24,7 +23,6 @@ func seedDesignPhoto(t *testing.T, ctx context.Context, queries *db.Queries, use
 	photo, err := queries.CreatePhoto(ctx, db.CreatePhotoParams{
 		ID: id, UserID: userID, StorageKey: userID.String() + "/" + id.String() + ".jpg",
 		ContentType: "image/jpeg", SizeBytes: 3,
-		CreatedAt: pgtype.Timestamptz{Time: time.Now(), Valid: true},
 	})
 	if err != nil {
 		t.Fatalf("seed photo: %v", err)
