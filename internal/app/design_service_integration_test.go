@@ -4,10 +4,12 @@ package app_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/softsrv/light-party/internal/app"
@@ -51,5 +53,38 @@ func TestIntegration_NewDesignPlacements(t *testing.T) {
 		FROM designs WHERE id = $1 AND user_id = $2 AND photo_id = $3`, design.ID, userID, photo.ID).Scan(&empty)
 	if err != nil || !empty {
 		t.Fatalf("persisted placements are a non-null empty JSON array: got %t, err %v", empty, err)
+	}
+}
+
+func TestIntegration_DesignPhotoOwnerConstraint(t *testing.T) {
+	pool := testDB(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	owner := seedUser(t, ctx, pool)
+	otherUser := seedUser(t, ctx, pool)
+	photo := seedDesignPhoto(t, ctx, db.New(pool), owner)
+
+	const insert = `INSERT INTO designs (user_id, photo_id, name, submission_key) VALUES ($1, $2, 'Roofline', $3)`
+	if _, err := pool.Exec(ctx, insert, owner, photo.ID, uuid.New()); err != nil {
+		t.Fatalf("insert with matching owner and photo: %v", err)
+	}
+	_, err := pool.Exec(ctx, insert, otherUser, photo.ID, uuid.New())
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "23503" || pgErr.ConstraintName != "designs_photo_owner_fkey" {
+		t.Fatalf("cross-owner insert: got %v, want photo ownership foreign key violation", err)
+	}
+	for _, tc := range []struct {
+		column string
+		userID any
+		photoID any
+	}{
+		{column: "user_id", userID: nil, photoID: photo.ID},
+		{column: "photo_id", userID: owner, photoID: nil},
+	} {
+		_, err := pool.Exec(ctx, insert, tc.userID, tc.photoID, uuid.New())
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "23502" || pgErr.ColumnName != tc.column {
+			t.Errorf("insert with null %s: got %v, want not-null violation", tc.column, err)
+		}
 	}
 }
