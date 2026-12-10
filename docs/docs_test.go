@@ -402,15 +402,18 @@ func TestScopeDocs(t *testing.T) {
 // ── docs/05-infrastructure.md against the Dockerfile and the Makefile ──────
 
 var (
-	uidRe       = regexp.MustCompile(`\b(UID|GID)\s*[:=]?\s*(\d+)`)
-	userRe      = regexp.MustCompile(`\bUSER\s+(\d+)(?::(\d+))?`)
-	entryRe     = regexp.MustCompile(`\bENTRYPOINT\s*(\[[^\]]*\])`)
-	buildOutRe  = regexp.MustCompile(`\bgo build\b.*?\s-o\s+(\S+)`)
-	latestRe    = regexp.MustCompile(`(?:^|[^\w./-])([a-z][\w./-]*[\w]):latest\b`)
-	appImageRe  = regexp.MustCompile(`(?:^|[^\w./-])([a-z][\w./-]*[\w]):(dev|prod)\b`)
-	makeWordRe  = regexp.MustCompile(`(?:^|[^\w.-])make[ \t]+([A-Za-z][\w-]*)`)
-	makeVarRe   = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)\s*:?=\s*(.*?)\s*$`)
-	makeRuleRe  = regexp.MustCompile(`^([a-z][a-z0-9-]*)\s*:(?:[^=]|$)`)
+	uidRe      = regexp.MustCompile(`\b(UID|GID)\s*[:=]?\s*(\d+)`)
+	userRe     = regexp.MustCompile(`\bUSER\s+(\d+)(?::(\d+))?`)
+	entryRe    = regexp.MustCompile(`\bENTRYPOINT\s*(\[[^\]]*\])`)
+	buildOutRe = regexp.MustCompile(`\bgo build\b.*?\s-o\s+(\S+)`)
+	latestRe   = regexp.MustCompile(`(?:^|[^\w./-])([a-z][\w./-]*[\w]):latest\b`)
+	appImageRe = regexp.MustCompile(`(?:^|[^\w./-])([a-z][\w./-]*[\w]):(dev|prod)\b`)
+	makeWordRe = regexp.MustCompile(`(?:^|[^\w.-])make[ \t]+([A-Za-z](?:[\w./-]*\w)?)`)
+	makeVarRe  = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)\s*:?=\s*(.*?)\s*$`)
+	// makeRuleRe matches a rule line at column 0: its target list (literal
+	// names or variable references such as $(DAISYUI)) before a single ':'.
+	// Special targets (.PHONY and the like) start with '.' and are not targets.
+	makeRuleRe  = regexp.MustCompile(`^([^\s.:=#][^:=]*?)\s*:(?:[^=]|$)`)
 	makeRefRe   = regexp.MustCompile(`\$\(([A-Za-z_][A-Za-z0-9_]*)\)`)
 	appTagInRun = regexp.MustCompile(`(?:^|[^\w./-])([a-z][\w./-]*[\w]:(?:dev|prod))\b`)
 )
@@ -589,11 +592,16 @@ func parseMakefile(src string) (makeFacts, error) {
 		return s
 	}
 	for _, r := range rules {
-		m.order = append(m.order, r.name)
-		for _, l := range r.lines {
-			l = strings.TrimLeft(normalizeSpace(expand(l)), "@-+ ")
-			if l != "" {
-				m.recipes[r.name] = append(m.recipes[r.name], l)
+		for _, name := range strings.Fields(expand(r.name)) {
+			if _, seen := m.recipes[name]; !seen {
+				m.order = append(m.order, name)
+				m.recipes[name] = nil
+			}
+			for _, l := range r.lines {
+				l = strings.TrimLeft(normalizeSpace(expand(l)), "@-+ ")
+				if l != "" {
+					m.recipes[name] = append(m.recipes[name], l)
+				}
 			}
 		}
 	}
@@ -930,6 +938,7 @@ All workflows are driven by ^make^. No ^bash^ scripts.
 | ^make build^ | ^go build -o ./out/demo ./cmd/app^ |
 | ^make prod^ | ^docker build -t demo:prod .^ |
 | ^make clean^ | ^rm -rf ./out^ |
+| ^make gen.txt^ | ^touch gen.txt^ |
 | ^make migrate-up^ | ^migrate … up^, run inside the dev app container |
 | ^make migrate-new NAME=x^ | ^migrate create -seq x^, in a throwaway dev container |
 
@@ -989,66 +998,69 @@ func TestInfraMatchesCode(t *testing.T) {
 	}
 
 	bad := map[string]infraInput{
-		"UID in prose":                        doc("The container runs as UID 4242.", "The container runs as UID 1000."),
-		"UID in fence":                        doc("Run as UID 4242, GID 4243", "Run as UID 1000, GID 4243"),
-		"GID in fence":                        doc("GID 4243", "GID 1000"),
-		"USER in fence":                       doc("USER 4242:4243", "USER 1000"),
-		"USER gid in fence":                   doc("USER 4242:4243", "USER 4242:1000"),
-		"UID in code span":                    doc("The container runs", "The container (^UID 1000^) runs"),
-		"UID in table cell":                   doc("run inside the dev app container", "run as UID 1000"),
-		"UID in checklist":                    doc("Container runs as UID 4242", "Container runs as UID 1000"),
-		"UID in indented code":                doc("The container runs", "    UID 1000\n\nThe container runs"),
-		"app image in code span":              doc("^demo:prod^", "^app:prod^"),
-		"app image in prose":                  doc("The container runs", "Image demo:dev runs"),
-		"app image in fence":                  doc("  USER 4242:4243\n", "  USER 4242:4243\n  Image: other:prod\n"),
-		"app image in table cell":             doc("in a throwaway dev container", "in a throwaway dev container for app:dev"),
-		"base image tag in fence":             doc("golang:1.27-alpine\n  Step", "golang:1.20-alpine\n  Step"),
-		"base image tag in prose":             doc("The container runs", "Built on golang:1.20-alpine, the container runs"),
-		"base image tag in span":              doc("The container runs", "The container (^gcr.io/distroless/static:1^) runs"),
-		"alpine alternative in fence":         doc("static:latest\n", "static:latest (or alpine:latest)\n"),
-		"alpine alternative in prose":         doc("The container runs", "Or alpine:latest. The container runs"),
-		"ENTRYPOINT in fence":                 doc(`ENTRYPOINT ["./demo"]`, `ENTRYPOINT ["/app/bin/demo"]`),
-		"ENTRYPOINT in prose":                 doc("The container runs", `ENTRYPOINT ["./app"] runs`),
-		"ENTRYPOINT in span":                  doc("The container runs", `The ^ENTRYPOINT ["./app"]^ runs`),
-		"build -o in fence":                   doc("-o /build/bin/demo", "-o /app/bin/demo"),
-		"build -o in span":                    doc("The container runs", "The ^go build -o bin/app ./cmd/app^ runs"),
-		"build -o in prose":                   doc("The container runs", "go build -o bin/app ./cmd/app runs"),
-		"build -o in table cell":              doc("^go build -o ./out/demo ./cmd/app^", "^go build -o ./out/demo ./cmd/app^ or go build -o bin/app"),
-		"make target in prose":                doc("The container runs", "Run make deploy. The container runs"),
-		"make target in fence":                doc("  USER 4242:4243\n", "  USER 4242:4243\n  make deploy\n"),
-		"make target in span":                 doc("The container runs", "The ^make deploy^ container runs"),
-		"make target in table cell":           doc("in a throwaway dev container", "in a throwaway dev container, then make deploy"),
-		"make target in first cell":           doc("| ^make clean^ | ^rm -rf ./out^ |", "| ^make clean^ | ^rm -rf ./out^ |\n| ^make deploy^ | ^x^ |"),
-		"make followed by a word":             doc("The container runs", "Make sure; make sure the container runs"),
-		"row span not in the recipe":          doc("^rm -rf ./out^", "^rm -rf bin/^"),
-		"row span of a wrong ellipsis":        doc("^migrate … up^", "^up … migrate^"),
-		"row param not in the recipe":         doc("^migrate create -seq x^", "^migrate create -seq y^"),
-		"row without a target span":           doc("| ^make clean^ |", "| clean |"),
-		"target undocumented":                 doc("| ^make clean^ | ^rm -rf ./out^ |\n", ""),
-		"target only in a comment":            doc("| ^make clean^ | ^rm -rf ./out^ |", "<!-- | ^make clean^ | ^rm -rf ./out^ | -->"),
-		"target only in a heading":            doc("| ^make clean^ | ^rm -rf ./out^ |", "### ^make clean^"),
-		"no Makefile section":                 doc("## Makefile", "## Make"),
-		"dev-only target in checklist":        doc("- ^APP_ENV=production^ is set", "- ^APP_ENV=production^ is set\n- Run ^make migrate-up^"),
-		"dev-only target with a first-line @": doc("- ^APP_ENV=production^ is set", "- ^APP_ENV=production^ is set\n- Run ^make migrate-new^"),
-		"checklist gives a process":           doc("how is not decided yet", "run the migrate tool"),
-		"checklist missing":                   doc("## Production Deployment Checklist", "## Checklist"),
-		"dockerignore not linked":             doc("[^.dockerignore^](../.dockerignore)", "^.dockerignore^"),
-		"dockerignore wrong link":             doc("](../.dockerignore)", "](.dockerignore)"),
-		"dockerignore link in comment":        doc("[^.dockerignore^](../.dockerignore).", "<!-- [^.dockerignore^](../.dockerignore) -->"),
-		"dockerignore copied in fence":        doc("The list lives", "~~~\n.env\n~~~\n\nThe list lives"),
-		"dockerignore copied indented":        doc("The list lives", "    .env\n\nThe list lives"),
-		"no dockerignore section":             doc("### ^.dockerignore^", "### ignore"),
-		"code USER changed":                   docker("USER 4242:4243", "USER 5000:4243"),
-		"code GID changed":                    docker("USER 4242:4243", "USER 4242:5000"),
-		"code ENTRYPOINT changed":             docker(`ENTRYPOINT ["./demo"]`, `ENTRYPOINT ["./other"]`),
-		"code build -o changed":               docker("-o /build/bin/demo", "-o /build/bin/other"),
-		"code base image changed":             docker("golang:1.27-alpine", "golang:1.28-alpine"),
-		"code runtime image changed":          docker("static:latest", "static:nonroot"),
-		"code APP_NAME changed":               mk("APP_NAME := demo", "APP_NAME := other"),
-		"code BIN_DIR changed":                mk("BIN_DIR  := ./out", "BIN_DIR  := ./dist"),
-		"code recipe changed":                 mk("docker build -t $(APP_NAME):prod", "docker build -t $(APP_NAME):prod --pull"),
-		"code target added":                   mk("clean:\n", "extra:\n\ttrue\n\nclean:\n"),
-		"code target removed":                 mk("clean:\n\trm -rf $(BIN_DIR)\n\n", ""),
+		"UID in prose":                         doc("The container runs as UID 4242.", "The container runs as UID 1000."),
+		"UID in fence":                         doc("Run as UID 4242, GID 4243", "Run as UID 1000, GID 4243"),
+		"GID in fence":                         doc("GID 4243", "GID 1000"),
+		"USER in fence":                        doc("USER 4242:4243", "USER 1000"),
+		"USER gid in fence":                    doc("USER 4242:4243", "USER 4242:1000"),
+		"UID in code span":                     doc("The container runs", "The container (^UID 1000^) runs"),
+		"UID in table cell":                    doc("run inside the dev app container", "run as UID 1000"),
+		"UID in checklist":                     doc("Container runs as UID 4242", "Container runs as UID 1000"),
+		"UID in indented code":                 doc("The container runs", "    UID 1000\n\nThe container runs"),
+		"app image in code span":               doc("^demo:prod^", "^app:prod^"),
+		"app image in prose":                   doc("The container runs", "Image demo:dev runs"),
+		"app image in fence":                   doc("  USER 4242:4243\n", "  USER 4242:4243\n  Image: other:prod\n"),
+		"app image in table cell":              doc("in a throwaway dev container", "in a throwaway dev container for app:dev"),
+		"base image tag in fence":              doc("golang:1.27-alpine\n  Step", "golang:1.20-alpine\n  Step"),
+		"base image tag in prose":              doc("The container runs", "Built on golang:1.20-alpine, the container runs"),
+		"base image tag in span":               doc("The container runs", "The container (^gcr.io/distroless/static:1^) runs"),
+		"alpine alternative in fence":          doc("static:latest\n", "static:latest (or alpine:latest)\n"),
+		"alpine alternative in prose":          doc("The container runs", "Or alpine:latest. The container runs"),
+		"ENTRYPOINT in fence":                  doc(`ENTRYPOINT ["./demo"]`, `ENTRYPOINT ["/app/bin/demo"]`),
+		"ENTRYPOINT in prose":                  doc("The container runs", `ENTRYPOINT ["./app"] runs`),
+		"ENTRYPOINT in span":                   doc("The container runs", `The ^ENTRYPOINT ["./app"]^ runs`),
+		"build -o in fence":                    doc("-o /build/bin/demo", "-o /app/bin/demo"),
+		"build -o in span":                     doc("The container runs", "The ^go build -o bin/app ./cmd/app^ runs"),
+		"build -o in prose":                    doc("The container runs", "go build -o bin/app ./cmd/app runs"),
+		"build -o in table cell":               doc("^go build -o ./out/demo ./cmd/app^", "^go build -o ./out/demo ./cmd/app^ or go build -o bin/app"),
+		"make target in prose":                 doc("The container runs", "Run make deploy. The container runs"),
+		"make target in fence":                 doc("  USER 4242:4243\n", "  USER 4242:4243\n  make deploy\n"),
+		"make target in span":                  doc("The container runs", "The ^make deploy^ container runs"),
+		"make target in table cell":            doc("in a throwaway dev container", "in a throwaway dev container, then make deploy"),
+		"make target in first cell":            doc("| ^make clean^ | ^rm -rf ./out^ |", "| ^make clean^ | ^rm -rf ./out^ |\n| ^make deploy^ | ^x^ |"),
+		"make followed by a word":              doc("The container runs", "Make sure; make sure the container runs"),
+		"row span not in the recipe":           doc("^rm -rf ./out^", "^rm -rf bin/^"),
+		"row span of a wrong ellipsis":         doc("^migrate … up^", "^up … migrate^"),
+		"row param not in the recipe":          doc("^migrate create -seq x^", "^migrate create -seq y^"),
+		"row without a target span":            doc("| ^make clean^ |", "| clean |"),
+		"target undocumented":                  doc("| ^make clean^ | ^rm -rf ./out^ |\n", ""),
+		"target only in a comment":             doc("| ^make clean^ | ^rm -rf ./out^ |", "<!-- | ^make clean^ | ^rm -rf ./out^ | -->"),
+		"target only in a heading":             doc("| ^make clean^ | ^rm -rf ./out^ |", "### ^make clean^"),
+		"no Makefile section":                  doc("## Makefile", "## Make"),
+		"dev-only target in checklist":         doc("- ^APP_ENV=production^ is set", "- ^APP_ENV=production^ is set\n- Run ^make migrate-up^"),
+		"dev-only target with a first-line @":  doc("- ^APP_ENV=production^ is set", "- ^APP_ENV=production^ is set\n- Run ^make migrate-new^"),
+		"checklist gives a process":            doc("how is not decided yet", "run the migrate tool"),
+		"checklist missing":                    doc("## Production Deployment Checklist", "## Checklist"),
+		"dockerignore not linked":              doc("[^.dockerignore^](../.dockerignore)", "^.dockerignore^"),
+		"dockerignore wrong link":              doc("](../.dockerignore)", "](.dockerignore)"),
+		"dockerignore link in comment":         doc("[^.dockerignore^](../.dockerignore).", "<!-- [^.dockerignore^](../.dockerignore) -->"),
+		"dockerignore copied in fence":         doc("The list lives", "~~~\n.env\n~~~\n\nThe list lives"),
+		"dockerignore copied indented":         doc("The list lives", "    .env\n\nThe list lives"),
+		"no dockerignore section":              doc("### ^.dockerignore^", "### ignore"),
+		"code USER changed":                    docker("USER 4242:4243", "USER 5000:4243"),
+		"code GID changed":                     docker("USER 4242:4243", "USER 4242:5000"),
+		"code ENTRYPOINT changed":              docker(`ENTRYPOINT ["./demo"]`, `ENTRYPOINT ["./other"]`),
+		"code build -o changed":                docker("-o /build/bin/demo", "-o /build/bin/other"),
+		"code base image changed":              docker("golang:1.27-alpine", "golang:1.28-alpine"),
+		"code runtime image changed":           docker("static:latest", "static:nonroot"),
+		"code APP_NAME changed":                mk("APP_NAME := demo", "APP_NAME := other"),
+		"code BIN_DIR changed":                 mk("BIN_DIR  := ./out", "BIN_DIR  := ./dist"),
+		"code recipe changed":                  mk("docker build -t $(APP_NAME):prod", "docker build -t $(APP_NAME):prod --pull"),
+		"code target added":                    mk("clean:\n", "extra:\n\ttrue\n\nclean:\n"),
+		"code target removed":                  mk("clean:\n\trm -rf $(BIN_DIR)\n\n", ""),
+		"variable-defined target undocumented": doc("| ^make gen.txt^ | ^touch gen.txt^ |\n", ""),
+		"code variable-defined target added":   mk("GEN := gen.txt", "GEN := gen.txt more.txt"),
+		"code variable target renamed":         mk("GEN := gen.txt", "GEN := gen2.txt"),
 		"code target made dev-only": {swap(goodInfraDoc, "- ^APP_ENV=production^ is set", "- ^APP_ENV=production^ is set\n- Run ^make clean^"),
 			goodDockerfile, swap(goodMakefile, "\trm -rf $(BIN_DIR)\n", "\t$(DEV_EXEC) rm -rf $(BIN_DIR)\n")},
 		"Dockerfile without USER":     docker("USER 4242:4243\n", ""),

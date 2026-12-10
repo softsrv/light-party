@@ -57,6 +57,7 @@ All development and deployment workflows are driven by `make`. No `bash` scripts
 | `make fmt` | `gofmt -w .` |
 | `make lint` | `golangci-lint run` |
 | `make daisyui-install` | Download `daisyui.mjs` and `daisyui-theme.mjs` into `web/static/css/`; make dev and make dev-up run it first when the DaisyUI bundle is missing |
+| `make web/static/css/daisyui.mjs` | `$(MAKE) daisyui-install`: the DaisyUI bundle as a file target, run only when the file is missing; make dev and make dev-up depend on it |
 | `make tailwind` | One-shot Tailwind CSS build (minified) |
 | `make migrate-up` | `migrate … up`, run inside the dev app container |
 | `make migrate-down` | `migrate … down 1`, run inside the dev app container |
