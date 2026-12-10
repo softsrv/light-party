@@ -6,32 +6,28 @@
 
 The Dockerfile uses two stages to produce a minimal, secure runtime image.
 
-```
-Stage 1: builder
-  Base:    golang:1.27-alpine
-  Purpose: compile the Go binary with all dependencies
-  Steps:
-    - Copy go.mod / go.sum; download modules (layer cache)
-    - Copy source; run `go build -ldflags="-s -w" -o /app/bin/app ./cmd/app`
-    - Strip debug symbols (-s -w) to reduce binary size
+- **Builder:** `Dockerfile` pins the Alpine Go image by tag and digest. Its
+  Go patch matches the `toolchain` directive in `go.mod`, which CI also uses.
+  The builder generates CSS with Tailwind and then compiles the Go binary.
+- **Runtime:** `Dockerfile` pins a Debian-versioned Distroless nonroot image by
+  digest. It ships the compiled binary and web assets and runs as `65532:65532`.
 
-Stage 2: runtime
-  Base:    gcr.io/distroless/static:latest  (or alpine:latest)
-  Purpose: minimal attack surface — no shell, no package manager
-  Steps:
-    - Create non-root user (UID 1000, GID 1000)
-    - Copy compiled binary from builder stage
-    - Copy web/templates and web/static (if not embedded in binary)
-    - Set USER 1000
-    - EXPOSE 8080
-    - ENTRYPOINT ["/app/bin/app"]
-```
+Run `make daisyui-install` before building the production image. The target
+checks both standalone bundles against the release and SHA-256 hashes in the
+Makefile before replacing either installed bundle. `make dev` and `make dev-up`
+verify both local bundles and fetch them again if either is missing or stale.
+These targets require `curl` for downloads and GNU `sha256sum` for verification.
+
+`compose.dev.yaml` owns the Postgres image reference; CI uses the same tag and
+digest. Compose also pins smtp4dev. CI jobs request the Ubuntu 24.04 runner
+family, not a specific revision of GitHub's hosted image. The Alpine base
+digest does not pin packages fetched by `apk add`.
 
 **Security properties:**
 - No secrets baked into layers — all config comes from env vars at runtime
-- Non-root execution (UID 1000)
-- Distroless base has no shell → no exec attacks if container is compromised
-- Build artifacts stay in the builder stage; runtime image contains only the binary
+- Non-root execution (UID 65532)
+- Distroless base has no shell or package manager
+- The Go toolchain and build tools stay in the builder stage
 
 ### `.dockerignore`
 
@@ -44,6 +40,7 @@ bin/
 tmp/
 node_modules/
 web/static/css/dist/    # Tailwind output (rebuilt in Docker build)
+web/static/css/.daisyui.* # Temporary DaisyUI downloads
 ```
 
 ---

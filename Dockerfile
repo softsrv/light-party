@@ -24,7 +24,7 @@ RUN apk add --no-cache curl libstdc++ && \
     echo "${TW_HASH}  /usr/local/bin/tailwindcss" | sha256sum -c && \
     chmod +x /usr/local/bin/tailwindcss
 
-# Build Tailwind CSS
+# Build Tailwind CSS using the bundles verified by make daisyui-install in CI.
 COPY web/static/css/app.css ./web/static/css/app.css
 COPY web/static/css/daisyui.mjs ./web/static/css/daisyui.mjs
 COPY web/static/css/daisyui-theme.mjs ./web/static/css/daisyui-theme.mjs
