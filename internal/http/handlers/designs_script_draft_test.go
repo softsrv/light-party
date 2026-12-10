@@ -263,29 +263,77 @@ func TestDesignEditorScriptSendsReferenceOnScreen(t *testing.T) {
 	}
 }
 
-// Claim 1.10: a blank reference length and a failed refresh both say the list
-// is out of date; neither sends the draft measured against anything else.
-func TestDesignEditorScriptShoppingOutOfDate(t *testing.T) {
+// shoppingState reads what the user sees in the shopping section now: its
+// out-of-date note (empty when none) and whether product rows are shown.
+func shoppingState(t *testing.T, vm *goja.Runtime) (status string, rows bool) {
+	t.Helper()
+	v, err := vm.RunString(`JSON.stringify({ status: shoppingStatus(), rows: root.sel['[data-shopping-list]'].querySelector('[data-shopping-rows]') !== null })`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var s struct {
+		Status string
+		Rows   bool
+	}
+	if err := json.Unmarshal([]byte(v.String()), &s); err != nil {
+		t.Fatal(err)
+	}
+	return s.Status, s.Rows
+}
+
+// freshOutOfDateEditor runs the real script over a calibrated design whose
+// shopping section shows product rows and no note, and checks that start state,
+// so each scenario observes only what its own action changed.
+func freshOutOfDateEditor(t *testing.T) (*goja.Runtime, string) {
+	t.Helper()
 	ref := &design.Reference{Segment: design.Segment{X1: 0.125, Y1: 0.25, X2: 0.625, Y2: 0.25}, Length: 25, Unit: design.Feet, PhotoW: 1200, PhotoH: 600}
 	layout := []app.Placement{{LightID: c9Warm25ID, X1: 0.1, Y1: 0.1, X2: 0.5, Y2: 0.1}}
 	vm, _ := editorScript(t, app.EditorDesign{Layout: layout, Reference: ref, Shopping: shoppingFixture()})
-	shoppingURL := vm.Get("page").ToObject(vm).Get("shoppingUrl").String()
+	if status, rows := shoppingState(t, vm); status != "" || !rows {
+		t.Fatalf("start state: status %q, rows %v; want no note and rows shown", status, rows)
+	}
+	return vm, vm.Get("page").ToObject(vm).Get("shoppingUrl").String()
+}
 
+// Claim 1.10: a blank reference length says the list is out of date and sends
+// no draft measured against anything else.
+func TestDesignEditorScriptShoppingOutOfDateBlankLength(t *testing.T) {
+	vm, shoppingURL := freshOutOfDateEditor(t)
 	sent := takeCalls(t, vm, `lengthInput.value = ''; fire(lengthInput, 'input'); runTimers();`)
 	for _, s := range sent {
 		if s.URL == shoppingURL {
 			t.Errorf("a blank length still requested the list: %+v", s)
 		}
 	}
-	status, err := vm.RunString(`shoppingStatus()`)
-	if err != nil || !regexp.MustCompile(`out of date`).MatchString(status.String()) {
-		t.Fatalf("blank length status = %q (%v), want out of date", status, err)
+	want := "The shopping list is out of date. Enter the real length of the reference line."
+	if status, rows := shoppingState(t, vm); status != want || rows {
+		t.Fatalf("blank length: status %q, rows %v; want %q and no rows", status, rows, want)
 	}
+}
 
-	sent = takeCalls(t, vm, `lengthInput.value = '25'; respond = function () { return reply(500, 'boom'); }; fire(lengthInput, 'input'); runTimers();`)
-	requestTo(t, sent, shoppingURL)
-	status, err = vm.RunString(`shoppingStatus()`)
-	if err != nil || !regexp.MustCompile(`out of date`).MatchString(status.String()) {
-		t.Fatalf("failed refresh status = %q (%v), want out of date", status, err)
+// Claim 1.10: each way a refresh after a normal, valid edit can fail leaves the
+// user its own out-of-date note and drops the stale rows. Every case starts
+// from a fresh editor showing rows and no note, so the note can only come from
+// that failed refresh.
+func TestDesignEditorScriptShoppingOutOfDateRefreshFails(t *testing.T) {
+	cases := []struct {
+		name, respond, want string
+	}{
+		{"HTTP 500", `reply(500, 'boom')`, "The shopping list is out of date. It could not be refreshed."},
+		{"HTTP 404", `reply(404, '')`, "The shopping list is out of date. It could not be refreshed."},
+		{"session ended (redirect)", `(function () { var r = reply(0); r.type = 'opaqueredirect'; r.ok = false; return r; })()`, "The shopping list is out of date. Your session ended; sign in again."},
+		{"network error", `Promise.reject(new Error('offline'))`, "The shopping list is out of date. Check your connection and try again."},
+		{"200 without a section", `reply(200, '<p>nope</p>')`, "The shopping list is out of date. It could not be refreshed."},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			vm, shoppingURL := freshOutOfDateEditor(t)
+			// A normal valid edit: place a second light with the reference set.
+			sent := takeCalls(t, vm, `respond = function () { return `+tc.respond+`; }; fire(picker, 'click'); fire(photo, 'click', { clientX: 300, clientY: 100 }); runTimers();`)
+			requestTo(t, sent, shoppingURL)
+			if status, rows := shoppingState(t, vm); status != tc.want || rows {
+				t.Fatalf("after a failed refresh: status %q, rows %v; want %q and no rows", status, rows, tc.want)
+			}
+		})
 	}
 }
