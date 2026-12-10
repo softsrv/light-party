@@ -215,7 +215,7 @@ func TestDesignEditorScriptRefreshesShoppingList(t *testing.T) {
 
 	refresh := funcBody(t, src, "refreshShopping")
 	for _, want := range []string{
-		"fetch(shoppingUrl", "method: 'POST'", "body: saveBody()", // the draft on screen, as preview sends it
+		"fetch(shoppingUrl", "method: 'POST'", // the draft on screen; its body is TestDesignEditorScriptSendsReferenceOnScreen's
 		"[data-shopping-list]", "replaceWith(", // the section is swapped for the server's fragment
 		"out of date",                                                  // a failure says so
 		"revision !== state.revision", "activeShopping !== controller", // a stale reply never lands

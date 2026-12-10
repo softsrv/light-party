@@ -440,15 +440,31 @@
     }
   });
 
-  // Omit an untouched calibration; null is sent only for an explicit clear.
-  function saveBody() {
-    var draft = { placements: state.placements.map(function (p) {
+  function placementsOnScreen() {
+    return state.placements.map(function (p) {
       return { light_id: p.light_id, x1: p.x1, y1: p.y1, x2: p.x2, y2: p.y2 };
-    }) };
-    if (state.referenceChanged) {
-      draft.reference = state.reference && Object.assign({}, state.reference, { length: lengthInput.valueAsNumber, unit: unitInput.value });
-    }
+    });
+  }
+
+  // The reference line, length and unit the editor shows; null when none.
+  function referenceOnScreen() {
+    return state.reference ? Object.assign({}, state.reference, { length: lengthInput.valueAsNumber, unit: unitInput.value }) : null;
+  }
+
+  // Save omits an untouched calibration, so the stored one is preserved; null
+  // is sent only for an explicit clear.
+  function saveBody() {
+    var draft = { placements: placementsOnScreen() };
+    if (state.referenceChanged) draft.reference = referenceOnScreen();
     return JSON.stringify(draft);
+  }
+
+  // Every request that measures the draft (run estimates and the shopping
+  // list) sends the complete draft on screen: the reference is always present,
+  // null when the editor shows none, so a reference saved from another tab is
+  // never measured against in place of the one on screen.
+  function previewBody() {
+    return JSON.stringify({ placements: placementsOnScreen(), reference: referenceOnScreen() });
   }
 
   function showEstimates(estimates, message) {
@@ -493,7 +509,7 @@
     var fragment = '', message = '';
     try {
       var res = await fetch(shoppingUrl, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: saveBody(),
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: previewBody(),
         redirect: 'manual', credentials: 'same-origin', signal: controller.signal
       });
       if (res.type === 'opaqueredirect') {
@@ -549,7 +565,7 @@
     refreshShopping();
     try {
       var res = await fetch(previewUrl, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: saveBody(),
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: previewBody(),
         redirect: 'manual', credentials: 'same-origin', signal: controller.signal
       });
       if (res.type === 'opaqueredirect') {
