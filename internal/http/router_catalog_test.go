@@ -30,7 +30,7 @@ func catalogRouter(t *testing.T, queries *db.Queries) http.Handler {
 		t.Fatalf("parse partials: %v", err)
 	}
 	return NewRouter(t.Context(), RouterConfig{
-		Queries:   queries,
+		UserSvc:   app.NewUserService(queries, nil),
 		PhotoSvc:  app.NewPhotoService(nil, nil, app.PhotoServiceConfig{MaxBytes: 1 << 20, MaxPerUser: 1}),
 		Renderer:  handlers.NewTemplateRenderer(base, web.FS, "templates"),
 		JWTSecret: catalogTestSecret,
