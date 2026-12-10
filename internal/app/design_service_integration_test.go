@@ -76,8 +76,8 @@ func TestIntegration_DesignPhotoOwnerConstraint(t *testing.T) {
 		t.Fatalf("cross-owner insert: got %v, want photo ownership foreign key violation", err)
 	}
 	for _, tc := range []struct {
-		column string
-		userID any
+		column  string
+		userID  any
 		photoID any
 	}{
 		{column: "user_id", userID: nil, photoID: photo.ID},
