@@ -56,7 +56,7 @@ func (e designRouteEnv) router(t *testing.T) http.Handler {
 	}
 	return internalhttp.NewRouter(t.Context(), internalhttp.RouterConfig{
 		Queries: e.queries, Pool: e.pool,
-		PhotoSvc: app.NewPhotoService(e.queries, e.blobs, app.PhotoServiceConfig{MaxBytes: 5 << 20, MaxPerUser: 10}),
+		PhotoSvc:  app.NewPhotoService(e.queries, e.blobs, app.PhotoServiceConfig{MaxBytes: 5 << 20, MaxPerUser: 10}),
 		DesignSvc: app.NewDesignService(e.queries),
 		Renderer:  handlers.NewTemplateRenderer(base, web.FS, "templates"),
 		JWTSecret: designTestJWTSecret,
