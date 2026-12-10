@@ -40,8 +40,36 @@ func TestDomainModelTemplates(t *testing.T) {
 		assertContains(t, output, "member@example.com", "Member since January 2, 2024", "Sign Out", "</html>")
 	})
 	t.Run("dashboard", func(t *testing.T) {
-		output := renderPage(t, renderer, "dashboard.html", map[string]any{"User": user, "MaxMB": int64(10), "Photos": []app.Photo{}})
-		assertContains(t, output, "member@example.com", "No photos yet. Upload one to get started.")
+		output := renderPage(t, renderer, "dashboard.html", map[string]any{"User": user, "MaxMB": int64(17), "Photos": []app.Photo{}})
+		main := shellElement(t, output, "main")
+		assertContains(t, shellElement(t, main, "h1"), `>Welcome back</h1>`)
+		assertContains(t, main, `>member@example.com</p>`)
+		photos := shellElement(t, main, "section")
+		assertContains(t, shellElement(t, photos, "h2"), `>Your house photos</h2>`)
+		assertContains(t, photos, "JPEG, PNG, or WebP up to 17 MB.", "No photos yet. Upload one to get started.")
+		form := shellElement(t, photos, "form")
+		assertBrowseAttrs(t, form, "form", map[string]string{
+			"action": "/photos", "method": "post", "enctype": "multipart/form-data", "data-reset-on-success": "",
+			"hx-post": "/photos", "hx-encoding": "multipart/form-data", "hx-target": "#photo-gallery", "hx-swap": "outerHTML",
+		})
+		assertBrowseAttrs(t, form, "input", map[string]string{
+			"id": "house-photo", "name": "photo", "type": "file", "accept": "image/jpeg,image/png,image/webp", "required": "",
+		})
+		assertBrowseClasses(t, form, "input", "file-input", "file-input-bordered")
+		label := shellElement(t, form, "label")
+		assertBrowseAttrs(t, label, "label", map[string]string{"for": "house-photo"})
+		assertContains(t, label, `>House photo</label>`)
+		button := shellElement(t, form, "button")
+		assertBrowseAttrs(t, button, "button", map[string]string{"type": "submit"})
+		indicator := shellElement(t, button, "span")
+		assertBrowseClasses(t, indicator, "span", "htmx-indicator", "")
+		_, afterIndicator, _ := strings.Cut(button, indicator)
+		if label := strings.TrimSpace(strings.TrimSuffix(afterIndicator, "</button>")); label != "Upload" {
+			t.Errorf("submit button label = %q, want Upload", label)
+		}
+		if strings.Index(photos, form) >= strings.Index(photos, `id="photo-gallery"`) {
+			t.Error("upload form should precede the gallery")
+		}
 	})
 	t.Run("populated and empty session list", func(t *testing.T) {
 		ip := netip.MustParseAddr("192.0.2.4")
@@ -60,10 +88,45 @@ func TestDomainModelTemplates(t *testing.T) {
 	})
 	t.Run("populated and empty photo gallery", func(t *testing.T) {
 		photo := app.Photo{ID: uuid.New(), ContentType: "image/png", SizeBytes: 12, CreatedAt: created}
-		output := renderPartial(t, renderer, "partials/photo-gallery.html", map[string]any{"Photos": []app.Photo{photo}})
-		assertContains(t, output, "/photos/"+photo.ID.String(), "House photo uploaded Jan 2, 2024", "Jan 2, 2024")
-		output = renderPartial(t, renderer, "partials/photo-gallery.html", map[string]any{"Photos": []app.Photo{}})
-		assertContains(t, output, "No photos yet. Upload one to get started.")
+		for _, tc := range []struct {
+			name   string
+			photos []app.Photo
+			err    string
+		}{
+			{name: "populated", photos: []app.Photo{photo}},
+			{name: "empty"},
+			{name: "inline error", photos: []app.Photo{photo}, err: "Failed to delete photo. Please try again."},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				output := strings.TrimSpace(renderPartial(t, renderer, "partials/photo-gallery.html", map[string]any{
+					"Photos": tc.photos, "Error": tc.err,
+				}))
+				assertPhotoGalleryRoot(t, output)
+				if tc.err != "" {
+					assertContains(t, output, `role="alert"`, `<span>`+tc.err+`</span>`)
+				}
+				if len(tc.photos) == 0 {
+					assertContains(t, shellElement(t, output, "p"), "No photos yet. Upload one to get started.")
+					return
+				}
+				card := shellElement(t, output, "li")
+				assertBrowseClasses(t, card, "li", "card-sm", "card-compact")
+				photoPath := "/photos/" + photo.ID.String()
+				assertBrowseAttrs(t, card, "img", map[string]string{"src": photoPath, "alt": "House photo uploaded Jan 2, 2024"})
+				assertContains(t, shellElement(t, card, "time"), `>Jan 2, 2024</time>`)
+				link := shellElement(t, card, "a")
+				assertBrowseAttrs(t, link, "a", map[string]string{"href": photoPath + "/designs"})
+				assertContains(t, link, `>Manage designs</a>`)
+				button := shellElement(t, card, "button")
+				assertBrowseAttrs(t, button, "button", map[string]string{
+					"type": "button", "hx-delete": photoPath, "hx-target": "#photo-gallery", "hx-swap": "outerHTML",
+					"hx-confirm": "Delete this photo? Its designs will be deleted too.",
+				})
+				if label := strings.TrimSpace(button[strings.Index(button, ">")+1 : len(button)-len("</button>")]); label != "Delete" {
+					t.Errorf("photo action label = %q, want Delete", label)
+				}
+			})
+		}
 	})
 }
 
@@ -376,7 +439,7 @@ func TestSharedShell(t *testing.T) {
 		output := renderPage(t, renderer, "dashboard.html", map[string]any{
 			"User": app.User{Email: "member@example.com"}, "MaxMB": int64(10),
 		})
-		nav := assertSharedShell(t, output, "Dashboard", "max-w-3xl", "member@example.com")
+		nav := assertSharedShell(t, output, "Dashboard", "max-w-5xl", "member@example.com")
 		for _, link := range []struct{ path, label string }{{"/dashboard", "Dashboard"}, {"/catalog", "Catalog"}} {
 			if !regexp.MustCompile(`<a\s[^>]*\bhref="` + link.path + `"[^>]*>` + link.label + `</a>`).MatchString(nav) {
 				t.Errorf("missing %s navigation link to %s", link.label, link.path)
@@ -674,6 +737,73 @@ func shellElement(t *testing.T, output, tag string) string {
 	}
 	t.Fatalf("no complete <%s> element in %s", tag, output)
 	return ""
+}
+
+// assertPhotoGalleryRoot checks the boundary of the gallery's div, accounting
+// for nested divs in the alert and card bodies.
+func assertPhotoGalleryRoot(t *testing.T, output string) {
+	t.Helper()
+	divs := regexp.MustCompile(`</?div(?:\s[^>]*|)>`).FindAllStringIndex(output, -1)
+	if len(divs) == 0 || divs[0][0] != 0 {
+		t.Fatalf("gallery fragment does not start with its root div: %s", output)
+	}
+	assertBrowseAttrs(t, output, "div", map[string]string{"id": "photo-gallery"})
+	depth, ids := 0, 0
+	for _, loc := range divs {
+		tag := output[loc[0]:loc[1]]
+		if tag == "</div>" {
+			depth--
+		} else {
+			depth++
+			if browseAttrs(t, tag, "div")["id"] == "photo-gallery" {
+				ids++
+			}
+		}
+		if depth == 0 {
+			if loc[1] != len(output) || ids != 1 {
+				t.Fatalf("expected one complete #photo-gallery root: %s", output)
+			}
+			return
+		}
+	}
+	t.Fatalf("gallery root is not closed: %s", output)
+}
+
+// browseAttrs reads the first opening tag of this kind in a scoped template fragment.
+// The templates use double-quoted values and bare boolean attributes.
+func browseAttrs(t *testing.T, fragment, tag string) map[string]string {
+	t.Helper()
+	open := regexp.MustCompile(`<` + tag + `(?:\s[^>]*|/?)>`).FindString(fragment)
+	if open == "" {
+		t.Fatalf("no <%s> tag in %s", tag, fragment)
+	}
+	attrs := make(map[string]string)
+	pattern := regexp.MustCompile(`\s+([\w-]+)(?:="([^"]*)")?`)
+	for _, match := range pattern.FindAllStringSubmatch(open, -1) {
+		attrs[match[1]] = match[2]
+	}
+	return attrs
+}
+
+func assertBrowseAttrs(t *testing.T, fragment, tag string, want map[string]string) {
+	t.Helper()
+	attrs := browseAttrs(t, fragment, tag)
+	for name, value := range want {
+		if got, ok := attrs[name]; !ok || got != value {
+			t.Errorf("<%s> %s = %q (present: %v), want %q", tag, name, got, ok, value)
+		}
+	}
+}
+
+func assertBrowseClasses(t *testing.T, fragment, tag, want, obsolete string) {
+	t.Helper()
+	classes := strings.Fields(browseAttrs(t, fragment, tag)["class"])
+	if !slices.Contains(classes, want) {
+		t.Errorf("<%s> classes %v missing %q", tag, classes, want)
+	}
+	if obsolete != "" && slices.Contains(classes, obsolete) {
+		t.Errorf("<%s> classes %v contain obsolete %q", tag, classes, obsolete)
+	}
 }
 
 func renderPage(t *testing.T, renderer *handlers.TemplateRenderer, page string, data any) string {
