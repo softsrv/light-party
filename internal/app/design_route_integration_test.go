@@ -279,6 +279,43 @@ func TestIntegration_DesignRouteVerification(t *testing.T) {
 	}
 }
 
+func TestIntegration_DesignInvalidRequests(t *testing.T) {
+	e := newDesignRouteEnv(t)
+	router := e.router(t)
+	owner, token := e.user(t, true)
+	photo := e.photo(t, owner)
+	listPath := "/photos/" + photo.ID.String() + "/designs"
+	form := func(name, key string) string {
+		return url.Values{"name": {name}, "submission_key": {key}}.Encode()
+	}
+	validKey := uuid.NewString()
+	validForm := form("Valid name", validKey)
+	for _, tc := range []struct {
+		name, body, message string
+		status              int
+	}{
+		{"blank name", form(" \t", validKey), "Enter a design name of 1 to 100 characters.", http.StatusBadRequest},
+		{"overlong name", form(strings.Repeat("é", 101), validKey), "Enter a design name of 1 to 100 characters.", http.StatusBadRequest},
+		{"missing key", "name=Valid+name", "Invalid submission key.", http.StatusBadRequest},
+		{"invalid key", form("Valid name", "not-a-uuid"), "Invalid submission key.", http.StatusBadRequest},
+		{"zero key", form("Valid name", uuid.Nil.String()), "Invalid submission key.", http.StatusBadRequest},
+		{"malformed form", validForm + "&other=%zz", "Invalid design form.", http.StatusBadRequest},
+		{"body limit", validForm + "&pad=" + strings.Repeat("x", (1<<20)+1-len(validForm)-len("&pad=")), "Design form is too large.", http.StatusRequestEntityTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requireDesignResponse(t, designRequest(router, http.MethodPost, listPath, token, tc.body), tc.status, tc.message)
+			e.requireDesignCount(t, photo.ID, 0)
+		})
+	}
+	for _, req := range []struct{ method, path, body string }{
+		{http.MethodGet, "/photos/not-a-uuid/designs", ""}, {http.MethodPost, "/photos/not-a-uuid/designs", validForm},
+		{http.MethodGet, "/designs/not-a-uuid", ""},
+	} {
+		requireDesignResponse(t, designRequest(router, req.method, req.path, token, req.body), http.StatusNotFound)
+	}
+	e.requireDesignCount(t, photo.ID, 0)
+}
+
 func TestIntegration_DesignFlow(t *testing.T) {
 	e := newDesignRouteEnv(t)
 	router := e.router(t)
