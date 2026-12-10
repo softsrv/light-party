@@ -11,7 +11,7 @@
           <img src="/photos/{{.Design.PhotoID}}" alt="House photo for {{.Design.Name}}" class="block h-auto w-full" />
           {{/* Without a viewBox, percent positions follow the photo while strokes and radii stay in CSS pixels. */}}
           <svg class="pointer-events-none absolute inset-0 h-full w-full" data-overlay style="overflow: visible" role="group" aria-label="Light layout">
-            {{/* Same marks, order and offsets as design-editor.js builds from data-mark-geometry: every run, then every handle ring, then every delete control. Every size comes from .Geometry, the one owner. */}}
+            {{/* Same nodes, order and offsets as design-marks.js builds from data-mark-geometry (TestDesignEditorScriptMarksMatchServer compares them): every run, then every handle ring, then every delete control. Every size comes from .Geometry, the one owner. */}}
             {{range $i, $m := .Marks}}
             {{if $m.Dot}}
             <circle data-placement cx="{{$m.X1}}%" cy="{{$m.Y1}}%" r="{{$.Geometry.DotR}}" fill="currentColor" pointer-events="all" class="text-primary cursor-move touch-none" data-light="{{$m.LightID}}" data-index="{{$i}}" data-x1="{{$m.RX1}}" data-y1="{{$m.RY1}}" data-x2="{{$m.RX2}}" data-y2="{{$m.RY2}}"{{if $m.Hex}} style="color: {{$m.Hex}}"{{end}} />
@@ -41,5 +41,6 @@
     </div>
   </div>
 </div>
+<script src="/static/js/design-marks.js" defer></script>
 <script src="/static/js/design-editor.js" defer></script>
 {{end}}

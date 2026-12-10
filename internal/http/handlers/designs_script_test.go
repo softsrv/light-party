@@ -1,0 +1,160 @@
+package handlers_test
+
+import (
+	"encoding/json"
+	"html"
+	"io/fs"
+	"reflect"
+	"regexp"
+	"strings"
+	"testing"
+
+	"github.com/dop251/goja"
+
+	"github.com/softsrv/light-party/internal/app"
+	"github.com/softsrv/light-party/internal/catalog"
+	"github.com/softsrv/light-party/web"
+)
+
+// markNode is one SVG element of the overlay: what the server's template
+// drew, or what design-marks.js builds for the browser's live render.
+type markNode struct {
+	Name     string            `json:"name"`
+	Attrs    map[string]string `json:"attrs"`
+	Style    map[string]string `json:"style"`
+	Children []markNode        `json:"children"`
+	Text     string            `json:"text"`
+}
+
+var (
+	overlayBody = regexp.MustCompile(`(?s)<svg[^>]* data-overlay[^>]*>(.*?)</svg>`)
+	svgToken    = regexp.MustCompile(`(?s)<(/?)([a-z]+)((?:\s+[a-z][a-z0-9:-]*(?:="[^"]*")?)*)\s*(/?)>|([^<]+)`)
+	svgAttr     = regexp.MustCompile(`([a-z][a-z0-9:-]*)(?:="([^"]*)")?`)
+	pickerHex   = regexp.MustCompile(`data-light-id="([^"]*)" data-hex="([^"]*)"`)
+	layoutData  = regexp.MustCompile(` data-layout="([^"]*)"`)
+)
+
+// serverMarks parses the overlay the server rendered into nodes. A style
+// attribute becomes its declarations, as the script sets them one by one.
+func serverMarks(t *testing.T, body string) []markNode {
+	t.Helper()
+	m := overlayBody.FindStringSubmatch(body)
+	if m == nil {
+		t.Fatal("no overlay svg in the editor")
+	}
+	root := &markNode{}
+	stack := []*markNode{root}
+	for _, tok := range svgToken.FindAllStringSubmatch(m[1], -1) {
+		top := stack[len(stack)-1]
+		switch {
+		case tok[5] != "":
+			if text := strings.TrimSpace(html.UnescapeString(tok[5])); text != "" {
+				top.Text += text
+			}
+		case tok[1] == "/":
+			if len(stack) == 1 || top.Name != tok[2] {
+				t.Fatalf("unbalanced </%s> in the overlay", tok[2])
+			}
+			stack = stack[:len(stack)-1]
+		default:
+			n := markNode{Name: tok[2], Attrs: map[string]string{}, Style: map[string]string{}, Children: []markNode{}}
+			for _, a := range svgAttr.FindAllStringSubmatch(tok[3], -1) {
+				v := html.UnescapeString(a[2])
+				if a[1] != "style" {
+					n.Attrs[a[1]] = v
+					continue
+				}
+				for decl := range strings.SplitSeq(v, ";") {
+					if k, val, ok := strings.Cut(decl, ":"); ok {
+						n.Style[strings.TrimSpace(k)] = strings.TrimSpace(val)
+					}
+				}
+			}
+			top.Children = append(top.Children, n)
+			if tok[4] != "/" {
+				stack = append(stack, &top.Children[len(top.Children)-1])
+			}
+		}
+	}
+	if len(stack) != 1 {
+		t.Fatalf("unclosed <%s> in the overlay", stack[len(stack)-1].Name)
+	}
+	return root.Children
+}
+
+// scriptMarks runs the browser's mark builder (web/static/js/design-marks.js,
+// the code design-editor.js draws every live mark with) over the page's own
+// data-layout, data-mark-geometry and picker colours, as the browser does.
+func scriptMarks(t *testing.T, body string) []markNode {
+	t.Helper()
+	src, err := fs.ReadFile(web.FS, "static/js/design-marks.js")
+	if err != nil {
+		t.Fatalf("read design-marks.js: %v", err)
+	}
+	geometry := geometryAttr.FindStringSubmatch(body)
+	layout := layoutData.FindStringSubmatch(body)
+	if geometry == nil || layout == nil {
+		t.Fatal("the editor carries no data-mark-geometry or data-layout")
+	}
+	hex := map[string]string{}
+	for _, m := range pickerHex.FindAllStringSubmatch(body, -1) {
+		hex[html.UnescapeString(m[1])] = html.UnescapeString(m[2])
+	}
+	vm := goja.New()
+	if _, err := vm.RunString(string(src)); err != nil {
+		t.Fatalf("run design-marks.js: %v", err)
+	}
+	for name, v := range map[string]any{"geometryText": html.UnescapeString(geometry[1]), "layoutText": html.UnescapeString(layout[1]), "hexByLight": hex} {
+		if err := vm.Set(name, v); err != nil {
+			t.Fatalf("set %s: %v", name, err)
+		}
+	}
+	out, err := vm.RunString(`(function () {
+		var geom = LightPartyMarks.readGeometry(geometryText);
+		if (!geom) throw new Error('design-marks.js refused the page geometry');
+		var hex = {};
+		Object.keys(hexByLight).forEach(function (k) { hex[k] = hexByLight[k]; });
+		return JSON.stringify(LightPartyMarks.layout(JSON.parse(layoutText), geom, hex));
+	})()`)
+	if err != nil {
+		t.Fatalf("design-marks.js layout: %v", err)
+	}
+	var nodes []markNode
+	if err := json.Unmarshal([]byte(out.String()), &nodes); err != nil {
+		t.Fatalf("design-marks.js output %s: %v", out.String(), err)
+	}
+	return nodes
+}
+
+// One owner of mark geometry (claims 2.4 and 2.9): the browser's live render
+// (drops and drags this session) builds every node exactly as the server's
+// first render drew it, for every edit shape, including tied axes (a single
+// point, a horizontal and a vertical run) and directional ones on every
+// quadrant, so a reversed offset side, size, attribute, layer order or colour
+// in either renderer fails here.
+func TestDesignEditorScriptMarksMatchServer(t *testing.T) {
+	coloured := catalog.All()[0]
+	layout := make([]app.Placement, 0, len(editShapes)+1)
+	for _, s := range editShapes {
+		layout = append(layout, s.p)
+	}
+	// A real catalog light, so the colour style is compared too; a 45° run.
+	layout = append(layout, app.Placement{LightID: coloured.ID, X1: 0.25, Y1: 0.75, X2: 0.75, Y2: 0.25})
+	body := renderProductionEditor(t, layout)
+
+	server, script := serverMarks(t, body), scriptMarks(t, body)
+	if want := 4 * len(layout); len(server) != want {
+		t.Fatalf("server drew %d overlay nodes, want %d (run, two rings, delete per mark)", len(server), want)
+	}
+	if len(script) != len(server) {
+		t.Fatalf("script builds %d overlay nodes, server drew %d", len(script), len(server))
+	}
+	for i := range server {
+		if !reflect.DeepEqual(script[i], server[i]) {
+			t.Errorf("overlay node %d differs:\n server %+v\n script %+v", i, server[i], script[i])
+		}
+	}
+	if coloured.Hex == "" || server[len(layout)-1].Style["color"] != coloured.Hex {
+		t.Errorf("the catalog light's run is not coloured %q: %+v", coloured.Hex, server[len(layout)-1])
+	}
+}

@@ -7,7 +7,6 @@ import (
 	"html"
 	"html/template"
 	"io"
-	"io/fs"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -378,7 +377,7 @@ type renderedGeometry struct {
 
 var geometryAttr = regexp.MustCompile(` data-mark-geometry="([^"]*)"`)
 
-func pageGeometry(t *testing.T, body string) (renderedGeometry, map[string]any) {
+func pageGeometry(t *testing.T, body string) renderedGeometry {
 	t.Helper()
 	m := geometryAttr.FindStringSubmatch(body)
 	if m == nil {
@@ -386,14 +385,10 @@ func pageGeometry(t *testing.T, body string) (renderedGeometry, map[string]any) 
 	}
 	raw := html.UnescapeString(m[1])
 	var g renderedGeometry
-	var keys map[string]any
 	if err := json.Unmarshal([]byte(raw), &g); err != nil {
 		t.Fatalf("data-mark-geometry %q: %v", raw, err)
 	}
-	if err := json.Unmarshal([]byte(raw), &keys); err != nil {
-		t.Fatalf("data-mark-geometry %q: %v", raw, err)
-	}
-	return g, keys
+	return g
 }
 
 // attrNum reads a numeric attribute of a tag; a trailing % is reported.
@@ -425,16 +420,15 @@ var deleteGroup = regexp.MustCompile(`(?s)<g[^>]* data-delete[^>]*>.*?</g>`)
 var circleTag = regexp.MustCompile(`<circle[^>]*>`)
 
 // One owner of mark geometry (claim 2.4): the sizes the server drew every
-// mark with are exactly the page's data-mark-geometry, and design-editor.js
-// draws from that attribute, reading every one of its keys and holding no
-// size of its own.
+// mark with are exactly the page's data-mark-geometry. That the browser
+// builds the same marks from it is TestDesignEditorScriptMarksMatchServer.
 func TestDesignEditorMarkGeometryOneOwner(t *testing.T) {
 	layout := make([]app.Placement, len(editShapes))
 	for i, s := range editShapes {
 		layout[i] = s.p
 	}
 	body := renderProductionEditor(t, layout)
-	g, keys := pageGeometry(t, body)
+	g := pageGeometry(t, body)
 
 	for _, tag := range markTag.FindAllString(body, -1) {
 		if strings.HasPrefix(tag, "<circle") {
@@ -477,30 +471,6 @@ func TestDesignEditorMarkGeometryOneOwner(t *testing.T) {
 		t.Errorf("delete offset rule = %v px, tie (%v,%v); claim 2.4 says 18px, right and up", g.DeleteOffset, g.DeleteTieX, g.DeleteTieY)
 	}
 
-	script, err := fs.ReadFile(web.FS, "static/js/design-editor.js")
-	if err != nil {
-		t.Fatalf("read design-editor.js: %v", err)
-	}
-	js := string(script)
-	if !strings.Contains(js, "getAttribute('data-mark-geometry')") {
-		t.Error("design-editor.js must read its mark geometry from data-mark-geometry")
-	}
-	for key := range keys {
-		if !strings.Contains(js, "geom."+key) {
-			t.Errorf("design-editor.js never uses geom.%s from the page's geometry", key)
-		}
-	}
-	// No size of its own: every r, stroke-width and translate the script
-	// sets comes from geom.
-	for _, re := range []*regexp.Regexp{
-		regexp.MustCompile(`\b(?:r|'stroke-width')\s*:\s*'\d`),
-		regexp.MustCompile(`translate\(\s*-?\d`),
-		regexp.MustCompile(`(?i)\bvar\s+\w*(?:offset|radius)\w*\s*=\s*\d`),
-	} {
-		if loc := re.FindString(js); loc != "" {
-			t.Errorf("design-editor.js holds its own mark size: %q", loc)
-		}
-	}
 }
 
 func side(a, b, tie float64) float64 {
@@ -542,9 +512,7 @@ func TestDesignEditorDeleteControlClear(t *testing.T) {
 		dy, _ := strconv.ParseFloat(m[2], 64)
 		circle := circleTag.FindString(grp)
 		controlR, _ := attrNum(t, circle, "r")
-		ringR, _ := attrNum(t, h1, "r")
-		ringStroke, _ := attrNum(t, h1, "stroke-width")
-		ringOuter := ringR + ringStroke/2
+		ring1Outer, ring2Outer := ringOuterR(t, h1), ringOuterR(t, h2)
 		for _, size := range [][2]float64{{1000, 700}, {320, 240}, {40, 30}} {
 			w, h := size[0], size[1]
 			// Every position is read from the rendered markup.
@@ -564,19 +532,28 @@ func TestDesignEditorDeleteControlClear(t *testing.T) {
 			if math.Abs(cx-hx1) < 18 && math.Abs(cy-hy1) < 18 {
 				t.Errorf("%s on %vx%v: delete (%.1f,%.1f) is within 18px of end 1 on both axes", s.name, w, h, cx, cy)
 			}
-			// Handle 1 lies under handle 2 or overlaps it for a run shorter
-			// than 18px; there the claim is reach, not clearance, of handle 1.
-			if d := math.Hypot(cx-hx1, cy-hy1); d < ringOuter+controlR && math.Hypot(hx2-hx1, hy2-hy1) >= 18 {
-				t.Errorf("%s on %vx%v: delete overlaps handle 1 (%.1f < %v)", s.name, w, h, d, ringOuter+controlR)
+			// The control clears each rendered ring, by that ring's own
+			// radius and stroke, for every shape and run length.
+			if d := math.Hypot(cx-hx1, cy-hy1); d < ring1Outer+controlR {
+				t.Errorf("%s on %vx%v: delete overlaps handle 1 (%.1f < %v)", s.name, w, h, d, ring1Outer+controlR)
 			}
-			if d := math.Hypot(cx-hx2, cy-hy2); d < ringOuter+controlR {
-				t.Errorf("%s on %vx%v: delete overlaps handle 2 (%.1f < %v)", s.name, w, h, d, ringOuter+controlR)
+			if d := math.Hypot(cx-hx2, cy-hy2); d < ring2Outer+controlR {
+				t.Errorf("%s on %vx%v: delete overlaps handle 2 (%.1f < %v)", s.name, w, h, d, ring2Outer+controlR)
 			}
 			if d := distToSegment(cx, cy, rx1, ry1, rx2, ry2); d < runHalf+controlR {
 				t.Errorf("%s on %vx%v: delete overlaps the run (%.1f < %v)", s.name, w, h, d, runHalf+controlR)
 			}
 		}
 	}
+}
+
+// ringOuterR is a rendered handle ring's outer radius: its r plus half its
+// stroke.
+func ringOuterR(t *testing.T, ring string) float64 {
+	t.Helper()
+	r, _ := attrNum(t, ring, "r")
+	sw, _ := attrNum(t, ring, "stroke-width")
+	return r + sw/2
 }
 
 func distToSegment(px, py, x1, y1, x2, y2 float64) float64 {

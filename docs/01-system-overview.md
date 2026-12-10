@@ -117,6 +117,7 @@ Cross-cutting concerns (auth, logging, security headers, body-size limit, rate l
 │       │   └── app.css          # Tailwind input file (source); output goes to dist/
 │       └── js/
 │           ├── app.js           # Minimal JS: HTMX config, token-refresh listener
+│           ├── design-marks.js  # Design editor mark builder (runs, rings, delete controls); a Go test compares it with the server's markup
 │           └── design-editor.js # Design editor: place, move, stretch and delete lights on the photo, Save
 │
 ├── db/
