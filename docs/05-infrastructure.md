@@ -88,7 +88,7 @@ All development and deployment workflows are driven by `make`. No `bash` scripts
 | `make prod` | `docker build -t light-party:prod --build-arg APP_ENV=production .` |
 | `make clean` | `rm -rf ./bin tmp/` |
 
-`.air.toml` is configured to watch `**/*.go`, `web/templates/**`, and rebuild on change.
+`.air.toml` is configured to rebuild the development binary on Go, HTML, and CSS changes. With `make dev`, this includes the generated Tailwind stylesheet, so the rebuild picks up the new embedded CSS without a separate Go or template edit.
 
 ---
 

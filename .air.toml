@@ -6,7 +6,7 @@ tmp_dir = "tmp"
   cmd = "go build -o ./tmp/main ./cmd/app"
   entrypoint = ["./tmp/main"]
   include_ext = ["go", "html", "css"]
-  exclude_dir = ["tmp", "vendor", "web/static/css/dist", "data"]
+  exclude_dir = ["tmp", "vendor", "data"]
   delay = 1000
 
 [log]
