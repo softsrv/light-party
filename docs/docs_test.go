@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path"
 	"regexp"
@@ -407,18 +408,20 @@ var (
 	userRe     = regexp.MustCompile(`\bUSER\s+(\d+)(?::(\d+))?`)
 	entryRe    = regexp.MustCompile(`\bENTRYPOINT\s*(\[[^\]]*\])`)
 	buildOutRe = regexp.MustCompile(`\bgo build\b.*?\s-o\s+(\S+)`)
-	latestRe   = regexp.MustCompile(`(?:^|[^\w./-])([a-z][\w./-]*[\w]):latest\b`)
-	appImageRe = regexp.MustCompile(`(?:^|[^\w./-])([a-z][\w./-]*[\w]):(dev|prod)\b`)
+	// imageRefRe matches an image reference repo:tag as a whole word: a
+	// lowercase repository path not preceded by a path, URL or option
+	// character, and the full tag up to its last word character, so
+	// light-party:prod-old is read as tag prod-old, never as prod.
+	imageRefRe = regexp.MustCompile(`(?:^|[^\w./:@$-])([a-z](?:[a-z0-9._/-]*[a-z0-9])?):(\w(?:[\w.-]*\w)?)`)
 	makeWordRe = regexp.MustCompile(`(?:^|[^\w.-])make[ \t]+([A-Za-z](?:[\w./-]*\w)?)`)
 	makeVarRe  = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)\s*:?=\s*(.*?)\s*$`)
 	// makeRuleRe matches a rule line at column 0: its target list (literal
 	// names or variable references such as $(DAISYUI)) before a single ':'.
 	// Special targets (.PHONY and the like) start with '.' and are not targets.
-	makeRuleRe  = regexp.MustCompile(`^([^\s.:=#][^:=]*?)\s*:(?:[^=]|$)`)
-	makeRefRe   = regexp.MustCompile(`\$\(([A-Za-z_][A-Za-z0-9_]*)\)`)
-	appTagInRun = regexp.MustCompile(`(?:^|[^\w./-])([a-z][\w./-]*[\w]:(?:dev|prod))\b`)
-	absPathRe   = regexp.MustCompile(`(?:^|[^\w./-])(/[\w-][\w.-]*(?:/[\w.-]+)*)`)
-	workdirRe   = regexp.MustCompile(`\bWORKDIR\s+(\S+)`)
+	makeRuleRe = regexp.MustCompile(`^([^\s.:=#][^:=]*?)\s*:(?:[^=]|$)`)
+	makeRefRe  = regexp.MustCompile(`\$\(([A-Za-z_][A-Za-z0-9_]*)\)`)
+	absPathRe  = regexp.MustCompile(`(?:^|[^\w./-])(/[\w-][\w.-]*(?:/[\w.-]+)*)`)
+	workdirRe  = regexp.MustCompile(`\bWORKDIR\s+(\S+)`)
 )
 
 // collector gathers what a reader sees in a document as entries: a run of
@@ -808,11 +811,11 @@ func checkInfraCode(doc, dockerfile, makefile string) error {
 	top := blocks(p)
 	entries := visible(top, p.src)
 
-	appImages := map[string]bool{}
+	makeImages := map[string]bool{}
 	var makeBuildOut []string
 	for _, l := range m.all() {
-		for _, a := range appTagInRun.FindAllStringSubmatch(l, -1) {
-			appImages[a[1]] = true
+		for _, a := range imageRefRe.FindAllStringSubmatch(l, -1) {
+			makeImages[a[1]+":"+a[2]] = true
 		}
 		if o := buildOutRe.FindStringSubmatch(l); o != nil {
 			makeBuildOut = append(makeBuildOut, o[1])
@@ -874,11 +877,6 @@ func checkInfraCode(doc, dockerfile, makefile string) error {
 	if foundDocker && !showsBinary {
 		bad("## Docker does not state the runtime binary path %s (WORKDIR %s + ENTRYPOINT %q)", d.binary, d.workdir, d.entrypoint)
 	}
-	fromRes := map[string]*regexp.Regexp{}
-	for repo := range d.images {
-		fromRes[repo] = regexp.MustCompile(`(?:^|[^\w./-])` + regexp.QuoteMeta(repo) + `:(\w(?:[\w.-]*\w)?)`)
-	}
-
 	for _, e := range entries {
 		for _, u := range uidRe.FindAllStringSubmatch(e, -1) {
 			want := d.uid
@@ -894,21 +892,20 @@ func checkInfraCode(doc, dockerfile, makefile string) error {
 				bad("doc says USER %s:%s, the Dockerfile USER is %s:%s", u[1], u[2], d.uid, d.gid)
 			}
 		}
-		for repo, re := range fromRes {
-			for _, r := range re.FindAllStringSubmatch(e, -1) {
-				if r[1] != d.images[repo] {
-					bad("doc says base image %s:%s, the Dockerfile uses %s:%s", repo, r[1], repo, d.images[repo])
+		// Every image reference is owned by one file: a repository the
+		// Dockerfile builds FROM takes its tag from there; any other image
+		// must be one a Makefile recipe names. An image neither defines
+		// (an alternative base, a suffixed or renamed app tag) fails.
+		for _, r := range imageRefRe.FindAllStringSubmatch(e, -1) {
+			repo, tag := r[1], r[2]
+			if want, ok := d.images[repo]; ok {
+				if tag != want {
+					bad("doc says base image %s:%s, the Dockerfile uses %s:%s", repo, tag, repo, want)
 				}
+				continue
 			}
-		}
-		for _, r := range latestRe.FindAllStringSubmatch(e, -1) {
-			if _, ok := d.images[r[1]]; !ok {
-				bad("doc says image %s:latest, the Dockerfile builds on none named %s", r[1], r[1])
-			}
-		}
-		for _, r := range appImageRe.FindAllStringSubmatch(e, -1) {
-			if !appImages[r[1]+":"+r[2]] {
-				bad("doc says image %s:%s, the Makefile builds none by that name", r[1], r[2])
+			if !makeImages[repo+":"+tag] {
+				bad("doc says image %s:%s, which neither the Dockerfile FROM %q nor the Makefile (images %q) defines", repo, tag, d.images, slices.Sorted(maps.Keys(makeImages)))
 			}
 		}
 		for _, r := range entryRe.FindAllStringSubmatch(e, -1) {
@@ -1108,11 +1105,11 @@ func TestInfraMatchesCode(t *testing.T) {
 		"stale values in an inline comment":    doc("The container runs", "<!-- "+stale+" --> The container runs"),
 		"a target row only in a comment before the table": doc("| Target | Command / Behavior |",
 			"<!-- | ^make deploy^ | ^x^ | -->\n\n| Target | Command / Behavior |"),
-		"make and bash spans adjacent":    doc("^make^. No ^bash^ scripts.", "^make^ ^bash^ scripts."),
-		"remake is not a make command":    doc("The container runs", "A remake of the container runs"),
-		"table outside Makefile section":  doc("| ^GET /health^ | Always 200 |", "| ^GET /health^ | Always 200 |\n| ^DATABASE_URL^ | ^postgres://h:5432/db^ |"),
-		"ellipsis span in order":          doc("^migrate … up^", "^migrate … up^ and ^sh … migrate^"),
-		"tag of an unrelated repo is not": doc("The container runs", "The container (^other:1.2^) runs"),
+		"make and bash spans adjacent":           doc("^make^. No ^bash^ scripts.", "^make^ ^bash^ scripts."),
+		"remake is not a make command":           doc("The container runs", "A remake of the container runs"),
+		"table outside Makefile section":         doc("| ^GET /health^ | Always 200 |", "| ^GET /health^ | Always 200 |\n| ^DATABASE_URL^ | ^postgres://h:5432/db^ |"),
+		"ellipsis span in order":                 doc("^migrate … up^", "^migrate … up^ and ^sh … migrate^"),
+		"urls, volumes and ports are not images": doc("The container runs", "See ^https://h.example:8443/x^, ^demo-photos:/srv/data^, ^postgres://u@h:5432/db^. The container runs"),
 	}
 
 	bad := map[string]infraInput{
@@ -1134,6 +1131,13 @@ func TestInfraMatchesCode(t *testing.T) {
 		"base image tag in span":               doc("The container runs", "The container (^gcr.io/distroless/static:1^) runs"),
 		"alpine alternative in fence":          doc("static:latest\n", "static:latest (or alpine:latest)\n"),
 		"alpine alternative in prose":          doc("The container runs", "Or alpine:latest. The container runs"),
+		"versioned alpine alternative":         doc("static:latest\n", "static:latest (or alpine:3.22)\n"),
+		"unknown versioned base in prose":      doc("The container runs", "Built on debian:12-slim, the container runs"),
+		"unknown image in span":                doc("The container runs", "The container (^other:1.2^) runs"),
+		"app tag with a suffix":                doc("^demo:prod^", "^demo:prod-old^"),
+		"app tag with a dotted suffix":         doc("^demo:prod^", "^demo:prod.1^"),
+		"app image renamed with same tag":      doc("^demo:prod^", "^demo-api:prod^"),
+		"code app tag changed":                 mk("$(APP_NAME):prod", "$(APP_NAME):release"),
 		"ENTRYPOINT in fence":                  doc(`ENTRYPOINT ["./demo"]`, `ENTRYPOINT ["/app/bin/demo"]`),
 		"ENTRYPOINT in prose":                  doc("The container runs", `ENTRYPOINT ["./app"] runs`),
 		"ENTRYPOINT in span":                   doc("The container runs", `The ^ENTRYPOINT ["./app"]^ runs`),
