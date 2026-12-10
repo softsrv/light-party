@@ -38,6 +38,7 @@ func NewRouter(ctx context.Context, cfg RouterConfig) http.Handler {
 	sessH := handlers.NewSessionHandler(cfg.UserSvc, cfg.Renderer, cfg.Secure)
 	profileH := handlers.NewProfileHandler(cfg.AuthSvc, cfg.UserSvc, cfg.Renderer, cfg.Secure)
 	photoH := handlers.NewPhotoHandler(cfg.PhotoSvc, cfg.Renderer)
+	catalogH := handlers.NewCatalogHandler(cfg.Renderer)
 
 	// ── Rate limiters ─────────────────────────────────────────────────────────
 	// Each limiter spawns a sweep goroutine that exits when ctx is cancelled.
@@ -100,6 +101,8 @@ func NewRouter(ctx context.Context, cfg RouterConfig) http.Handler {
 	mux.Handle("POST /profile/delete", verifiedMW(http.HandlerFunc(profileH.DeleteAccount)))
 
 	mux.Handle("GET /dashboard", verifiedMW(http.HandlerFunc(photoH.Dashboard)))
+
+	mux.Handle("GET /catalog", verifiedMW(http.HandlerFunc(catalogH.Page)))
 
 	mux.Handle("POST /photos", uploadRL.Middleware(verifiedMW(http.HandlerFunc(photoH.Upload))))
 	mux.Handle("GET /photos/{id}", verifiedMW(http.HandlerFunc(photoH.Serve)))

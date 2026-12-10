@@ -30,6 +30,12 @@ var testTemplateFS = fstest.MapFS{
 	"templates/partials/photo-gallery.html": &fstest.MapFile{Data: []byte(
 		`{{define "partials/photo-gallery.html"}}photos:{{len .Photos}} error:{{.Error}}{{end}}`,
 	)},
+	"templates/partials/light-catalog.html": &fstest.MapFile{Data: []byte(
+		`{{define "partials/light-catalog.html"}}{{range .Lights}}[{{.ID}}|{{.Name}}]{{end}}{{end}}`,
+	)},
+	"templates/catalog.html": &fstest.MapFile{Data: []byte(
+		`{{define "content"}}catalog-page user:{{.User.Email}} {{template "partials/light-catalog.html" .}}{{end}}`,
+	)},
 	"templates/auth/login.html": &fstest.MapFile{Data: []byte(
 		`{{define "content"}}login{{end}}`,
 	)},
