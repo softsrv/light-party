@@ -216,6 +216,38 @@ func TestIntegration_DesignPhotoDeletion(t *testing.T) {
 	requireDesignResponse(t, designRequest(router, http.MethodGet, "/designs/"+first.ID.String(), token, ""), http.StatusNotFound)
 }
 
+func TestIntegration_DesignCreateReplay(t *testing.T) {
+	e := newDesignRouteEnv(t)
+	router := e.router(t)
+	owner, token := e.user(t, true)
+	photo := e.photo(t, owner)
+	listPath := "/photos/" + photo.ID.String() + "/designs"
+	list := requireDesignResponse(t, designRequest(router, http.MethodGet, listPath, token, ""), http.StatusOK)
+	form := designForm(t, list, "Window lights")
+	start := make(chan struct{})
+	responses := make(chan *httptest.ResponseRecorder, 2)
+	for range 2 {
+		go func() {
+			<-start
+			responses <- designRequest(router, http.MethodPost, listPath, token, form)
+		}()
+	}
+	close(start)
+	first, second := <-responses, <-responses
+	location := designEditorLocation(t, first)
+	if got := designEditorLocation(t, second); got != location {
+		t.Fatalf("concurrent create opened %q, want %q", got, location)
+	}
+	e.requireDesignCount(t, photo.ID, 1)
+
+	fresh := e.router(t)
+	if got := designEditorLocation(t, designRequest(fresh, http.MethodPost, listPath, token, form)); got != location {
+		t.Fatalf("replay on fresh router opened %q, want %q", got, location)
+	}
+	e.requireDesignCount(t, photo.ID, 1)
+	requireDesignResponse(t, designRequest(fresh, http.MethodGet, location, token, ""), http.StatusOK, "Window lights")
+}
+
 func TestIntegration_DesignFlow(t *testing.T) {
 	e := newDesignRouteEnv(t)
 	router := e.router(t)
