@@ -2,8 +2,9 @@
 
 {{define "content"}}
 <div class="space-y-6">
+  <h1 class="text-3xl font-bold">Profile</h1>
 
-  <div class="card bg-base-100 shadow-xl">
+  <div class="card bg-base-100 border border-base-300 shadow-sm">
     <div class="card-body">
       <h2 class="card-title">Account</h2>
       <p class="text-base-content/70">{{.User.Email}}</p>
@@ -11,23 +12,21 @@
     </div>
   </div>
 
-  <div class="card bg-base-100 shadow-xl">
+  <div class="card bg-base-100 border border-base-300 shadow-sm">
     <div class="card-body">
-      <h3 class="card-title text-lg">Change Password</h3>
+      <h2 class="card-title">Change Password</h2>
 
       <div id="password-result"></div>
 
       <form hx-post="/profile/change-password"
             hx-target="#password-result"
             hx-swap="innerHTML"
-            class="space-y-4 mt-2">
-        <div class="form-control">
-          <label class="label" for="current_password">
-            <span class="label-text">Current Password</span>
-          </label>
+            class="space-y-4">
+        <fieldset class="fieldset">
+          <label class="label" for="current_password">Current Password</label>
           <div class="relative">
             <input id="current_password" name="current_password" type="password" required
-                   class="input input-bordered w-full pr-10"
+                   class="input w-full pr-10"
                    autocomplete="current-password" />
             <button type="button" tabindex="-1"
                     data-toggle-pwd="current_password"
@@ -41,15 +40,13 @@
               </svg>
             </button>
           </div>
-        </div>
+        </fieldset>
 
-        <div class="form-control">
-          <label class="label" for="new_password">
-            <span class="label-text">New Password</span>
-          </label>
+        <fieldset class="fieldset">
+          <label class="label" for="new_password">New Password</label>
           <div class="relative">
             <input id="new_password" name="new_password" type="password" required
-                   class="input input-bordered w-full pr-10"
+                   class="input w-full pr-10"
                    autocomplete="new-password" />
             <button type="button" tabindex="-1"
                     data-toggle-pwd="new_password"
@@ -63,15 +60,13 @@
               </svg>
             </button>
           </div>
-        </div>
+        </fieldset>
 
-        <div class="form-control">
-          <label class="label" for="confirm_password">
-            <span class="label-text">Confirm New Password</span>
-          </label>
+        <fieldset class="fieldset">
+          <label class="label" for="confirm_password">Confirm New Password</label>
           <div class="relative">
             <input id="confirm_password" name="confirm_password" type="password" required
-                   class="input input-bordered w-full pr-10"
+                   class="input w-full pr-10"
                    autocomplete="new-password" />
             <button type="button" tabindex="-1"
                     data-toggle-pwd="confirm_password"
@@ -85,24 +80,25 @@
               </svg>
             </button>
           </div>
-        </div>
+        </fieldset>
 
         <button type="submit" class="btn btn-primary w-full">Change Password</button>
       </form>
     </div>
   </div>
 
-  <div class="card bg-base-100 shadow-xl">
+  <div class="card bg-base-100 border border-base-300 shadow-sm">
     <div class="card-body">
-      <h3 class="card-title text-lg">Active Sessions</h3>
+      <h2 class="card-title">Active Sessions</h2>
       <div hx-get="/auth/sessions" hx-trigger="load" hx-target="this" hx-swap="innerHTML">
         <span class="loading loading-spinner loading-sm"></span>
       </div>
     </div>
   </div>
 
-  <div class="card bg-base-100 shadow-xl border border-error">
+  <div class="card bg-base-100 border border-error/50 shadow-sm">
     <div class="card-body">
+      <h2 class="card-title text-error">Danger Zone</h2>
       <p class="text-sm text-base-content/70">Permanently delete your account and all associated data. This cannot be undone.</p>
 
       <div id="delete-result" class="mt-2"></div>

@@ -38,6 +38,25 @@ func TestDomainModelTemplates(t *testing.T) {
 	t.Run("profile", func(t *testing.T) {
 		output := renderPage(t, renderer, "profile.html", map[string]any{"User": user})
 		assertContains(t, output, "member@example.com", "Member since January 2, 2024", "Sign Out", "</html>")
+		main := shellElement(t, output, "main")
+		t.Run("sections and labels", func(t *testing.T) {
+			assertContains(t, shellElement(t, main, "h1"), `>Profile</h1>`)
+			assertContains(t, main, `>Account</h2>`, `>Change Password</h2>`, `>Active Sessions</h2>`, `>Danger Zone</h2>`,
+				`>`+user.Email+`</p>`, `>Member since January 2, 2024</p>`,
+				`>Permanently delete your account and all associated data. This cannot be undone.</p>`)
+			fields := regexp.MustCompile(`(?s)<fieldset\b[^>]*>.*?</fieldset>`).FindAllString(main, -1)
+			labels := []string{"Current Password", "New Password", "Confirm New Password"}
+			if len(fields) != len(labels) {
+				t.Fatalf("got %d password fieldsets, want %d", len(fields), len(labels))
+			}
+			for i, field := range fields {
+				assertBrowseClasses(t, field, "fieldset", "fieldset", "")
+				label := shellElement(t, field, "label")
+				assertBrowseClasses(t, label, "label", "label", "")
+				assertContains(t, label, ">"+labels[i]+"</label>")
+				assertBrowseClasses(t, field, "input", "input", "")
+			}
+		})
 	})
 	t.Run("dashboard", func(t *testing.T) {
 		output := renderPage(t, renderer, "dashboard.html", map[string]any{"User": user, "MaxMB": int64(17), "Photos": []app.Photo{}})
