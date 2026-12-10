@@ -14,38 +14,42 @@
   <script src="/static/js/htmx.min.js"></script>
   <script src="/static/js/app.js" defer></script>
 </head>
-<body class="min-h-screen bg-base-200">
-  <nav class="navbar bg-base-100 shadow-sm px-4">
-    <div class="flex-1">
-      <a href="/" class="text-xl font-bold">Light Party</a>
-    </div>
-    <div class="flex-none gap-2">
+<body class="flex min-h-screen flex-col bg-base-200">
+  <header class="border-b border-base-300 bg-base-100">
+    <nav aria-label="Primary" class="navbar mx-auto max-w-7xl flex-wrap gap-x-4 gap-y-2 px-4">
+      <a href="/" class="mr-auto text-xl font-bold">Light Party</a>
       {{if .User}}
-      <div class="dropdown dropdown-end">
-        <div tabindex="0" role="button" class="btn btn-ghost btn-circle">
-          <svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                  d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z" />
-          </svg>
-        </div>
-        <ul tabindex="0" class="dropdown-content menu menu-sm z-[1] mt-3 w-48 rounded-box bg-base-100 shadow">
-          <li><a href="/catalog" class="flex w-full cursor-pointer items-center rounded-btn px-4 py-2 text-left text-sm hover:bg-base-200 active:bg-base-300">Catalog</a></li>
-          <li><a href="/profile" class="flex w-full cursor-pointer items-center rounded-btn px-4 py-2 text-left text-sm hover:bg-base-200 active:bg-base-300">Profile</a></li>
-          <li>
-            <form method="post" action="/auth/logout" class="contents">
-              <button type="submit" class="flex w-full cursor-pointer items-center rounded-btn px-4 py-2 text-left text-sm hover:bg-base-200 active:bg-base-300">Sign Out</button>
-            </form>
-          </li>
-        </ul>
+      <div class="order-last flex w-full gap-1 sm:order-none sm:w-auto">
+        <a href="/dashboard" class="btn btn-ghost btn-sm">Dashboard</a>
+        <a href="/catalog" class="btn btn-ghost btn-sm">Catalog</a>
       </div>
-      {{else}}
-      {{block "nav-actions" .}}{{end}}
       {{end}}
-    </div>
-  </nav>
+      <div class="ml-auto flex flex-wrap items-center justify-end gap-2 sm:ml-0">
+        {{if .User}}
+        <details class="dropdown dropdown-end">
+          <summary class="btn btn-ghost btn-sm">Account</summary>
+          <ul class="dropdown-content menu menu-sm z-20 mt-2 w-40 rounded-box border border-base-300 bg-base-100 shadow-sm">
+            <li><a href="/profile">Profile</a></li>
+            <li>
+              <form method="post" action="/auth/logout" class="block p-0">
+                <button type="submit" class="block w-full px-3 py-1.5 text-left">Sign Out</button>
+              </form>
+            </li>
+          </ul>
+        </details>
+        {{else}}
+        {{block "nav-actions" .}}{{end}}
+        {{end}}
+      </div>
+    </nav>
+  </header>
 
-  <main class="container mx-auto px-4 py-8 {{block "width" .}}max-w-md{{end}}">
+  <main class="container mx-auto w-full flex-1 px-4 py-8 {{block "width" .}}max-w-md{{end}}">
     {{block "content" .}}{{end}}
   </main>
+
+  <footer class="footer footer-center border-t border-base-300 bg-base-100 px-4 py-5 text-sm">
+    <p>Light Party</p>
+  </footer>
 </body>
 </html>

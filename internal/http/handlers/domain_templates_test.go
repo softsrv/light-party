@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -74,6 +76,68 @@ func TestDomainModelTemplatesDetectLateExecutionError(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "MissingField") {
 		t.Fatalf("late execution error was not detected: %v", err)
 	}
+}
+
+func TestSharedShell(t *testing.T) {
+	renderer := productionRenderer(t)
+	t.Run("signed in", func(t *testing.T) {
+		output := renderPage(t, renderer, "dashboard.html", map[string]any{
+			"User": app.User{Email: "member@example.com"}, "MaxMB": int64(10),
+		})
+		nav := assertSharedShell(t, output, "Dashboard", "max-w-3xl", "member@example.com")
+		assertContains(t, nav, `href="/dashboard"`, `>Dashboard</a>`, `href="/catalog"`, `>Catalog</a>`)
+		account := shellElement(t, nav, "details")
+		assertContains(t, account, `>Account</summary>`, `<a href="/profile">Profile</a>`)
+		logout := shellElement(t, account, "form")
+		assertContains(t, logout, `method="post"`, `action="/auth/logout"`, `type="submit"`, `>Sign Out</button>`)
+	})
+	t.Run("signed out", func(t *testing.T) {
+		output := renderPage(t, renderer, "auth/login.html", map[string]any{})
+		assertSharedShell(t, output, "Sign In", "max-w-md", `hx-post="/auth/login"`)
+	})
+	t.Run("page action slot and title default", func(t *testing.T) {
+		// Use the actual base with a fixture page; no production page overrides nav-actions.
+		base := template.Must(template.ParseFS(web.FS, "templates/base.html"))
+		fixture := fstest.MapFS{
+			"templates/fixture.html": {Data: []byte(`{{define "nav-actions"}}<a href="/login">Page action</a>{{end}}{{define "content"}}Fixture content{{end}}`)},
+		}
+		renderer := handlers.NewTemplateRenderer(base, fixture, "templates")
+		output := renderPage(t, renderer, "fixture.html", map[string]any{})
+		nav := assertSharedShell(t, output, "Light Party", "max-w-md", "Fixture content")
+		assertContains(t, nav, `<a href="/login">Page action</a>`)
+	})
+}
+
+func assertSharedShell(t *testing.T, output, title, width, content string) string {
+	t.Helper()
+	body := shellElement(t, output, "body")
+	nav := shellElement(t, shellElement(t, body, "header"), "nav")
+	assertContains(t, nav, `aria-label="Primary"`, `href="/"`, `>Light Party</a>`)
+	main := shellElement(t, body, "main")
+	classes := strings.Fields(strings.SplitN(strings.TrimPrefix(main, `<main class="`), `"`, 2)[0])
+	for _, class := range []string{"container", "mx-auto", width} {
+		if !slices.Contains(classes, class) {
+			t.Errorf("main is missing class %q: %v", class, classes)
+		}
+	}
+	assertContains(t, main, content)
+	assertContains(t, shellElement(t, body, "footer"), "Light Party")
+	assertContains(t, shellElement(t, output, "head"), "<title>"+title+"</title>")
+	return nav
+}
+
+// shellElement scopes checks to a non-nested landmark or control in a known template render.
+func shellElement(t *testing.T, output, tag string) string {
+	t.Helper()
+	start := regexp.MustCompile(`<` + tag + `(?:\s|>)`).FindStringIndex(output)
+	if start != nil {
+		closeTag := "</" + tag + ">"
+		if end := strings.Index(output[start[1]:], closeTag); end >= 0 {
+			return output[start[0] : start[1]+end+len(closeTag)]
+		}
+	}
+	t.Fatalf("no complete <%s> element in %s", tag, output)
+	return ""
 }
 
 func renderPage(t *testing.T, renderer *handlers.TemplateRenderer, page string, data any) string {
