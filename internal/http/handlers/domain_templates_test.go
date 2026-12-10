@@ -81,6 +81,109 @@ func TestDomainModelTemplatesDetectLateExecutionError(t *testing.T) {
 	}
 }
 
+const authResetToken = "fixture-reset-token"
+
+func TestAuthPageTemplates(t *testing.T) {
+	renderer := productionRenderer(t)
+	for _, tc := range []struct {
+		page, title, heading string
+		data                 any
+		fields               []string
+	}{
+		{"login", "Sign In", "Sign In", nil, []string{"Email", "Password"}},
+		{"register", "Create Account", "Create Account", nil, []string{"Email", "Password"}},
+		{"forgot-password", "Reset Password", "Reset Password", nil, []string{"Email"}},
+		{"reset-password", "Set New Password", "Set New Password", map[string]any{"Token": authResetToken}, []string{"New Password"}},
+		{"verify-email", "Verify Email", "Check your inbox", map[string]any{"Resent": false}, nil},
+	} {
+		t.Run(tc.page, func(t *testing.T) {
+			output := renderPage(t, renderer, "auth/"+tc.page+".html", tc.data)
+			assertSharedShell(t, output, tc.title, "max-w-md", tc.heading)
+			main := shellElement(t, output, "main")
+			divs := authTags(main, "div")
+			if len(divs) < 2 {
+				t.Fatalf("expected a card and card body in main: %s", main)
+			}
+			assertAuthClasses(t, divs[0], "card", "mx-auto", "w-full", "max-w-sm")
+			assertAuthClasses(t, divs[1], "card-body")
+			assertAuthHeading(t, output, main, tc.heading)
+
+			if len(tc.fields) == 0 {
+				return
+			}
+			form := shellElement(t, main, "form")
+			groups := regexp.MustCompile(`(?s)<fieldset\b[^>]*>.*?</fieldset>`).FindAllString(form, -1)
+			if len(groups) != len(tc.fields) {
+				t.Fatalf("expected %d fieldsets, got %d", len(tc.fields), len(groups))
+			}
+			for i, group := range groups {
+				assertAuthClasses(t, authTag(t, group, "fieldset"), "fieldset")
+				label := shellElement(t, group, "label")
+				labelTag := authTag(t, label, "label")
+				assertAuthClasses(t, labelTag, "label")
+				assertContains(t, label, ">"+tc.fields[i]+"</label>")
+				input := authTag(t, group, "input")
+				assertAuthClasses(t, input, "input")
+				id := authAttrs(input)["id"]
+				if id == "" || authAttrs(labelTag)["for"] != id {
+					t.Errorf("label %q does not identify input %s", label, input)
+				}
+				if tc.page == "register" && tc.fields[i] == "Password" {
+					hint := shellElement(t, group, "p")
+					assertContains(t, hint, ">Minimum 8 characters</p>")
+					hintID := authAttrs(authTag(t, hint, "p"))["id"]
+					if hintID == "" || !slices.Contains(strings.Fields(authAttrs(input)["aria-describedby"]), hintID) {
+						t.Errorf("password input %s does not reference its hint %s", input, hint)
+					}
+				}
+			}
+		})
+	}
+}
+
+func assertAuthHeading(t *testing.T, output, main, heading string) {
+	t.Helper()
+	headings := authTags(output, `h[1-6]`)
+	if len(headings) != 1 || !strings.HasPrefix(headings[0], "<h1 ") {
+		t.Fatalf("expected one h1 in the auth page, got %v", headings)
+	}
+	assertAuthClasses(t, headings[0], "card-title")
+	assertContains(t, shellElement(t, main, "h1"), ">"+heading+"</h1>")
+}
+
+func authTag(t *testing.T, output, name string) string {
+	t.Helper()
+	tags := authTags(output, name)
+	if len(tags) != 1 {
+		t.Fatalf("expected one <%s> tag, got %v", name, tags)
+	}
+	return tags[0]
+}
+
+// Scan the simple opening tags used by the auth templates without adding a dependency.
+func authTags(output, name string) []string {
+	return regexp.MustCompile(`(?i)<(?:` + name + `)(?:\s(?:[^'">]|"[^"]*"|'[^']*')*|/?)>`).FindAllString(output, -1)
+}
+
+var authAttrPattern = regexp.MustCompile("([^\\s=<>/'\"`]+)(?:\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+)))?")
+
+func authAttrs(tag string) map[string]string {
+	attrs := make(map[string]string)
+	for _, match := range authAttrPattern.FindAllStringSubmatch(strings.TrimPrefix(tag, "<"), -1)[1:] {
+		attrs[strings.ToLower(match[1])] = match[2] + match[3] + match[4]
+	}
+	return attrs
+}
+
+func assertAuthClasses(t *testing.T, tag string, classes ...string) {
+	t.Helper()
+	for _, class := range classes {
+		if !slices.Contains(strings.Fields(authAttrs(tag)["class"]), class) {
+			t.Errorf("%s is missing class %q", tag, class)
+		}
+	}
+}
+
 func TestSharedShell(t *testing.T) {
 	renderer := productionRenderer(t)
 	t.Run("signed in", func(t *testing.T) {

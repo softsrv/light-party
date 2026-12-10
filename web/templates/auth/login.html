@@ -1,9 +1,9 @@
 {{define "title"}}Sign In{{end}}
 
 {{define "content"}}
-<div class="card bg-base-100 shadow-xl">
+<div class="card mx-auto w-full max-w-sm border border-base-300 bg-base-100 shadow-sm">
   <div class="card-body">
-    <h2 class="card-title text-2xl justify-center mb-4">Sign In</h2>
+    <h1 class="card-title justify-center text-2xl">Sign In</h1>
 
     <div id="form-error"></div>
 
@@ -11,26 +11,20 @@
           hx-target="#form-error"
           hx-swap="innerHTML"
           class="space-y-4">
-      <div class="form-control">
-        <label class="label" for="email">
-          <span class="label-text">Email</span>
-        </label>
+      <fieldset class="fieldset">
+        <label class="label" for="email">Email</label>
         <input id="email" name="email" type="email" required
-               class="input input-bordered w-full"
+               class="input w-full"
                autocomplete="email" />
-      </div>
+      </fieldset>
 
-      <div class="form-control">
-        <label class="label" for="password">
-          <span class="label-text">Password</span>
-        </label>
+      <fieldset class="fieldset">
+        <label class="label" for="password">Password</label>
         <input id="password" name="password" type="password" required
-               class="input input-bordered w-full"
+               class="input w-full"
                autocomplete="current-password" />
-        <label class="label">
-          <a href="/forgot-password" class="label-text-alt link link-hover">Forgot password?</a>
-        </label>
-      </div>
+        <a href="/forgot-password" class="link link-hover justify-self-end">Forgot password?</a>
+      </fieldset>
 
       <button type="submit" class="btn btn-primary w-full">Sign In</button>
     </form>
