@@ -2,6 +2,7 @@ package handlers_test
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -88,31 +89,41 @@ func TestRevokeSession_InvalidIDReturns400(t *testing.T) {
 	if rr.Code != http.StatusBadRequest {
 		t.Errorf("status = %d, want 400", rr.Code)
 	}
+	assertNoSessionCookieEffects(t, rr)
 }
 
-func TestRevokeSession_ForbiddenReturns404(t *testing.T) {
+func TestRevokeSession_ServiceErrors(t *testing.T) {
 	t.Parallel()
-	userID := uuid.New()
-	tokenID := uuid.New()
-	stub := &stubUserService{
-		revokeFn: func(context.Context, uuid.UUID, uuid.UUID, string) (app.Session, bool, error) {
-			return app.Session{}, false, app.ErrForbidden
-		},
-	}
-	h := handlers.NewSessionHandler(stub, newTestRenderer(t), false)
-
-	protected, req := authedRequest(t, h.RevokeSession, userID, http.MethodDelete, "/auth/sessions/"+tokenID.String())
-	req.SetPathValue("id", tokenID.String())
-	rr := httptest.NewRecorder()
-	protected.ServeHTTP(rr, req)
-
-	// Ownership failures are masked as 404 so they don't confirm a token exists.
-	if rr.Code != http.StatusNotFound {
-		t.Errorf("status = %d, want 404", rr.Code)
+	for _, tc := range []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"foreign session", app.ErrForbidden, http.StatusNotFound},
+		{"missing session", app.ErrTokenNotFound, http.StatusNotFound},
+		{"service failure", errors.New("revoke failed"), http.StatusInternalServerError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			userID, tokenID := uuid.New(), uuid.New()
+			stub := &stubUserService{
+				revokeFn: func(context.Context, uuid.UUID, uuid.UUID, string) (app.Session, bool, error) {
+					return app.Session{}, false, tc.err
+				},
+			}
+			h := handlers.NewSessionHandler(stub, newTestRenderer(t), false)
+			protected, req := authedRequest(t, h.RevokeSession, userID, http.MethodDelete, "/auth/sessions/"+tokenID.String())
+			req.SetPathValue("id", tokenID.String())
+			rr := httptest.NewRecorder()
+			protected.ServeHTTP(rr, req)
+			if rr.Code != tc.want {
+				t.Errorf("status = %d, want %d", rr.Code, tc.want)
+			}
+			assertNoSessionCookieEffects(t, rr)
+		})
 	}
 }
 
-func TestRevokeSession_SuccessReturnsList(t *testing.T) {
+func TestRevokeSession_CurrentClearsCookies(t *testing.T) {
 	t.Parallel()
 	userID := uuid.New()
 	tokenID := uuid.New()
@@ -142,10 +153,12 @@ func TestRevokeSession_SuccessReturnsList(t *testing.T) {
 	if len(cookies) != 2 {
 		t.Fatalf("got %d cookies, want two expired auth cookies", len(cookies))
 	}
+	wantNames := map[string]bool{"access_token": true, "refresh_token": true}
 	for _, cookie := range cookies {
-		if cookie.MaxAge >= 0 {
-			t.Errorf("cookie %q MaxAge = %d, want expired", cookie.Name, cookie.MaxAge)
+		if !wantNames[cookie.Name] || cookie.MaxAge >= 0 {
+			t.Errorf("unexpected deletion cookie %q, MaxAge=%d", cookie.Name, cookie.MaxAge)
 		}
+		delete(wantNames, cookie.Name)
 	}
 	if rr.Body.Len() != 0 {
 		t.Errorf("body = %q, want empty current-session response", rr.Body.String())
@@ -165,14 +178,23 @@ func TestRevokeSession_OtherSessionReturnsListWithoutClearingCookies(t *testing.
 		},
 	}
 	h := handlers.NewSessionHandler(stub, newTestRenderer(t), false)
-	protected, req := authedRequest(t, h.RevokeSession, userID, http.MethodDelete, "/auth/sessions/"+tokenID.String())
-	req.SetPathValue("id", tokenID.String())
-	req.AddCookie(&http.Cookie{Name: "refresh_token", Value: "different-session"})
-	rr := httptest.NewRecorder()
-	protected.ServeHTTP(rr, req)
-	if rr.Code != http.StatusOK || rr.Body.String() != "sessions:1" {
-		t.Errorf("status/body = %d/%q, want 200/sessions:1", rr.Code, rr.Body.String())
+	for _, raw := range []string{"different-session", ""} {
+		protected, req := authedRequest(t, h.RevokeSession, userID, http.MethodDelete, "/auth/sessions/"+tokenID.String())
+		req.SetPathValue("id", tokenID.String())
+		if raw != "" {
+			req.AddCookie(&http.Cookie{Name: "refresh_token", Value: raw})
+		}
+		rr := httptest.NewRecorder()
+		protected.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK || rr.Body.String() != "sessions:1" {
+			t.Errorf("status/body = %d/%q, want 200/sessions:1", rr.Code, rr.Body.String())
+		}
+		assertNoSessionCookieEffects(t, rr)
 	}
+}
+
+func assertNoSessionCookieEffects(t *testing.T, rr *httptest.ResponseRecorder) {
+	t.Helper()
 	if rr.Header().Get("HX-Redirect") != "" || len(rr.Result().Cookies()) != 0 {
 		t.Errorf("unexpected redirect or cookies: redirect=%q cookies=%v", rr.Header().Get("HX-Redirect"), rr.Result().Cookies())
 	}
