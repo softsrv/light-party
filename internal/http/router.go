@@ -110,6 +110,7 @@ func NewRouter(ctx context.Context, cfg RouterConfig) http.Handler {
 	mux.Handle("GET /photos/{id}/designs", verifiedMW(http.HandlerFunc(designH.List)))
 	mux.Handle("POST /photos/{id}/designs", verifiedMW(http.HandlerFunc(designH.Create)))
 	mux.Handle("GET /designs/{id}", verifiedMW(http.HandlerFunc(designH.Editor)))
+	mux.Handle("PUT /designs/{id}", verifiedMW(http.HandlerFunc(designH.SavePlacements)))
 
 	// ── Global middleware chain ───────────────────────────────────────────────
 	// BodyLimit is innermost so it wraps r.Body before any handler reads it.

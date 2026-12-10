@@ -6,7 +6,21 @@
     <a href="/photos/{{.Design.PhotoID}}/designs" class="link link-primary self-start">Back to designs</a>
     <h1 class="card-title break-words">{{.Design.Name}}</h1>
     <figure class="rounded-box bg-base-200">
-      <img src="/photos/{{.Design.PhotoID}}" alt="House photo for {{.Design.Name}}" class="max-w-full" />
+      <div class="relative w-full">
+        <img src="/photos/{{.Design.PhotoID}}" alt="House photo for {{.Design.Name}}" class="block h-auto w-full" />
+        {{if .Marks}}
+        {{/* Without a viewBox, percent positions follow the photo while strokes and radii stay in CSS pixels. */}}
+        <svg class="pointer-events-none absolute inset-0 h-full w-full" style="overflow: visible" role="img" aria-label="Saved light layout">
+          {{range .Marks}}
+          {{if .Dot}}
+          <circle data-placement cx="{{.X1}}%" cy="{{.Y1}}%" r="3" fill="currentColor" class="text-primary" />
+          {{else}}
+          <line data-placement x1="{{.X1}}%" y1="{{.Y1}}%" x2="{{.X2}}%" y2="{{.Y2}}%" stroke="currentColor" stroke-width="4" stroke-linecap="round" class="text-primary" />
+          {{end}}
+          {{end}}
+        </svg>
+        {{end}}
+      </div>
     </figure>
   </div>
 </div>

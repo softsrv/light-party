@@ -2,9 +2,12 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -17,12 +20,35 @@ import (
 // MaxDesignNameLength is the maximum number of Unicode code points in a trimmed name.
 const MaxDesignNameLength = 100
 
+const (
+	MaxDesignPlacements = 256
+	MaxLightIDBytes     = 128
+	designSaveTimeout   = 3 * time.Second
+)
+
+// Placement describes a light segment on the full photo, in fractions of its width and height.
+// LightID is opaque until the catalog is introduced.
+type Placement struct {
+	LightID string  `json:"light_id"`
+	X1      float64 `json:"x1"`
+	Y1      float64 `json:"y1"`
+	X2      float64 `json:"x2"`
+	Y2      float64 `json:"y2"`
+}
+
+// EditorDesign pairs an owned design with its decoded layout.
+type EditorDesign struct {
+	db.Design
+	Layout []Placement
+}
+
 // DesignQuerier is the database API required by DesignService.
 type DesignQuerier interface {
 	CreateDesign(context.Context, db.CreateDesignParams) (db.Design, error)
 	GetDesignForUser(context.Context, db.GetDesignForUserParams) (db.Design, error)
 	GetPhotoForUser(context.Context, db.GetPhotoForUserParams) (db.Photo, error)
 	ListDesignsByPhoto(context.Context, db.ListDesignsByPhotoParams) ([]db.Design, error)
+	UpdateDesignPlacementsForUser(context.Context, db.UpdateDesignPlacementsForUserParams) (int64, error)
 }
 
 // DesignService manages the current user's designs.
@@ -68,15 +94,63 @@ func (s *DesignService) Create(ctx context.Context, userID, photoID, submissionK
 }
 
 // Get returns an owned design, or ErrDesignNotFound if it is missing or foreign.
-func (s *DesignService) Get(ctx context.Context, userID, designID uuid.UUID) (db.Design, error) {
+func (s *DesignService) Get(ctx context.Context, userID, designID uuid.UUID) (EditorDesign, error) {
 	design, err := s.queries.GetDesignForUser(ctx, db.GetDesignForUserParams{ID: designID, UserID: userID})
 	if errors.Is(err, pgx.ErrNoRows) {
-		return db.Design{}, ErrDesignNotFound
+		return EditorDesign{}, ErrDesignNotFound
 	}
 	if err != nil {
-		return db.Design{}, fmt.Errorf("get design: %w", err)
+		return EditorDesign{}, fmt.Errorf("get design: %w", err)
 	}
-	return design, nil
+	var layout []Placement
+	if err := json.Unmarshal(design.Placements, &layout); err != nil {
+		return EditorDesign{}, fmt.Errorf("decode stored placements: %w", err)
+	}
+	return EditorDesign{Design: design, Layout: layout}, nil
+}
+
+// SavePlacements replaces the complete layout of an owned design in one update.
+func (s *DesignService) SavePlacements(ctx context.Context, userID, designID uuid.UUID, layout []Placement) error {
+	if err := validatePlacements(layout); err != nil {
+		return err
+	}
+	encoded, err := json.Marshal(layout)
+	if err != nil {
+		return fmt.Errorf("encode placements: %w", err)
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, designSaveTimeout)
+	defer cancel()
+	rows, err := s.queries.UpdateDesignPlacementsForUser(ctx, db.UpdateDesignPlacementsForUserParams{
+		ID: designID, UserID: userID, Placements: encoded,
+	})
+	if err != nil {
+		return fmt.Errorf("update design placements: %w", err)
+	}
+	if rows == 0 {
+		return ErrDesignNotFound
+	}
+	return nil
+}
+
+func validatePlacements(layout []Placement) error {
+	if layout == nil {
+		return fmt.Errorf("%w: placements must be an array", ErrDesignPlacementsInvalid)
+	}
+	if len(layout) > MaxDesignPlacements {
+		return fmt.Errorf("%w: at most %d placements are allowed", ErrDesignPlacementsInvalid, MaxDesignPlacements)
+	}
+	for i, p := range layout {
+		if strings.TrimSpace(p.LightID) == "" || len(p.LightID) > MaxLightIDBytes || !utf8.ValidString(p.LightID) || strings.ContainsRune(p.LightID, 0) {
+			return fmt.Errorf("%w: placement %d light_id must be nonblank UTF-8, at most %d bytes, and contain no NUL", ErrDesignPlacementsInvalid, i+1, MaxLightIDBytes)
+		}
+		for _, coord := range [...]float64{p.X1, p.Y1, p.X2, p.Y2} {
+			if math.IsNaN(coord) || coord < 0 || coord > 1 {
+				return fmt.Errorf("%w: placement %d coordinates must be between 0 and 1", ErrDesignPlacementsInvalid, i+1)
+			}
+		}
+	}
+	return nil
 }
 
 // List returns the user's designs for a photo. An owned photo may have no designs.

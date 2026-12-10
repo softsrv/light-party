@@ -2,7 +2,10 @@ package handlers
 
 import (
 	"context"
+	"encoding/json/v2"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"mime"
 	"net/http"
@@ -18,7 +21,8 @@ import (
 type designServicer interface {
 	List(ctx context.Context, userID, photoID uuid.UUID) ([]db.Design, error)
 	Create(ctx context.Context, userID, photoID, submissionKey uuid.UUID, name string) (db.Design, error)
-	Get(ctx context.Context, userID, designID uuid.UUID) (db.Design, error)
+	Get(ctx context.Context, userID, designID uuid.UUID) (app.EditorDesign, error)
+	SavePlacements(ctx context.Context, userID, designID uuid.UUID, layout []app.Placement) error
 }
 
 type designListPage struct {
@@ -30,10 +34,27 @@ type designListPage struct {
 
 type designEditorPage struct {
 	User   db.User
-	Design db.Design
+	Design app.EditorDesign
+	Marks  []placementMark
 }
 
-// DesignHandler serves the owner-only design pages and create form.
+type placementMark struct {
+	X1, Y1, X2, Y2 float64
+	Dot            bool
+}
+
+func placementMarks(layout []app.Placement) []placementMark {
+	marks := make([]placementMark, 0, len(layout))
+	for _, p := range layout {
+		marks = append(marks, placementMark{
+			X1: p.X1 * 100, Y1: p.Y1 * 100, X2: p.X2 * 100, Y2: p.Y2 * 100,
+			Dot: p.X1 == p.X2 && p.Y1 == p.Y2,
+		})
+	}
+	return marks
+}
+
+// DesignHandler serves the owner-only design pages and writes.
 type DesignHandler struct {
 	designs  designServicer
 	renderer *TemplateRenderer
@@ -100,7 +121,69 @@ func (h *DesignHandler) Editor(w http.ResponseWriter, r *http.Request) {
 		writeDesignError(w, r, err)
 		return
 	}
-	h.renderer.Page(w, http.StatusOK, "designs/editor.html", designEditorPage{User: user, Design: design})
+	h.renderer.Page(w, http.StatusOK, "designs/editor.html", designEditorPage{User: user, Design: design, Marks: placementMarks(design.Layout)})
+}
+
+func (h *DesignHandler) SavePlacements(w http.ResponseWriter, r *http.Request) {
+	user, id, ok := designRequest(w, r)
+	if !ok {
+		return
+	}
+	typ, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || typ != "application/json" {
+		http.Error(w, "Send a layout with Content-Type application/json.", http.StatusUnsupportedMediaType)
+		return
+	}
+	// Read to EOF within the router's cap before accepting any JSON, including
+	// trailing whitespace. An oversized body never reaches the service.
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, "Layout body is too large.", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, "Could not read layout body.", http.StatusBadRequest)
+		return
+	}
+	layout, err := decodePlacements(body)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := h.designs.SavePlacements(r.Context(), user.ID, id, layout); err != nil {
+		writeDesignError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func decodePlacements(body []byte) ([]app.Placement, error) {
+	// Pointers distinguish absent or null fields from valid zero coordinates.
+	type placementInput struct {
+		LightID *string  `json:"light_id"`
+		X1      *float64 `json:"x1"`
+		Y1      *float64 `json:"y1"`
+		X2      *float64 `json:"x2"`
+		Y2      *float64 `json:"y2"`
+	}
+	var input struct {
+		Placements *[]placementInput `json:"placements"`
+	}
+	if err := json.Unmarshal(body, &input, json.RejectUnknownMembers(true)); err != nil {
+		return nil, errors.New("invalid JSON layout: expected a placements array of objects with string light_id and numeric x1, y1, x2, y2")
+	}
+	if input.Placements == nil {
+		return nil, errors.New("the placements field must be an array; use [] to clear the layout")
+	}
+	layout := make([]app.Placement, 0, len(*input.Placements))
+	for i, p := range *input.Placements {
+		if p.LightID == nil || p.X1 == nil || p.Y1 == nil || p.X2 == nil || p.Y2 == nil {
+			return nil, fmt.Errorf("placement %d requires light_id, x1, y1, x2 and y2", i+1)
+		}
+		layout = append(layout, app.Placement{LightID: *p.LightID, X1: *p.X1, Y1: *p.Y1, X2: *p.X2, Y2: *p.Y2})
+	}
+	return layout, nil
 }
 
 func designRequest(w http.ResponseWriter, r *http.Request) (db.User, uuid.UUID, bool) {
@@ -121,6 +204,8 @@ func writeDesignError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, app.ErrDesignNotFound):
 		http.NotFound(w, r)
+	case errors.Is(err, app.ErrDesignPlacementsInvalid):
+		http.Error(w, err.Error(), http.StatusBadRequest)
 	case errors.Is(err, app.ErrDesignInvalid):
 		http.Error(w, "Enter a design name of 1 to "+strconv.Itoa(app.MaxDesignNameLength)+" characters.", http.StatusBadRequest)
 	default:

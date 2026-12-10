@@ -14,3 +14,9 @@ SELECT * FROM designs WHERE id = $1 AND user_id = $2;
 -- name: ListDesignsByPhoto :many
 SELECT * FROM designs WHERE user_id = $1 AND photo_id = $2
 ORDER BY created_at DESC, id DESC;
+
+-- name: UpdateDesignPlacementsForUser :execrows
+UPDATE designs
+SET placements = sqlc.arg(placements),
+    updated_at = CASE WHEN placements IS DISTINCT FROM sqlc.arg(placements) THEN now() ELSE updated_at END
+WHERE id = sqlc.arg(id) AND user_id = sqlc.arg(user_id);

@@ -113,3 +113,24 @@ func (q *Queries) ListDesignsByPhoto(ctx context.Context, arg ListDesignsByPhoto
 	}
 	return items, nil
 }
+
+const updateDesignPlacementsForUser = `-- name: UpdateDesignPlacementsForUser :execrows
+UPDATE designs
+SET placements = $1,
+    updated_at = CASE WHEN placements IS DISTINCT FROM $1 THEN now() ELSE updated_at END
+WHERE id = $2 AND user_id = $3
+`
+
+type UpdateDesignPlacementsForUserParams struct {
+	Placements []byte    `json:"placements"`
+	ID         uuid.UUID `json:"id"`
+	UserID     uuid.UUID `json:"user_id"`
+}
+
+func (q *Queries) UpdateDesignPlacementsForUser(ctx context.Context, arg UpdateDesignPlacementsForUserParams) (int64, error) {
+	result, err := q.db.Exec(ctx, updateDesignPlacementsForUser, arg.Placements, arg.ID, arg.UserID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}

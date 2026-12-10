@@ -1,9 +1,66 @@
 package app
 
 import (
+	"context"
+	"errors"
+	"math"
 	"strings"
 	"testing"
+
+	"github.com/google/uuid"
+
+	"github.com/softsrv/light-party/internal/db"
 )
+
+type layoutQuerier struct {
+	DesignQuerier
+	update func(context.Context, db.UpdateDesignPlacementsForUserParams) (int64, error)
+}
+
+func (q layoutQuerier) UpdateDesignPlacementsForUser(ctx context.Context, args db.UpdateDesignPlacementsForUserParams) (int64, error) {
+	return q.update(ctx, args)
+}
+
+func TestSavePlacementsValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		layout []Placement
+	}{
+		{"nil", nil},
+		{"blank ID", []Placement{{LightID: "\u2003"}}},
+		{"NUL in ID", []Placement{{LightID: "x\x00"}}},
+		{"invalid UTF-8", []Placement{{LightID: "\xff"}}},
+		{"ID too long in bytes", []Placement{{LightID: strings.Repeat("é", 65)}}},
+		{"negative x1", []Placement{{LightID: "x", X1: -0.1}}},
+		{"large y1", []Placement{{LightID: "x", Y1: 1.1}}},
+		{"infinite x2", []Placement{{LightID: "x", X2: math.Inf(1)}}},
+		{"NaN y2", []Placement{{LightID: "x", Y2: math.NaN()}}},
+		{"too many", make([]Placement, MaxDesignPlacements+1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := NewDesignService(layoutQuerier{})
+			if err := svc.SavePlacements(t.Context(), uuid.New(), uuid.New(), tc.layout); !errors.Is(err, ErrDesignPlacementsInvalid) {
+				t.Fatalf("got %v, want invalid placements", err)
+			}
+		})
+	}
+}
+
+func TestSavePlacementsEmptyArray(t *testing.T) {
+	user, design := uuid.New(), uuid.New()
+	svc := NewDesignService(layoutQuerier{update: func(ctx context.Context, p db.UpdateDesignPlacementsForUserParams) (int64, error) {
+		if p.UserID != user || p.ID != design || string(p.Placements) != "[]" {
+			t.Fatalf("unexpected clear params: %+v", p)
+		}
+		if _, ok := ctx.Deadline(); !ok {
+			t.Fatal("save update has no deadline")
+		}
+		return 1, nil
+	}})
+	if err := svc.SavePlacements(t.Context(), user, design, []Placement{}); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestNormalizeDesignName(t *testing.T) {
 	longest := strings.Repeat("屋", MaxDesignNameLength)
