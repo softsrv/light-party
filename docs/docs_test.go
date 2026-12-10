@@ -1135,6 +1135,22 @@ func isHTMLComment(s string) bool {
 	return strings.HasPrefix(s, "<!--") && i >= len("<!--") && i+len("-->") == len(s)
 }
 
+// rawHTMLText is the source of an HTML block (its closing line included) or
+// of inline raw HTML; "" for any other node.
+func rawHTMLText(n ast.Node, src []byte) string {
+	switch t := n.(type) {
+	case *ast.HTMLBlock:
+		s := segmentsText(t.Lines(), src)
+		if t.HasClosure() {
+			s += string(t.ClosureLine.Value(src))
+		}
+		return s
+	case *ast.RawHTML:
+		return segmentsText(t.Segments, src)
+	}
+	return ""
+}
+
 func segmentsText(l *text.Segments, src []byte) string {
 	var b strings.Builder
 	for i := 0; i < l.Len(); i++ {
@@ -1167,21 +1183,12 @@ func checkBoundaryNodes(nodes []ast.Node, src []byte) error {
 					return ast.WalkSkipChildren, nil
 				}
 				bad = fmt.Errorf("## Module Boundaries holds a %s other than the layer diagram: %q", c.Kind(), got)
-			case *ast.HTMLBlock:
-				s := segmentsText(t.Lines(), src)
-				if t.HasClosure() {
-					s += string(t.ClosureLine.Value(src))
-				}
+			case *ast.HTMLBlock, *ast.RawHTML:
+				s := rawHTMLText(c, src)
 				if isHTMLComment(s) {
 					return ast.WalkSkipChildren, nil
 				}
-				bad = fmt.Errorf("## Module Boundaries holds an %s that is not one HTML comment (only comments are allowed): %q", c.Kind(), strings.TrimSpace(s))
-			case *ast.RawHTML:
-				s := segmentsText(t.Segments, src)
-				if isHTMLComment(s) {
-					return ast.WalkSkipChildren, nil
-				}
-				bad = fmt.Errorf("## Module Boundaries holds %s that is not one HTML comment (only comments are allowed): %q", c.Kind(), s)
+				bad = fmt.Errorf("## Module Boundaries holds %s that is not one HTML comment (only comments are allowed): %q", c.Kind(), strings.TrimSpace(s))
 			default:
 				bad = fmt.Errorf("## Module Boundaries holds a %s: only list items, paragraphs, the layer diagram and HTML comments are allowed", c.Kind())
 			}
@@ -1623,11 +1630,14 @@ func codeSpans(root ast.Node, src []byte) []string {
 }
 
 // renderedText is everything a reader sees as text: inline text (code spans,
-// autolinks and headings included) and the lines of code blocks. HTML shows
-// nothing. Inline nodes join as rendered (test**containers** reads
-// "testcontainers"); every block starts on a new line.
-func renderedText(root ast.Node, src []byte) string {
+// headings and autolinks included) and the lines of code blocks. Inline nodes join as rendered (test**containers** reads
+// "testcontainers"); every block starts on a new line. An HTML comment shows
+// nothing and is skipped; any other raw HTML (a <details>/<summary> block, an
+// inline tag) may show text the guard cannot reliably extract, so it is an
+// error rather than silently skipped.
+func renderedText(root ast.Node, src []byte) (string, error) {
 	var b strings.Builder
+	var bad error
 	_ = ast.Walk(root, func(c ast.Node, entering bool) (ast.WalkStatus, error) {
 		if !entering {
 			return ast.WalkContinue, nil
@@ -1636,11 +1646,14 @@ func renderedText(root ast.Node, src []byte) string {
 			b.WriteByte('\n')
 		}
 		switch t := c.(type) {
-		case *ast.CodeBlock, *ast.FencedCodeBlock:
-			for i := 0; i < t.Lines().Len(); i++ {
-				seg := t.Lines().At(i)
-				b.Write(seg.Value(src))
+		case *ast.HTMLBlock, *ast.RawHTML:
+			if s := rawHTMLText(c, src); !isHTMLComment(s) {
+				bad = fmt.Errorf("holds raw HTML the guard cannot inspect (only HTML comments are allowed): %q", strings.TrimSpace(s))
+				return ast.WalkStop, nil
 			}
+			return ast.WalkSkipChildren, nil
+		case *ast.CodeBlock, *ast.FencedCodeBlock:
+			b.WriteString(segmentsText(t.Lines(), src))
 			b.WriteByte('\n')
 		case *ast.Text:
 			b.Write(t.Value(src))
@@ -1654,7 +1667,30 @@ func renderedText(root ast.Node, src []byte) string {
 		}
 		return ast.WalkContinue, nil
 	})
-	return b.String()
+	if bad != nil {
+		return "", bad
+	}
+	return b.String(), nil
+}
+
+// joinContinuations joins every line ending in a shell continuation (a
+// trailing backslash) with the next, so a wrapped command is one line.
+func joinContinuations(s string) string {
+	var out []string
+	cur := ""
+	for _, line := range strings.Split(s, "\n") {
+		trimmed := strings.TrimRight(line, " \t\r")
+		if strings.HasSuffix(trimmed, "\\") {
+			cur += strings.TrimSuffix(trimmed, "\\") + " "
+			continue
+		}
+		out = append(out, cur+line)
+		cur = ""
+	}
+	if cur != "" {
+		out = append(out, cur)
+	}
+	return strings.Join(out, "\n")
 }
 
 func sortedKeys[V any](m map[string]V) []string {
@@ -1825,9 +1861,13 @@ func linkPathOf(dir, dest string) (string, bool) {
 
 // checkRepoPaths requires every code span and relative link of the rendered
 // doc (which lives in dir, relative to the repo root fsys) to exist if it
-// names a repo path.
+// names a repo path. Raw HTML other than a comment fails: a path in it could
+// not be checked.
 func checkRepoPaths(doc, dir string, fsys fs.FS) error {
 	p := parse(doc)
+	if _, err := renderedText(p.doc, p.src); err != nil {
+		return err
+	}
 	var missing []string
 	need := func(rel string) {
 		if _, err := fs.Stat(fsys, rel); err != nil {
@@ -1860,6 +1900,7 @@ var (
 	makeVarLine    = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)\s*[:?]?=\s*(.*?)\s*$`)
 	makeTargetLine = regexp.MustCompile(`^([A-Za-z0-9_.-]+):(\s|$)`)
 	goBuildOut     = regexp.MustCompile(`\bgo build\b[^\n]*?\s-o(?:=|\s+)(\S+)`)
+	goBuildWord    = regexp.MustCompile(`\bgo\s+build\b`)
 	imageRef       = regexp.MustCompile(`([A-Za-z0-9][A-Za-z0-9_./-]*):(dev|prod)\b`)
 )
 
@@ -1925,10 +1966,11 @@ func dockerInstructions(df string) []string {
 	return out
 }
 
-// dockerFacts returns the one -o path of the Dockerfile's go build and its
-// one ENTRYPOINT instruction.
-func dockerFacts(df string) (buildOut, entrypoint string, err error) {
-	var builds, entries []string
+// dockerFacts returns the Dockerfile's one go build command (from "go build"
+// on, its continuation lines joined, whitespace collapsed), that command's
+// -o path, and its one ENTRYPOINT instruction.
+func dockerFacts(df string) (buildCmd, buildOut, entrypoint string, err error) {
+	var cmds, builds, entries []string
 	for _, in := range dockerInstructions(df) {
 		if strings.HasPrefix(in, "ENTRYPOINT ") {
 			entries = append(entries, in)
@@ -1936,20 +1978,74 @@ func dockerFacts(df string) (buildOut, entrypoint string, err error) {
 		if strings.HasPrefix(in, "RUN ") {
 			if m := goBuildOut.FindStringSubmatch(in); m != nil {
 				builds = append(builds, m[1])
+				cmds = append(cmds, splitGoBuild(in)...)
 			}
 		}
 	}
-	if len(builds) != 1 || len(entries) != 1 {
-		return "", "", fmt.Errorf("Dockerfile has %d go build -o instructions and %d ENTRYPOINTs; want 1 of each", len(builds), len(entries))
+	if len(builds) != 1 || len(cmds) != 1 || len(entries) != 1 {
+		return "", "", "", fmt.Errorf("Dockerfile has %d go build -o instructions and %d ENTRYPOINTs; want 1 of each", len(builds), len(entries))
 	}
-	return builds[0], entries[0], nil
+	return cmds[0], builds[0], entries[0], nil
+}
+
+// splitGoBuild returns each go build command on one logical line s, whole:
+// from "go build" up to the next go build, a closing backtick or the end of
+// s, whitespace collapsed.
+func splitGoBuild(s string) []string {
+	var out []string
+	idx := goBuildWord.FindAllStringIndex(s, -1)
+	for i, m := range idx {
+		end := len(s)
+		if i+1 < len(idx) {
+			end = idx[i+1][0]
+		}
+		c := s[m[0]:end]
+		if j := strings.IndexByte(c, '`'); j >= 0 {
+			c = c[:j]
+		}
+		out = append(out, strings.Join(strings.Fields(c), " "))
+	}
+	return out
+}
+
+// goBuildCommands returns every go build command n shows a reader, each
+// whole: a code span holding one, or a go build on a logical line of a code
+// block (shell continuations joined). A go build shown anywhere else (in
+// prose, split by emphasis) cannot be read as a whole command, so it fails.
+func goBuildCommands(n ast.Node, src []byte) ([]string, error) {
+	shown, err := renderedText(n, src)
+	if err != nil {
+		return nil, err
+	}
+	var cmds []string
+	_ = ast.Walk(n, func(c ast.Node, entering bool) (ast.WalkStatus, error) {
+		if !entering {
+			return ast.WalkContinue, nil
+		}
+		switch t := c.(type) {
+		case *ast.CodeSpan:
+			cmds = append(cmds, splitGoBuild(textOf(t, src))...)
+			return ast.WalkSkipChildren, nil
+		case *ast.CodeBlock, *ast.FencedCodeBlock:
+			for _, l := range strings.Split(joinContinuations(segmentsText(t.Lines(), src)), "\n") {
+				cmds = append(cmds, splitGoBuild(l)...)
+			}
+			return ast.WalkSkipChildren, nil
+		}
+		return ast.WalkContinue, nil
+	})
+	if got := len(goBuildWord.FindAllStringIndex(shown, -1)); got != len(cmds) {
+		return nil, fmt.Errorf("shows go build %d times but only %d as a whole command in a code span or code block", got, len(cmds))
+	}
+	return cmds, nil
 }
 
 // checkBuildAndImages compares docs/05 and CLAUDE.md with the Makefile and
 // the Dockerfile: the three recipes are code spans of docs/05, the
-// deployment fence runs the prod image, every go build -o and every
-// :dev/:prod image reference in docs/05 matches, and CLAUDE.md's make build
-// line names the binary.
+// deployment fence runs the prod image, every go build command in docs/05
+// equals the Makefile's or (under Multi-Stage Build) the Dockerfile's whole
+// command, every :dev/:prod image reference in docs/05 uses APP_NAME, and
+// CLAUDE.md's make build line is exactly "make build # Compile to <output>".
 func checkBuildAndImages(infra, claude, makefile, dockerfile string) error {
 	mf := parseMakefile(makefile)
 	app := mf.vars["APP_NAME"]
@@ -1967,7 +2063,7 @@ func checkBuildAndImages(infra, claude, makefile, dockerfile string) error {
 	if makeOut == nil {
 		return fmt.Errorf("Makefile build recipe %q has no go build -o", recipe["build"])
 	}
-	dockerOut, _, err := dockerFacts(dockerfile)
+	dockerCmd, _, _, err := dockerFacts(dockerfile)
 	if err != nil {
 		return err
 	}
@@ -2011,44 +2107,53 @@ func checkBuildAndImages(infra, claude, makefile, dockerfile string) error {
 		inStage[n] = true
 	}
 	for _, n := range blocks(p) {
-		want, source := makeOut[1], "Makefile"
+		want, source := strings.Join(strings.Fields(recipe["build"]), " "), "Makefile"
 		if inStage[n] {
-			want, source = dockerOut, "Dockerfile"
+			want, source = dockerCmd, "Dockerfile"
 		}
-		for _, m := range goBuildOut.FindAllStringSubmatch(renderedText(n, p.src), -1) {
-			if out := strings.Trim(m[1], "`"); out != want {
-				return fmt.Errorf("docs/05 builds to %q where the %s builds %q", out, source, want)
+		cmds, err := goBuildCommands(n, p.src)
+		if err != nil {
+			return fmt.Errorf("docs/05 %w", err)
+		}
+		for _, c := range cmds {
+			if c != want {
+				return fmt.Errorf("docs/05 documents %q where the %s runs %q", c, source, want)
 			}
 		}
 	}
-	text := renderedText(p.doc, p.src)
+	text, err := renderedText(p.doc, p.src)
+	if err != nil {
+		return fmt.Errorf("docs/05 %w", err)
+	}
 	for _, m := range imageRef.FindAllStringSubmatch(text, -1) {
 		if m[1] != app {
 			return fmt.Errorf("docs/05 names image %q; the Makefile APP_NAME is %q", m[0], app)
 		}
 	}
 
+	// CLAUDE.md states the binary in one place: its one make build line,
+	// which must be exactly the documented comment for the Makefile output.
+	wantLine := "make build # Compile to " + makeOut[1]
 	cp := parse(claude)
+	var lines []string
 	for _, f := range walkFences(cp.doc) {
 		for _, l := range fenceLines(f, cp.src) {
-			fs := strings.Fields(l)
-			if len(fs) < 2 || fs[0] != "make" || fs[1] != "build" {
-				continue
-			}
-			for _, w := range fs[2:] {
-				if strings.TrimRight(w, ".,;:)`") == makeOut[1] {
-					return nil
-				}
+			if fs := strings.Fields(l); len(fs) >= 2 && fs[0] == "make" && fs[1] == "build" {
+				lines = append(lines, strings.Join(fs, " "))
 			}
 		}
 	}
-	return fmt.Errorf("CLAUDE.md has no `make build` line naming %s", makeOut[1])
+	if len(lines) != 1 || lines[0] != wantLine {
+		return fmt.Errorf("CLAUDE.md make build lines %q; want exactly one, %q", lines, wantLine)
+	}
+	return nil
 }
 
 // checkEntrypoint requires the "### Multi-Stage Build" fence to hold the
-// Dockerfile's ENTRYPOINT instruction verbatim.
+// Dockerfile's ENTRYPOINT instruction verbatim on its one line naming an
+// ENTRYPOINT: a second line naming another one fails.
 func checkEntrypoint(infra, dockerfile string) error {
-	_, entry, err := dockerFacts(dockerfile)
+	_, _, entry, err := dockerFacts(dockerfile)
 	if err != nil {
 		return err
 	}
@@ -2057,14 +2162,18 @@ func checkEntrypoint(infra, dockerfile string) error {
 	if err != nil {
 		return err
 	}
+	var got []string
 	for _, f := range fencesOf(body) {
-		for _, l := range fenceLines(f, p.src) {
-			if documentsInstruction(l, entry) {
-				return nil
+		for _, l := range joinedLines(fenceLines(f, p.src)) {
+			if strings.Contains(strings.ToUpper(l), "ENTRYPOINT") {
+				got = append(got, l)
 			}
 		}
 	}
-	return fmt.Errorf("### Multi-Stage Build fence does not contain %q", entry)
+	if len(got) != 1 || !documentsInstruction(got[0], entry) {
+		return fmt.Errorf("### Multi-Stage Build fence ENTRYPOINT lines %q; want exactly one documenting %q", got, entry)
+	}
+	return nil
 }
 
 // documentsInstruction reports whether a fence line documents instr as its
@@ -2111,7 +2220,11 @@ func requiredModules(gomod string) []string {
 func checkNoPhantomTestInfra(doc, gomod string) error {
 	p := parse(doc)
 	mods := requiredModules(gomod)
-	for _, tok := range strings.Fields(renderedText(p.doc, p.src)) {
+	shown, err := renderedText(p.doc, p.src)
+	if err != nil {
+		return err
+	}
+	for _, tok := range strings.Fields(shown) {
 		if !strings.Contains(strings.ToLower(tok), "testcontainers") {
 			continue
 		}
@@ -2315,6 +2428,8 @@ func TestRepoPaths(t *testing.T) {
 		"dot slash path":         "`./internal/nope.go`\n",
 		"missing air config":     "`.air.old.toml`\n",
 		"missing ignore file":    "### `.gitignore`\n",
+		"path in an html block":  "<details>\n<summary>See internal/nope/x.go</summary>\n\n</details>\n",
+		"path in inline html":    "See <code>internal/nope/x.go</code>.\n",
 	}
 	for _, name := range sortedKeys(bad) {
 		if err := checkRepoPaths(bad[name], "docs", fsys); err == nil {
@@ -2391,8 +2506,43 @@ func TestBuildAndImages(t *testing.T) {
 	if err := checkBuildAndImages(infra, revert(t, claude, "Compile to ./bin/light-party", "Compile to ./bin/light-party-old"), makefile, dockerfile); err == nil {
 		t.Error("CLAUDE.md naming ./bin/light-party-old: check passed, want failure")
 	}
-	if err := checkBuildAndImages(revert(t, infra, "-o /build/bin/app ./cmd/app`", "-o=/build/bin/app ./cmd/app`"), claude, makefile, dockerfile); err != nil {
-		t.Errorf("build fence with -o=/build/bin/app rejected: %v", err)
+	// CLAUDE.md states the binary once, as the whole make build comment: the
+	// right path only in a qualification, or a second make build line, fails.
+	claudeBad := map[string]string{
+		"stale path, right one in a qualification": "make build            # Compile to ./bin/app (not ./bin/light-party)",
+		"right path, stale one in a qualification": "make build            # Compile to ./bin/light-party (or ./bin/app)",
+		"a second make build line":                 "make build            # Compile to ./bin/light-party\nmake build            # Compile to ./bin/app",
+		"another comment":                          "make build            # Build ./bin/light-party",
+	}
+	for _, name := range sortedKeys(claudeBad) {
+		if err := checkBuildAndImages(infra, revert(t, claude, "make build            # Compile to ./bin/light-party", claudeBad[name]), makefile, dockerfile); err == nil {
+			t.Errorf("CLAUDE.md with %s: check passed, want failure", name)
+		}
+	}
+	// Whole commands are compared: another spelling, a wrapped command with a
+	// stale output, or a correct command followed by a stale one all fail.
+	goBuild := "`go build -ldflags=\"-s -w\" -o /build/bin/app ./cmd/app`"
+	cmdBad := map[string]string{
+		"-o=/build/bin/app (not the Dockerfile's command)": "`go build -ldflags=\"-s -w\" -o=/build/bin/app ./cmd/app`",
+		"extra flag":                      "`go build -ldflags=\"-s -w\" -trimpath -o /build/bin/app ./cmd/app`",
+		"stale output in a qualification": goBuild + " (not `go build -o /app/bin/app ./cmd/app`)",
+		"go build in prose":               goBuild + " then go build -o /app/bin/app",
+	}
+	for _, name := range sortedKeys(cmdBad) {
+		if err := checkBuildAndImages(revert(t, infra, goBuild, cmdBad[name]), claude, makefile, dockerfile); err == nil {
+			t.Errorf("docs/05 build fence with %s: check passed, want failure", name)
+		}
+	}
+	wrapped := revert(t, infra, "    - Copy source; run "+goBuild+"\n", "    - Copy source; run:\n      go build -ldflags=\"-s -w\" \\\n        -o=/app/bin/app ./cmd/app\n")
+	if err := checkBuildAndImages(wrapped, claude, makefile, dockerfile); err == nil {
+		t.Error("docs/05 build fence wrapped with \\ and -o=/app/bin/app: check passed, want failure")
+	}
+	wrappedOK := revert(t, infra, "    - Copy source; run "+goBuild+"\n", "    - Copy source; run:\n      go build -ldflags=\"-s -w\" \\\n        -o /build/bin/app \\\n        ./cmd/app\n")
+	if err := checkBuildAndImages(wrappedOK, claude, makefile, dockerfile); err != nil {
+		t.Errorf("docs/05 build fence with the Dockerfile command wrapped with \\ rejected: %v", err)
+	}
+	if err := checkBuildAndImages(revert(t, infra, "## Makefile\n", "## Makefile\n\n<details><summary>Build with go build -o ./bin/app</summary>\n\nx\n\n</details>\n"), claude, makefile, dockerfile); err == nil {
+		t.Error("docs/05 with a go build inside an HTML block: check passed, want failure")
 	}
 	// Facts changing without the docs.
 	if err := checkBuildAndImages(infra, claude, strings.Replace(makefile, "APP_NAME         := light-party", "APP_NAME         := lp", 1), dockerfile); err == nil {
@@ -2440,6 +2590,8 @@ func TestEntrypoint(t *testing.T) {
 		"in another section":        "# I\n\n### Other\n\n```\nENTRYPOINT [\"./app\"]\n```\n\n### Multi-Stage Build\n\nText.\n",
 		"suffix of another word":    doc("```\nXENTRYPOINT [\"./app\"]\n```\n"),
 		"duplicate section":         good + "\n### Multi-Stage Build\n\nText.\n",
+		"stale line beside right":   doc("```\n    - ENTRYPOINT [\"./app\"]\n    - ENTRYPOINT [\"/app/bin/app\"]\n```\n"),
+		"wrapped onto more args":    doc("```\n    - ENTRYPOINT [\"./app\"] \\\n      --flag\n```\n"),
 	}
 	for _, name := range sortedKeys(bad) {
 		if err := checkEntrypoint(bad[name], df); err == nil {
@@ -2477,8 +2629,10 @@ func TestNoPhantomTestInfra(t *testing.T) {
 	const without = "module m\n\ngo 1.27\n\nrequire (\n\tgithub.com/google/uuid v1.6.0\n)\n"
 	const with = without + "\nrequire github.com/testcontainers/testcontainers-go v0.30.0\n"
 	good := map[string]string{
-		"no mention":              "Tests use `TEST_DATABASE_URL`.\n",
-		"mention only in comment": "<!-- uses testcontainers-go -->\n",
+		"no mention":                      "Tests use `TEST_DATABASE_URL`.\n",
+		"mention only in comment":         "<!-- uses testcontainers-go -->\n",
+		"comment under Integration Tests": "### Integration Tests\n\n<!--\nRun tests with testcontainers-go\n-->\n\nText.\n",
+		"inline comment":                  "Tests use Postgres <!-- not testcontainers-go -->.\n",
 	}
 	for _, name := range sortedKeys(good) {
 		if err := checkNoPhantomTestInfra(good[name], without); err != nil {
@@ -2507,6 +2661,9 @@ func TestNoPhantomTestInfra(t *testing.T) {
 		"capitalised":       "Testcontainers starts Postgres.\n",
 		"autolink":          "## <https://golang.testcontainers.org/>\n",
 		"split by emphasis": "Tests use test**containers**.\n",
+		"details summary":   "### Integration Tests\n\n<details>\n<summary>Run tests with testcontainers-go</summary>\n\nSteps.\n\n</details>\n",
+		"inline raw HTML":   "Tests use <b>testcontainers</b>-go.\n",
+		"html block":        "<div>testcontainers-go</div>\n",
 	}
 	for _, name := range sortedKeys(bad) {
 		if err := checkNoPhantomTestInfra(bad[name], without); err == nil {
@@ -2522,6 +2679,12 @@ func TestNoPhantomTestInfra(t *testing.T) {
 		}
 		if err := checkNoPhantomTestInfra(real+"\nIntegration tests use testcontainers-go.\n", gomod); err == nil {
 			t.Errorf("%s with testcontainers back: check passed, want failure", f)
+		}
+		if err := checkNoPhantomTestInfra(real+"\n<details>\n<summary>Run tests with testcontainers-go</summary>\n\nSteps.\n\n</details>\n", gomod); err == nil {
+			t.Errorf("%s with a testcontainers <details> block: check passed, want failure", f)
+		}
+		if err := checkNoPhantomTestInfra(real+"\n<!-- Run tests with testcontainers-go -->\n", gomod); err != nil {
+			t.Errorf("%s with testcontainers only in a comment rejected: %v", f, err)
 		}
 	}
 }
