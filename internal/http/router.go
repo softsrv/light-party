@@ -45,7 +45,9 @@ func NewRouter(ctx context.Context, cfg RouterConfig) http.Handler {
 	loginRL := middleware.NewRateLimiter(ctx, 5, 15*time.Minute, ipKey)
 	registerRL := middleware.NewRateLimiter(ctx, 3, time.Hour, ipKey)
 	refreshRL := middleware.NewRateLimiter(ctx, 10, time.Minute, middleware.CookieRefreshTokenKeyFunc)
-	forgotRL := middleware.NewRateLimiter(ctx, 3, time.Hour, middleware.FormEmailKeyFunc)
+	// Per-IP volume cap only. The per-address cap (3/hr) is owned by
+	// AuthService.RequestPasswordReset, counted in the database.
+	forgotRL := middleware.NewRateLimiter(ctx, 10, time.Hour, ipKey)
 	resetRL := middleware.NewRateLimiter(ctx, 5, time.Hour, ipKey)
 	uploadRL := middleware.NewRateLimiter(ctx, 30, time.Hour, ipKey)
 

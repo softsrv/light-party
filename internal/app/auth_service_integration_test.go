@@ -5,6 +5,7 @@ package app_test
 import (
 	"context"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -148,6 +149,97 @@ func TestIntegration_PasswordReset(t *testing.T) {
 	err = svc.CompletePasswordReset(ctx, "invalid-token", "newpassword123")
 	if err != app.ErrTokenNotFound {
 		t.Errorf("expected ErrTokenNotFound for invalid token, got %v", err)
+	}
+}
+
+func TestIntegration_PasswordResetCap(t *testing.T) {
+	pool := testDB(t)
+	svc := testAuthService(t, pool)
+	ctx := context.Background()
+
+	user, err := svc.Register(ctx, "reset-cap@example.com", "oldpassword123")
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = pool.Exec(ctx, "DELETE FROM password_reset_tokens WHERE user_id = $1", user.ID)
+		_, _ = pool.Exec(ctx, "DELETE FROM users WHERE id = $1", user.ID)
+	})
+
+	// Case and spacing variants of one address share one cap.
+	variants := []string{
+		"reset-cap@example.com",
+		" Reset-Cap@Example.com",
+		"RESET-CAP@EXAMPLE.COM ",
+		"  reset-cap@Example.com  ",
+	}
+	for _, v := range variants {
+		if err := svc.RequestPasswordReset(ctx, v); err != nil {
+			t.Fatalf("RequestPasswordReset(%q): %v", v, err)
+		}
+	}
+
+	var n int
+	if err := pool.QueryRow(ctx,
+		"SELECT count(*) FROM password_reset_tokens WHERE user_id = $1", user.ID).Scan(&n); err != nil {
+		t.Fatalf("count tokens: %v", err)
+	}
+	if n != 3 {
+		t.Errorf("password_reset_tokens rows = %d, want 3", n)
+	}
+}
+
+// Overlapping requests for one address are one serialized decision each: with
+// two tokens already issued, many concurrent requests still leave exactly 3.
+func TestIntegration_PasswordResetCapConcurrent(t *testing.T) {
+	pool := testDB(t)
+	svc := testAuthService(t, pool)
+	ctx := context.Background()
+
+	user, err := svc.Register(ctx, "reset-cap-race@example.com", "oldpassword123")
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = pool.Exec(ctx, "DELETE FROM password_reset_tokens WHERE user_id = $1", user.ID)
+		_, _ = pool.Exec(ctx, "DELETE FROM users WHERE id = $1", user.ID)
+	})
+
+	for i := 0; i < 2; i++ {
+		if err := svc.RequestPasswordReset(ctx, "reset-cap-race@example.com"); err != nil {
+			t.Fatalf("seed RequestPasswordReset %d: %v", i, err)
+		}
+	}
+
+	const overlapping = 16
+	variants := []string{"reset-cap-race@example.com", " Reset-Cap-Race@Example.com", "RESET-CAP-RACE@EXAMPLE.COM "}
+	start := make(chan struct{})
+	errs := make(chan error, overlapping)
+	var wg sync.WaitGroup
+	for i := 0; i < overlapping; i++ {
+		wg.Add(1)
+		go func(v string) {
+			defer wg.Done()
+			<-start
+			errs <- svc.RequestPasswordReset(ctx, v)
+		}(variants[i%len(variants)])
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent RequestPasswordReset: %v", err)
+		}
+	}
+
+	var n int
+	if err := pool.QueryRow(ctx,
+		"SELECT count(*) FROM password_reset_tokens WHERE user_id = $1", user.ID).Scan(&n); err != nil {
+		t.Fatalf("count tokens: %v", err)
+	}
+	if n != 3 {
+		t.Errorf("password_reset_tokens rows after %d overlapping requests = %d, want 3", overlapping, n)
 	}
 }
 
