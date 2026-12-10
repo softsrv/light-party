@@ -2847,7 +2847,7 @@ func rateAnnotation(r routeFact) string {
 func muxRegistrations(f goFile, httpName, mwName string) ([]*goast.CallExpr, error) {
 	pos := func(n goast.Node) string { return f.fset.Position(n.Pos()).String() }
 	var (
-		muxObj *goast.Object
+		muxObj any // the mux's resolved object, compared by identity
 		muxDef *goast.Ident
 		ctors  int
 		err    error
@@ -2899,7 +2899,7 @@ func muxRegistrations(f goFile, httpName, mwName string) ([]*goast.CallExpr, err
 		}
 		defer func() { stack = append(stack, n) }()
 		id, ok := n.(*goast.Ident)
-		if !ok || id.Obj != muxObj || id == muxDef || err != nil {
+		if !ok || id.Obj == nil || any(id.Obj) != muxObj || id == muxDef || err != nil {
 			return true
 		}
 		// A registration statement: mux.Handle|HandleFunc("<literal>", h).
