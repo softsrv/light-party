@@ -141,6 +141,88 @@ func TestAuthPageTemplates(t *testing.T) {
 	}
 }
 
+func TestAuthPageTemplatesFormContract(t *testing.T) {
+	type field struct{ name, kind, autocomplete, min, value string }
+	type link struct{ path, text string }
+	email := field{name: "email", kind: "email", autocomplete: "email"}
+	newPassword := field{name: "password", kind: "password", autocomplete: "new-password", min: "8"}
+	renderer := productionRenderer(t)
+	for _, tc := range []struct {
+		page, target, submit, copy string
+		data                      any
+		fields                    []field
+		links                     []link
+	}{
+		{"login", "form-error", "Sign In", "Don't have an account?", nil,
+			[]field{email, {name: "password", kind: "password", autocomplete: "current-password"}},
+			[]link{{"/forgot-password", "Forgot password?"}, {"/register", "Sign up"}}},
+		{"register", "form-error", "Create Account", "Already have an account?", nil,
+			[]field{email, newPassword}, []link{{"/login", "Sign in"}}},
+		{"forgot-password", "form-result", "Send Reset Link", "Enter your email address and we'll send you a reset link if an account exists.", nil,
+			[]field{email}, []link{{"/login", "Back to sign in"}}},
+		{"reset-password", "form-error", "Set Password", "", map[string]any{"Token": authResetToken},
+			[]field{{name: "token", kind: "hidden", value: authResetToken}, newPassword}, nil},
+	} {
+		t.Run(tc.page, func(t *testing.T) {
+			output := renderPage(t, renderer, "auth/"+tc.page+".html", tc.data)
+			main := shellElement(t, output, "main")
+			form := shellElement(t, main, "form")
+			assertAuthAttrs(t, authTag(t, main, "form"), map[string]string{
+				"hx-post": "/auth/" + tc.page, "hx-target": "#" + tc.target, "hx-swap": "innerHTML",
+			}, "action", "method", "novalidate", "hx-get")
+			assertContains(t, main, `<div id="`+tc.target+`"></div>`)
+			assertAuthAttrs(t, authTag(t, form, "button"), map[string]string{"type": "submit"}, "formaction", "formmethod", "formnovalidate", "disabled")
+			assertContains(t, shellElement(t, form, "button"), ">"+tc.submit+"</button>")
+			inputs := authTags(form, "input")
+			if len(inputs) != len(tc.fields) {
+				t.Fatalf("inputs = %v, want %d", inputs, len(tc.fields))
+			}
+			for i, field := range tc.fields {
+				want := map[string]string{"type": field.kind, "name": field.name}
+				absent := []string{"disabled", "readonly", "form"}
+				if field.kind == "hidden" {
+					want["value"] = field.value
+				} else {
+					want["required"] = ""
+					want["autocomplete"] = field.autocomplete
+				}
+				if field.min != "" {
+					want["minlength"] = field.min
+				} else {
+					absent = append(absent, "minlength")
+				}
+				assertAuthAttrs(t, inputs[i], want, absent...)
+			}
+			if tc.copy != "" {
+				assertContains(t, main, tc.copy)
+			}
+			links := regexp.MustCompile(`<a\s[^>]*>[^<]*</a>`).FindAllString(main, -1)
+			if len(links) != len(tc.links) {
+				t.Fatalf("links = %v, want %v", links, tc.links)
+			}
+			for i, link := range tc.links {
+				assertAuthAttrs(t, authTag(t, links[i], "a"), map[string]string{"href": link.path})
+				assertContains(t, links[i], ">"+link.text+"</a>")
+			}
+		})
+	}
+}
+
+func assertAuthAttrs(t *testing.T, tag string, want map[string]string, absent ...string) {
+	t.Helper()
+	attrs := authAttrs(tag)
+	for name, value := range want {
+		if got, ok := attrs[name]; !ok || got != value {
+			t.Errorf("%s must have %s=%q", tag, name, value)
+		}
+	}
+	for _, name := range absent {
+		if _, ok := attrs[name]; ok {
+			t.Errorf("%s must not have attribute %q", tag, name)
+		}
+	}
+}
+
 func assertAuthHeading(t *testing.T, output, main, heading string) {
 	t.Helper()
 	headings := authTags(output, `h[1-6]`)
