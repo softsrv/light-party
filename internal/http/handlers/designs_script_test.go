@@ -158,3 +158,98 @@ func TestDesignEditorScriptMarksMatchServer(t *testing.T) {
 		t.Errorf("the catalog light's run is not coloured %q: %+v", coloured.Hex, server[len(layout)-1])
 	}
 }
+
+// funcBody returns the source of `function name(...) {...}` in the script, found
+// by matching braces from its opening one.
+func funcBody(t *testing.T, src, name string) string {
+	t.Helper()
+	re := regexp.MustCompile(`(?:async )?function ` + name + `\([^)]*\) \{`)
+	loc := re.FindStringIndex(src)
+	if loc == nil {
+		t.Fatalf("design-editor.js has no function %s", name)
+	}
+	depth := 0
+	for i := loc[1] - 1; i < len(src); i++ {
+		switch src[i] {
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return src[loc[0] : i+1]
+			}
+		}
+	}
+	t.Fatalf("function %s is not closed", name)
+	return ""
+}
+
+// Claim 1.10: after every edit and after a 204 Save the script swaps in the
+// server's shopping-list fragment for the draft on screen, says the list is out
+// of date when it cannot, and works out no strand or length itself. The repo has
+// no browser rung, so this reads the embedded script, as the other script tests do.
+func TestDesignEditorScriptRefreshesShoppingList(t *testing.T) {
+	raw, err := fs.ReadFile(web.FS, "static/js/design-editor.js")
+	if err != nil {
+		t.Fatalf("read design-editor.js: %v", err)
+	}
+	src := string(raw)
+
+	// No strand or length arithmetic feeds the list or the preview.
+	for _, bad := range []string{"Math.ceil", "Math.floor", "Math.round", "unitsPerPx", "UnitsPerPx"} {
+		if regexp.MustCompile(bad).MatchString(src) {
+			t.Errorf("design-editor.js does arithmetic (%s) the server owns", bad)
+		}
+	}
+
+	if !strings.Contains(src, "root.getAttribute('data-shopping-url')") {
+		t.Error("the script never reads data-shopping-url")
+	}
+	editor, err := fs.ReadFile(web.FS, "templates/designs/editor.html")
+	if err != nil {
+		t.Fatalf("read editor.html: %v", err)
+	}
+	if !strings.Contains(string(editor), `data-shopping-url="/designs/{{.Design.ID}}/shopping-list"`) {
+		t.Error("editor.html does not carry data-shopping-url for the shopping-list route")
+	}
+
+	refresh := funcBody(t, src, "refreshShopping")
+	for _, want := range []string{
+		"fetch(shoppingUrl", "method: 'POST'", "body: saveBody()", // the draft on screen, as preview sends it
+		"[data-shopping-list]", "replaceWith(", // the section is swapped for the server's fragment
+		"out of date",                                                  // a failure says so
+		"revision !== state.revision", "activeShopping !== controller", // a stale reply never lands
+	} {
+		if !strings.Contains(refresh, want) {
+			t.Errorf("refreshShopping lacks %q:\n%s", want, refresh)
+		}
+	}
+	if n := strings.Count(refresh, "out of date"); n < 3 {
+		t.Errorf("refreshShopping names %d out-of-date outcomes (redirect, bad status, network, no fragment), want at least 3", n)
+	}
+	stale := funcBody(t, src, "markShoppingStale")
+	for _, want := range []string{"[data-shopping-list]", "[data-shopping-status]", "textContent = message"} {
+		if !strings.Contains(stale, want) {
+			t.Errorf("markShoppingStale lacks %q", want)
+		}
+	}
+
+	// Each path that changes or confirms the draft asks for a fresh list.
+	queue := funcBody(t, src, "queuePreview")
+	noRef := queue[strings.Index(queue, "if (!state.reference)"):strings.Index(queue, "else if (!Number.isFinite")]
+	if !strings.Contains(noRef, "refreshShopping") {
+		t.Errorf("the no-reference path never refreshes the list:\n%s", noRef)
+	}
+	blank := queue[strings.Index(queue, "else if (!Number.isFinite"):strings.Index(queue, "} else {")]
+	if !strings.Contains(blank, "markShoppingStale(") || !strings.Contains(blank, "out of date") {
+		t.Errorf("a blank reference length does not say the list is out of date:\n%s", blank)
+	}
+	if !strings.Contains(funcBody(t, src, "preview"), "refreshShopping()") {
+		t.Error("the preview path never refreshes the list")
+	}
+	save := funcBody(t, src, "save")
+	ok204 := save[strings.Index(save, "res.status === 204"):strings.Index(save, "} else {\n        var text")]
+	if !strings.Contains(ok204, "refreshShopping()") {
+		t.Errorf("the 204 save branch never refreshes the list:\n%s", ok204)
+	}
+}

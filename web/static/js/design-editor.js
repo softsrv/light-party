@@ -19,6 +19,7 @@
   var status = root.querySelector('[data-save-status]');
   var saveUrl = root.getAttribute('data-save-url');
   var previewUrl = root.getAttribute('data-preview-url');
+  var shoppingUrl = root.getAttribute('data-shopping-url');
   var image = photo.querySelector('img');
   var referenceLine = root.querySelector('[data-reference-line]');
   var drawButton = root.querySelector('[data-draw-reference]');
@@ -28,7 +29,7 @@
   var referenceStatus = root.querySelector('[data-reference-status]');
   var estimatesStatus = root.querySelector('[data-estimates-status]');
   var estimatesList = root.querySelector('[data-run-estimates]');
-  var previewTimer, activePreview;
+  var previewTimer, activePreview, activeShopping;
   var drawing = false, referenceGesture = null;
   var pickerItems = Array.prototype.slice.call(root.querySelectorAll('[data-picker-item]'));
 
@@ -462,13 +463,77 @@
     });
   }
 
+  // The shopping list is the server's fragment for the draft on screen: this
+  // script only swaps it in. It counts no strands and sums no lengths.
+  // markShoppingStale is the one way the list is left unrefreshed: it drops the
+  // rows, which no longer match the draft, and says so. The status element is
+  // looked up each time because every swap replaces the section.
+  function markShoppingStale(message) {
+    var section = root.querySelector('[data-shopping-list]');
+    if (!section) return;
+    var rows = section.querySelector('[data-shopping-rows]');
+    if (rows) rows.remove();
+    var note = section.querySelector('[data-shopping-status]');
+    if (!note) {
+      note = document.createElement('p');
+      note.setAttribute('data-shopping-status', '');
+      note.setAttribute('role', 'status');
+      note.className = 'text-sm';
+      section.appendChild(note);
+    }
+    note.textContent = message;
+  }
+
+  async function refreshShopping() {
+    if (activeShopping) activeShopping.abort();
+    var controller = new AbortController();
+    activeShopping = controller;
+    var revision = state.revision;
+    var timer = setTimeout(function () { controller.abort(); }, SAVE_TIMEOUT_MS);
+    var fragment = '', message = '';
+    try {
+      var res = await fetch(shoppingUrl, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: saveBody(),
+        redirect: 'manual', credentials: 'same-origin', signal: controller.signal
+      });
+      if (res.type === 'opaqueredirect') {
+        message = 'The shopping list is out of date. Your session ended; sign in again.';
+      } else if (res.ok) {
+        fragment = await res.text();
+      } else {
+        message = 'The shopping list is out of date. It could not be refreshed.';
+      }
+    } catch (_) {
+      message = 'The shopping list is out of date. Check your connection and try again.';
+    } finally {
+      clearTimeout(timer);
+    }
+    // A newer edit aborted this request and owns the list now.
+    if (activeShopping !== controller) return;
+    activeShopping = null;
+    // A slow reply must never replace the list for a newer draft.
+    if (revision !== state.revision) return;
+    var section = root.querySelector('[data-shopping-list]');
+    var holder = document.createElement('template');
+    holder.innerHTML = fragment;
+    var fresh = holder.content.querySelector('[data-shopping-list]');
+    if (section && fresh) {
+      section.replaceWith(fresh);
+    } else {
+      markShoppingStale(message || 'The shopping list is out of date. It could not be refreshed.');
+    }
+  }
+
   function queuePreview() {
     clearTimeout(previewTimer);
     if (activePreview) activePreview.abort();
+    if (activeShopping) { activeShopping.abort(); activeShopping = null; }
     if (!state.reference) {
       showEstimates([], 'Set one reference measurement to see lengths and strand counts.');
+      previewTimer = setTimeout(refreshShopping, 250);
     } else if (!Number.isFinite(lengthInput.valueAsNumber)) {
       showEstimates([], 'Enter the real length of the reference line.');
+      markShoppingStale('The shopping list is out of date. Enter the real length of the reference line.');
     } else {
       showEstimates([], 'Updating estimates…');
       previewTimer = setTimeout(preview, 250);
@@ -481,6 +546,7 @@
     var revision = state.revision;
     var timer = setTimeout(function () { controller.abort(); }, SAVE_TIMEOUT_MS);
     var results = [], message = '';
+    refreshShopping();
     try {
       var res = await fetch(previewUrl, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: saveBody(),
@@ -538,6 +604,7 @@
         } else {
           showStatus('Changes made while saving are not saved yet. Press Save again.', false);
         }
+        refreshShopping();
       } else {
         var text = '';
         try { text = (await res.text()).trim(); } catch (_) { /* fall through to the generic text */ }
