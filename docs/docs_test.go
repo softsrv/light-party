@@ -736,6 +736,7 @@ func moduleOf(fsys fs.FS) (string, error) {
 type goFile struct {
 	path string
 	ast  *goast.File
+	fset *token.FileSet
 }
 
 // goFiles parses each non-test .go file directly in dir with mode.
@@ -760,7 +761,7 @@ func goFiles(fsys fs.FS, dir string, mode parser.Mode) ([]goFile, error) {
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, goFile{path: p, ast: f})
+		out = append(out, goFile{path: p, ast: f, fset: fset})
 	}
 	return out, nil
 }
@@ -2840,6 +2841,109 @@ func figureOf(n int, d time.Duration) string {
 	return fmt.Sprintf("%d/%ds", n, d/time.Second)
 }
 
+// muxRegistrations returns the route registrations on the one
+// *http.ServeMux router.go builds. The mux is bound once, as
+// `mux := http.NewServeMux()`, and the file may then use it in exactly two
+// shapes: a statement `mux.Handle("<literal>", h)` or
+// `mux.HandleFunc("<literal>", h)`, and the whole value as the one argument
+// of a middleware-built wrapper (`middleware.BodyLimitWithOverrides(...)(mux)`,
+// as router.go hands it on). Every other use of the mux names a position and
+// fails: an alias (`m := mux`), a method value (`r := mux.HandleFunc`), its
+// address, a return, a non-literal pattern, a registration inside another
+// expression. Nothing is tracked through assignments, so nothing escapes by
+// being renamed: a renamed mux is itself a forbidden use.
+func muxRegistrations(f goFile, httpName, mwName string) ([]*goast.CallExpr, error) {
+	pos := func(n goast.Node) string { return f.fset.Position(n.Pos()).String() }
+	var (
+		muxObj *goast.Object
+		muxDef *goast.Ident
+		ctors  int
+		err    error
+	)
+	goast.Inspect(f.ast, func(n goast.Node) bool {
+		if c, ok := n.(*goast.CallExpr); ok {
+			if sel, ok := pkgSelector(c.Fun, httpName); ok && sel == "NewServeMux" {
+				ctors++
+			}
+		}
+		as, ok := n.(*goast.AssignStmt)
+		if !ok || as.Tok != token.DEFINE || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
+			return true
+		}
+		c, ok := as.Rhs[0].(*goast.CallExpr)
+		if !ok {
+			return true
+		}
+		if sel, ok := pkgSelector(c.Fun, httpName); ok && sel == "NewServeMux" {
+			id, ok := as.Lhs[0].(*goast.Ident)
+			if !ok || id.Obj == nil || muxDef != nil {
+				err = fmt.Errorf("%s: the ServeMux is not bound as `mux := http.NewServeMux()`", pos(as))
+				return false
+			}
+			muxObj, muxDef = id.Obj, id
+		}
+		return true
+	})
+	if err != nil {
+		return nil, err
+	}
+	if ctors != 1 || muxDef == nil {
+		return nil, fmt.Errorf("router.go builds %d ServeMux values, bound as `mux := http.NewServeMux()` %t; want exactly one, so bound", ctors, muxDef != nil)
+	}
+	var (
+		regs  []*goast.CallExpr
+		stack []goast.Node
+	)
+	parent := func(i int) goast.Node {
+		if len(stack) < i+1 {
+			return nil
+		}
+		return stack[len(stack)-1-i]
+	}
+	goast.Inspect(f.ast, func(n goast.Node) bool {
+		if n == nil {
+			stack = stack[:len(stack)-1]
+			return false
+		}
+		defer func() { stack = append(stack, n) }()
+		id, ok := n.(*goast.Ident)
+		if !ok || id.Obj != muxObj || id == muxDef || err != nil {
+			return true
+		}
+		// A registration statement: mux.Handle|HandleFunc("<literal>", h).
+		if sel, ok := parent(0).(*goast.SelectorExpr); ok && sel.X == id && (sel.Sel.Name == "Handle" || sel.Sel.Name == "HandleFunc") {
+			if call, ok := parent(1).(*goast.CallExpr); ok && call.Fun == sel {
+				if _, ok := parent(2).(*goast.ExprStmt); ok {
+					if len(call.Args) == 0 {
+						err = fmt.Errorf("%s: mux.%s has no pattern", pos(call), sel.Sel.Name)
+						return true
+					}
+					if lit, ok := call.Args[0].(*goast.BasicLit); !ok || lit.Kind != token.STRING {
+						err = fmt.Errorf("%s: mux.%s pattern is not a string literal", pos(call.Args[0]), sel.Sel.Name)
+						return true
+					}
+					regs = append(regs, call)
+					return true
+				}
+			}
+		}
+		// The whole mux handed to a middleware-built wrapper: mw.F(...)(mux).
+		if call, ok := parent(0).(*goast.CallExpr); ok && len(call.Args) == 1 && call.Args[0] == id {
+			if inner, ok := call.Fun.(*goast.CallExpr); ok {
+				if _, ok := pkgSelector(inner.Fun, mwName); ok {
+					return true
+				}
+			}
+		}
+		err = fmt.Errorf("%s: the mux is used other than as a mux.Handle/mux.HandleFunc(\"<literal>\", h) statement or a middleware wrapper's argument", pos(id))
+		return true
+	})
+	if err != nil {
+		return nil, err
+	}
+	return regs, nil
+}
+
 // routerFacts parses internal/http/router.go and returns every route
 // registered on the *http.ServeMux built in the file, with the auth class and
 // rate limit its wrappers give it. Names resolve through the parser's object
@@ -2882,9 +2986,7 @@ func routerFacts(fsys fs.FS) ([]routeFact, error) {
 	// ownerOf names the type or function a handler expression belongs to.
 	var ownerOfSel func(s *goast.SelectorExpr) string
 
-	var serveMuxes int // http.NewServeMux calls; muxes also holds aliases
 	var (
-		muxes    = map[any]bool{}
 		authVars = map[any]bool{}
 		verified = map[any]bool{}
 		limiters = map[any]string{}
@@ -2946,10 +3048,6 @@ func routerFacts(fsys fs.FS) ([]routeFact, error) {
 		}
 		switch rhs := as.Rhs[0].(type) {
 		case *goast.CallExpr:
-			if sel, ok := pkgSelector(rhs.Fun, httpName); ok && sel == "NewServeMux" {
-				muxes[id.Obj] = true
-				serveMuxes++
-			}
 			if sel, ok := pkgSelector(rhs.Fun, handlersName); ok && strings.HasPrefix(sel, "New") {
 				ctors[id.Obj] = strings.TrimPrefix(sel, "New")
 			}
@@ -2984,90 +3082,31 @@ func routerFacts(fsys fs.FS) ([]routeFact, error) {
 	if walkErr != nil {
 		return nil, walkErr
 	}
-	if serveMuxes != 1 {
-		return nil, fmt.Errorf("router.go builds %d ServeMux values; want exactly one", serveMuxes)
+	regs, err := muxRegistrations(*rf, httpName, mwName)
+	if err != nil {
+		return nil, err
 	}
-	// Aliases of the mux (routes := mux, routes = mux, var routes = mux)
-	// register on the same production mux, so their routes count too. Grow
-	// the set to a fixed point: an alias of an alias is an alias.
-	for grown := true; grown; {
-		grown = false
-		addAlias := func(lhs goast.Expr, rhs goast.Expr) {
-			l, ok := lhs.(*goast.Ident)
-			if !ok || l.Obj == nil || muxes[l.Obj] {
-				return
-			}
-			for {
-				switch v := rhs.(type) {
-				case *goast.ParenExpr:
-					rhs = v.X
-					continue
-				case *goast.StarExpr:
-					rhs = v.X
-					continue
-				case *goast.UnaryExpr:
-					if v.Op == token.AND {
-						rhs = v.X
-						continue
-					}
-				}
-				break
-			}
-			if r, ok := rhs.(*goast.Ident); ok && r.Obj != nil && muxes[r.Obj] {
-				muxes[l.Obj] = true
-				grown = true
-			}
-		}
-		goast.Inspect(rf.ast, func(n goast.Node) bool {
-			switch s := n.(type) {
-			case *goast.AssignStmt:
-				if len(s.Lhs) == len(s.Rhs) {
-					for i := range s.Lhs {
-						addAlias(s.Lhs[i], s.Rhs[i])
-					}
-				}
-			case *goast.ValueSpec:
-				if len(s.Names) == len(s.Values) {
-					for i := range s.Names {
-						addAlias(s.Names[i], s.Values[i])
-					}
-				}
-			}
-			return true
-		})
-	}
-
-	goast.Inspect(rf.ast, func(n goast.Node) bool {
-		call, ok := n.(*goast.CallExpr)
-		if !ok || walkErr != nil {
-			return true
-		}
-		sel, ok := call.Fun.(*goast.SelectorExpr)
-		if !ok || (sel.Sel.Name != "Handle" && sel.Sel.Name != "HandleFunc") {
-			return true
-		}
-		x, ok := sel.X.(*goast.Ident)
-		if !ok || x.Obj == nil || !muxes[x.Obj] {
-			return true
-		}
+regLoop:
+	for _, call := range regs {
+		sel := call.Fun.(*goast.SelectorExpr)
 		if len(call.Args) != 2 {
 			walkErr = fmt.Errorf("a mux.%s call has %d arguments; want 2", sel.Sel.Name, len(call.Args))
-			return true
+			break regLoop
 		}
 		lit, ok := call.Args[0].(*goast.BasicLit)
 		if !ok || lit.Kind != token.STRING {
 			walkErr = errors.New("a route pattern is not a string literal")
-			return true
+			break regLoop
 		}
 		pat, err := strconv.Unquote(lit.Value)
 		if err != nil {
 			walkErr = err
-			return true
+			break regLoop
 		}
 		f := strings.Fields(pat)
 		if len(f) != 2 || !httpMethods[f[0]] {
 			walkErr = fmt.Errorf("route %q is not \"METHOD /path\"", pat)
-			return true
+			break regLoop
 		}
 		rt := routeFact{pattern: pat, method: f[0], path: f[1], class: classPublic}
 		e := call.Args[1]
@@ -3107,7 +3146,7 @@ func routerFacts(fsys fs.FS) ([]routeFact, error) {
 					rt.class = classAuth
 				default:
 					walkErr = fmt.Errorf("route %q is wrapped by %s, which the check cannot classify", pat, id.Name)
-					return true
+					break regLoop
 				}
 				e = c.Args[0]
 				continue
@@ -3115,8 +3154,7 @@ func routerFacts(fsys fs.FS) ([]routeFact, error) {
 			break
 		}
 		facts = append(facts, rt)
-		return true
-	})
+	}
 	if walkErr != nil {
 		return nil, walkErr
 	}
@@ -3354,21 +3392,26 @@ func TestRoutes(t *testing.T) {
 			t.Errorf("%s: check passed, want failure", name)
 		}
 	}
-	// A route registered through an alias of the mux reaches production, so
-	// the guard sees it: as a fact, and as a route the doc fails to list.
+	// The mux is used in one shape only; any other use of it fails the guard
+	// and names its position, so no registration can escape by renaming.
 	for name, fsys := range map[string]fs.FS{
-		"alias by :=":         mod(same, same+"\n\troutes := mux\n\troutes.HandleFunc(\"GET /new\", handlers.HandleLiveness)"),
-		"alias by var":        mod(same, same+"\n\tvar routes = mux\n\troutes.HandleFunc(\"GET /new\", handlers.HandleLiveness)"),
-		"alias of an alias":   mod(same, same+"\n\tr1 := mux\n\tr2 := (r1)\n\tr2.Handle(\"GET /new\", verifiedMW(http.HandlerFunc(photoH.Dashboard)))"),
-		"alias by assignment": mod(same, same+"\n\tvar routes *http.ServeMux\n\troutes = mux\n\troutes.HandleFunc(\"GET /new\", handlers.HandleLiveness)"),
+		"method value":               mod(same, same+"\n\tregisterPublic := mux.HandleFunc\n\tregisterPublic(\"GET /new\", handlers.HandleLiveness)"),
+		"method value of Handle":     mod(same, same+"\n\treg := mux.Handle\n\treg(\"GET /new\", verifiedMW(http.HandlerFunc(photoH.Dashboard)))"),
+		"alias by :=":                mod(same, same+"\n\tm := mux\n\tm.Handle(\"GET /new\", verifiedMW(http.HandlerFunc(photoH.Dashboard)))"),
+		"alias by var":               mod(same, same+"\n\tvar routes = mux\n\troutes.HandleFunc(\"GET /new\", handlers.HandleLiveness)"),
+		"alias in parens":            mod(same, same+"\n\tr1 := (mux)\n\tr1.HandleFunc(\"GET /new\", handlers.HandleLiveness)"),
+		"alias by assignment":        mod(same, same+"\n\tvar routes *http.ServeMux\n\troutes = mux\n\troutes.HandleFunc(\"GET /new\", handlers.HandleLiveness)"),
+		"address taken":              mod(same, same+"\n\tp := &mux\n\t(*p).HandleFunc(\"GET /new\", handlers.HandleLiveness)"),
+		"passed to a helper":         mod(same, same+"\n\tfunc(m *http.ServeMux) { m.HandleFunc(\"GET /new\", handlers.HandleLiveness) }(mux)"),
+		"non-literal pattern":        mod(same, same+"\n\tpat := \"GET /new\"\n\tmux.HandleFunc(pat, handlers.HandleLiveness)"),
+		"registration in an expr":    mod(same, same+"\n\t_ = func() bool { mux.HandleFunc(\"GET /new\", handlers.HandleLiveness); return true }() && mux != nil"),
+		"handed to a non-middleware": mod("})(mux)", "})(http.Handler(mux))"),
+		"a second ServeMux":          mod(same, same+"\n\textra := http.NewServeMux()\n\textra.HandleFunc(\"GET /new\", handlers.HandleLiveness)"),
 	} {
-		got, err := routerFacts(fsys)
-		if err != nil {
-			t.Errorf("%s: %v", name, err)
-			continue
-		}
-		if len(got) != 27 {
-			t.Errorf("%s: router.go has %d routes; want 27 with the aliased one", name, len(got))
+		if _, err := routerFacts(fsys); err == nil {
+			t.Errorf("%s: routerFacts accepted it, want an error naming the use", name)
+		} else if !strings.Contains(err.Error(), "router.go:") {
+			t.Errorf("%s: error %q names no position", name, err)
 		}
 		if err := checkRoutes(real, fsys); err == nil {
 			t.Errorf("%s: check passed, want failure", name)
