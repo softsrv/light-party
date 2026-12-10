@@ -111,7 +111,6 @@ func main() {
 
 	// ── Router ────────────────────────────────────────────────────────────────
 	handler := internalhttp.NewRouter(cleanupCtx, internalhttp.RouterConfig{
-		Queries:           queries,
 		Pool:              pool,
 		AuthSvc:           authSvc,
 		UserSvc:           userSvc,

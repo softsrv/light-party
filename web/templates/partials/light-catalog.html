@@ -1,0 +1,30 @@
+{{define "partials/light-catalog.html"}}
+<div id="light-catalog" class="overflow-x-auto">
+  <table class="table table-sm">
+    <thead>
+      <tr>
+        <th>Swatch</th>
+        <th>Light</th>
+        <th>Style</th>
+        <th>Colour</th>
+        <th>Bulb size</th>
+        <th>Strand length</th>
+      </tr>
+    </thead>
+    <tbody>
+      {{range .Lights}}
+      <tr data-light-id="{{.ID}}">
+        <td><span class="inline-block h-4 w-4 rounded-full border border-base-content/30" style="background-color: {{.Hex}}" title="{{.Hex}}"></span></td>
+        <td>{{.Name}}</td>
+        <td>{{.Style}}</td>
+        <td>{{.Colour}}</td>
+        <td>{{.BulbSize}}</td>
+        <td>{{.LengthFt}} ft</td>
+      </tr>
+      {{else}}
+      <tr><td colspan="6" class="text-center text-sm text-base-content/60 py-6">No lights in the catalog.</td></tr>
+      {{end}}
+    </tbody>
+  </table>
+</div>
+{{end}}

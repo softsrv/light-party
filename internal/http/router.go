@@ -8,7 +8,6 @@ import (
 
 	"github.com/softsrv/light-party/internal/app"
 	"github.com/softsrv/light-party/internal/auth"
-	"github.com/softsrv/light-party/internal/db"
 	"github.com/softsrv/light-party/internal/http/handlers"
 	"github.com/softsrv/light-party/internal/http/middleware"
 	"github.com/softsrv/light-party/web"
@@ -16,7 +15,6 @@ import (
 
 // RouterConfig holds all dependencies required to build the router.
 type RouterConfig struct {
-	Queries           *db.Queries
 	Pool              handlers.DBPinger
 	AuthSvc           *app.AuthService
 	UserSvc           *app.UserService
@@ -38,6 +36,7 @@ func NewRouter(ctx context.Context, cfg RouterConfig) http.Handler {
 	sessH := handlers.NewSessionHandler(cfg.UserSvc, cfg.Renderer, cfg.Secure)
 	profileH := handlers.NewProfileHandler(cfg.AuthSvc, cfg.UserSvc, cfg.Renderer, cfg.Secure)
 	photoH := handlers.NewPhotoHandler(cfg.PhotoSvc, cfg.Renderer)
+	catalogH := handlers.NewCatalogHandler(cfg.Renderer)
 
 	// ── Rate limiters ─────────────────────────────────────────────────────────
 	// Each limiter spawns a sweep goroutine that exits when ctx is cancelled.
@@ -51,7 +50,7 @@ func NewRouter(ctx context.Context, cfg RouterConfig) http.Handler {
 	resetRL := middleware.NewRateLimiter(ctx, 5, time.Hour, ipKey)
 	uploadRL := middleware.NewRateLimiter(ctx, 30, time.Hour, ipKey)
 
-	authMW := middleware.Authenticate(cfg.Queries, cfg.JWTSecret)
+	authMW := middleware.Authenticate(cfg.UserSvc, cfg.JWTSecret)
 	verifiedMW := func(h http.Handler) http.Handler { return authMW(middleware.RequireEmailVerified(h)) }
 
 	// ── Static assets ─────────────────────────────────────────────────────────
@@ -100,6 +99,8 @@ func NewRouter(ctx context.Context, cfg RouterConfig) http.Handler {
 	mux.Handle("POST /profile/delete", verifiedMW(http.HandlerFunc(profileH.DeleteAccount)))
 
 	mux.Handle("GET /dashboard", verifiedMW(http.HandlerFunc(photoH.Dashboard)))
+
+	mux.Handle("GET /catalog", verifiedMW(http.HandlerFunc(catalogH.Page)))
 
 	mux.Handle("POST /photos", uploadRL.Middleware(verifiedMW(http.HandlerFunc(photoH.Upload))))
 	mux.Handle("GET /photos/{id}", verifiedMW(http.HandlerFunc(photoH.Serve)))

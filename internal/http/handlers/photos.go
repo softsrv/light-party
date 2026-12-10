@@ -12,7 +12,6 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/softsrv/light-party/internal/app"
-	"github.com/softsrv/light-party/internal/db"
 	"github.com/softsrv/light-party/internal/http/middleware"
 )
 
@@ -22,9 +21,9 @@ const uploadReadTimeout = 2 * time.Minute
 
 // photoServicer defines the subset of app.PhotoService that PhotoHandler requires.
 type photoServicer interface {
-	Upload(ctx context.Context, userID uuid.UUID, r io.Reader) (db.Photo, error)
-	List(ctx context.Context, userID uuid.UUID) ([]db.Photo, error)
-	Open(ctx context.Context, userID, photoID uuid.UUID) (db.Photo, io.ReadCloser, error)
+	Upload(ctx context.Context, userID uuid.UUID, r io.Reader) (app.Photo, error)
+	List(ctx context.Context, userID uuid.UUID) ([]app.Photo, error)
+	Open(ctx context.Context, userID, photoID uuid.UUID) (app.Photo, io.ReadCloser, error)
 	Delete(ctx context.Context, userID, photoID uuid.UUID) error
 	MaxBytes() int64
 }
@@ -89,18 +88,18 @@ func (h *PhotoHandler) Upload(w http.ResponseWriter, r *http.Request) {
 	h.renderGallery(w, r, user.ID, http.StatusOK, "")
 }
 
-func (h *PhotoHandler) uploadFirstPhoto(r *http.Request, userID uuid.UUID) (db.Photo, error) {
+func (h *PhotoHandler) uploadFirstPhoto(r *http.Request, userID uuid.UUID) (app.Photo, error) {
 	mr, err := r.MultipartReader()
 	if err != nil {
-		return db.Photo{}, errNoPhoto
+		return app.Photo{}, errNoPhoto
 	}
 	for {
 		part, err := mr.NextPart()
 		if errors.Is(err, io.EOF) {
-			return db.Photo{}, errNoPhoto
+			return app.Photo{}, errNoPhoto
 		}
 		if err != nil {
-			return db.Photo{}, err
+			return app.Photo{}, err
 		}
 		if part.FormName() != "photo" || part.FileName() == "" {
 			_ = part.Close()

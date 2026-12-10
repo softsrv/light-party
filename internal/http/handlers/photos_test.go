@@ -13,43 +13,42 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/softsrv/light-party/internal/app"
-	"github.com/softsrv/light-party/internal/db"
 	"github.com/softsrv/light-party/internal/http/handlers"
 )
 
 type stubPhotoService struct {
 	uploaded []byte
 	uploadFn func([]byte) error
-	photos   map[uuid.UUID]db.Photo // keyed by photo ID
+	photos   map[uuid.UUID]app.Photo // keyed by photo ID
 	owner    uuid.UUID
 }
 
-func (s *stubPhotoService) Upload(_ context.Context, _ uuid.UUID, r io.Reader) (db.Photo, error) {
+func (s *stubPhotoService) Upload(_ context.Context, _ uuid.UUID, r io.Reader) (app.Photo, error) {
 	b, err := io.ReadAll(r)
 	if err != nil {
-		return db.Photo{}, err
+		return app.Photo{}, err
 	}
 	s.uploaded = b
 	if s.uploadFn != nil {
 		if err := s.uploadFn(b); err != nil {
-			return db.Photo{}, err
+			return app.Photo{}, err
 		}
 	}
-	return db.Photo{ID: uuid.New()}, nil
+	return app.Photo{ID: uuid.New()}, nil
 }
 
-func (s *stubPhotoService) List(context.Context, uuid.UUID) ([]db.Photo, error) {
-	out := []db.Photo{}
+func (s *stubPhotoService) List(context.Context, uuid.UUID) ([]app.Photo, error) {
+	out := []app.Photo{}
 	for _, p := range s.photos {
 		out = append(out, p)
 	}
 	return out, nil
 }
 
-func (s *stubPhotoService) Open(_ context.Context, userID, photoID uuid.UUID) (db.Photo, io.ReadCloser, error) {
+func (s *stubPhotoService) Open(_ context.Context, userID, photoID uuid.UUID) (app.Photo, io.ReadCloser, error) {
 	p, ok := s.photos[photoID]
 	if !ok || userID != s.owner {
-		return db.Photo{}, nil, app.ErrPhotoNotFound
+		return app.Photo{}, nil, app.ErrPhotoNotFound
 	}
 	return p, io.NopCloser(strings.NewReader("imgbytes")), nil
 }
@@ -151,7 +150,7 @@ func TestPhotoServe_OwnerOnly(t *testing.T) {
 	photoID := uuid.New()
 	stub := &stubPhotoService{
 		owner:  owner,
-		photos: map[uuid.UUID]db.Photo{photoID: {ID: photoID, UserID: owner, ContentType: "image/jpeg", SizeBytes: 8}},
+		photos: map[uuid.UUID]app.Photo{photoID: {ID: photoID, ContentType: "image/jpeg", SizeBytes: 8}},
 	}
 	h := handlers.NewPhotoHandler(stub, newTestRenderer(t))
 
@@ -170,6 +169,9 @@ func TestPhotoServe_OwnerOnly(t *testing.T) {
 	}
 	if rr.Header().Get("Content-Type") != "image/jpeg" {
 		t.Errorf("Content-Type = %q", rr.Header().Get("Content-Type"))
+	}
+	if got := rr.Header().Get("Content-Length"); got != "8" {
+		t.Errorf("Content-Length = %q, want 8", got)
 	}
 	if !strings.HasPrefix(rr.Header().Get("Cache-Control"), "private") {
 		t.Errorf("Cache-Control = %q, want private", rr.Header().Get("Cache-Control"))
@@ -190,7 +192,7 @@ func TestPhotoDelete_OwnerOnly(t *testing.T) {
 	t.Parallel()
 	owner := uuid.New()
 	photoID := uuid.New()
-	stub := &stubPhotoService{owner: owner, photos: map[uuid.UUID]db.Photo{photoID: {ID: photoID}}}
+	stub := &stubPhotoService{owner: owner, photos: map[uuid.UUID]app.Photo{photoID: {ID: photoID}}}
 	h := handlers.NewPhotoHandler(stub, newTestRenderer(t))
 
 	del := func(userID uuid.UUID) *httptest.ResponseRecorder {
