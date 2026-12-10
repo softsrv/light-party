@@ -66,10 +66,10 @@ func referencePixels(ref *Reference) (float64, error) {
 		return 0, fmt.Errorf("%w: enter a length between %f and %d", ErrInvalidReference, MinReferenceLength, MaxReferenceLength)
 	case ref.PhotoW < 1 || ref.PhotoW > MaxPhotoDimension || ref.PhotoH < 1 || ref.PhotoH > MaxPhotoDimension:
 		return 0, fmt.Errorf("%w: photo width and height must each be between 1 and %d pixels", ErrInvalidReference, MaxPhotoDimension)
-	case !ref.Segment.valid():
+	case !ref.valid():
 		return 0, fmt.Errorf("%w: endpoints must be on the photo", ErrInvalidReference)
 	}
-	pixels := ref.Segment.pixels(ref.PhotoW, ref.PhotoH)
+	pixels := ref.pixels(ref.PhotoW, ref.PhotoH)
 	if pixels < 1 {
 		return 0, fmt.Errorf("%w: draw a line at least one photo pixel long", ErrInvalidReference)
 	}
@@ -103,8 +103,9 @@ func MeasureRun(ref *Reference, run Segment, light catalog.Light) (*Measurement,
 	if runPixels == 0 {
 		return &Measurement{Unit: ref.Unit}, nil
 	}
-	length := (runPixels / refPixels) * ref.Length
-	if runPixels/refPixels < 0x1p-1022 {
+	pixelRatio := runPixels / refPixels
+	length := pixelRatio * ref.Length
+	if pixelRatio < 0x1p-1022 {
 		// Avoid rounding the pixel ratio to subnormal precision before
 		// multiplying by the real length. The final length may still underflow.
 		length = runPixels * (ref.Length / refPixels)

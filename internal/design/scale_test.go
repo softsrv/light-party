@@ -15,6 +15,9 @@ func TestReferenceStates(t *testing.T) {
 	ref := design.Reference{Segment: design.Segment{X2: 0.5}, Length: 10, Unit: design.Feet, PhotoW: 800, PhotoH: 400}
 
 	t.Run("unset", func(t *testing.T) {
+		if err := design.ValidateReference(nil); err != nil {
+			t.Fatalf("validating an unset reference: %v", err)
+		}
 		got, err := design.MeasureRun(nil, run, light)
 		if got != nil || err != nil {
 			t.Fatalf("unset reference: got %+v, %v; want no estimate and no error", got, err)
@@ -82,8 +85,8 @@ func TestRunMeasurements(t *testing.T) {
 		{"two in feet", design.Feet, 25, design.Segment{X2: 1}, 50, 2},
 		{"one in metres", design.Metres, 7.62, design.Segment{Y2: 1}, 7.62, 1},
 		{"two in metres", design.Metres, 7.62, design.Segment{X2: 1}, 15.24, 2},
-		{"just below in metres", design.Metres, 7.62 - 1e-13, design.Segment{Y2: 1}, 7.62 - 1e-13, 1},
-		{"just above in metres", design.Metres, 7.62 + 1e-13, design.Segment{Y2: 1}, 7.62 + 1e-13, 2},
+		{"just below in metres", design.Metres, 7.62 - 1e-14, design.Segment{Y2: 1}, 7.62 - 1e-14, 1},
+		{"just above in metres", design.Metres, 7.62 + 1e-14, design.Segment{Y2: 1}, 7.62 + 1e-14, 2},
 		{"diagonal", design.Feet, 20, design.Segment{X2: 0.375, Y2: 1}, 25, 1},
 		{"tiny positive", design.Feet, 1e-6, design.Segment{X2: 1e-300}, 2e-306, 1},
 	} {
@@ -92,6 +95,32 @@ func TestRunMeasurements(t *testing.T) {
 			assertMeasurement(t, &ref, tc.run, lights[0], tc.wantLength, tc.wantCount)
 		})
 	}
+	t.Run("invalid run", func(t *testing.T) {
+		ref := design.Reference{Segment: design.Segment{X2: 1}, Length: 25, Unit: design.Feet, PhotoW: 800, PhotoH: 400}
+		for _, tc := range []struct {
+			run   design.Segment
+			light catalog.Light
+		}{
+			{design.Segment{X2: math.NaN()}, lights[0]},
+			{design.Segment{Y2: math.Inf(1)}, lights[0]},
+			{design.Segment{X2: 1.1}, lights[0]},
+			{design.Segment{Y2: 1}, catalog.Light{}},
+		} {
+			got, err := design.MeasureRun(&ref, tc.run, tc.light)
+			if got != nil || !errors.Is(err, design.ErrInvalidRun) {
+				t.Errorf("run %+v with length %d: got %+v, %v; want run error and no estimate", tc.run, tc.light.LengthFt, got, err)
+			}
+		}
+	})
+	t.Run("subnormal pixel ratio", func(t *testing.T) {
+		ref := design.Reference{Segment: design.Segment{Y2: 1}, Length: 1e9, Unit: design.Feet, PhotoW: 1, PhotoH: 1_000_000}
+		// The normalized run spans the smallest positive float in pixels.
+		// The real length is representable even though runPixels/refPixels is not.
+		run := design.Segment{X2: math.SmallestNonzeroFloat64}
+		assertMeasurement(t, &ref, run, lights[0], 1000*math.SmallestNonzeroFloat64, 1)
+		ref.Length = 1e-6
+		assertMeasurement(t, &ref, run, lights[0], 0, 1)
+	})
 	t.Run("chosen catalog length", func(t *testing.T) {
 		longer := catalog.Filter(catalog.Criteria{Style: "c9", LengthFt: 50})
 		if len(longer) == 0 {
@@ -103,6 +132,34 @@ func TestRunMeasurements(t *testing.T) {
 	t.Run("very long", func(t *testing.T) {
 		ref := design.Reference{Segment: design.Segment{X2: 1}, Length: 1e9, Unit: design.Feet, PhotoW: 1, PhotoH: 1_000_000}
 		assertMeasurement(t, &ref, design.Segment{Y2: 1}, lights[0], 1e15, 40_000_000_000_000)
+	})
+	t.Run("metre boundary with offset endpoints", func(t *testing.T) {
+		ref := design.Reference{Segment: design.Segment{X2: 0.3}, Length: 7.62, Unit: design.Metres, PhotoW: 800, PhotoH: 400}
+		// Both spans are 30% of the width, but subtracting offset
+		// endpoints can put the computed ratio just above one strand.
+		assertMeasurement(t, &ref, design.Segment{X1: 0.7, X2: 1}, lights[0], 7.62, 1)
+	})
+	t.Run("four ULP boundary through the photo", func(t *testing.T) {
+		// The spans match exactly, and dividing by 4 ft preserves
+		// the ULP steps on the ratio side of the strand boundary.
+		light := catalog.Light{LengthFt: 4}
+		ref := design.Reference{Segment: design.Segment{X2: 0.5}, Unit: design.Feet, PhotoW: 800, PhotoH: 400}
+		run := design.Segment{Y2: 1}
+		ulp := math.Nextafter(4, math.Inf(1)) - 4
+		ref.Length = 4 + 4*ulp
+		assertMeasurement(t, &ref, run, light, ref.Length, 1)
+		ref.Length = 4 + 5*ulp
+		assertMeasurement(t, &ref, run, light, ref.Length, 2)
+	})
+	t.Run("snap capped at one eighth strand", func(t *testing.T) {
+		const n = 1 << 48
+		ref := design.Reference{Segment: design.Segment{Y2: 1}, Unit: design.Feet, PhotoW: 1 << 19, PhotoH: 1}
+		run := design.Segment{X2: 1}
+		light := catalog.Light{LengthFt: 1}
+		ref.Length = (n + 0.125) / (1 << 19)
+		assertMeasurement(t, &ref, run, light, n+0.125, n)
+		ref.Length = (n + 0.1875) / (1 << 19)
+		assertMeasurement(t, &ref, run, light, n+0.1875, n+1)
 	})
 	t.Run("bounded vertical ratios", func(t *testing.T) {
 		// These dyadic coordinates give exact pixel spans; 12.5 ft per
