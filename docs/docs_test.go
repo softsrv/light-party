@@ -785,15 +785,39 @@ func checkInfraCode(doc, dockerfile, makefile string) error {
 	entries := visible(top, p.src)
 
 	appImages := map[string]bool{}
-	buildOut := append([]string(nil), d.buildOut...)
+	var makeBuildOut []string
 	for _, l := range m.all() {
 		for _, a := range appTagInRun.FindAllStringSubmatch(l, -1) {
 			appImages[a[1]] = true
 		}
 		if o := buildOutRe.FindStringSubmatch(l); o != nil {
-			buildOut = append(buildOut, o[1])
+			makeBuildOut = append(makeBuildOut, o[1])
 		}
 	}
+	// A `go build -o` the doc shows is owned by the file that runs it: under
+	// ## Docker the Dockerfile builds, anywhere else a reader builds on the
+	// host through the Makefile. Each is compared with its own owner only.
+	dockerBody, foundDocker := section(top, p.src, 2, "Docker")
+	if !foundDocker {
+		bad("missing heading %q", "## Docker")
+	}
+	var hostNodes []ast.Node
+	for _, n := range top {
+		if !slices.Contains(dockerBody, n) {
+			hostNodes = append(hostNodes, n)
+		}
+	}
+	checkBuildOut := func(nodes []ast.Node, want []string, owner string) {
+		for _, e := range visible(nodes, p.src) {
+			for _, r := range buildOutRe.FindAllStringSubmatch(e, -1) {
+				if !slices.Contains(want, r[1]) {
+					bad("doc says go build -o %s, the %s builds to %q", r[1], owner, want)
+				}
+			}
+		}
+	}
+	checkBuildOut(dockerBody, d.buildOut, "Dockerfile")
+	checkBuildOut(hostNodes, makeBuildOut, "Makefile")
 	fromRes := map[string]*regexp.Regexp{}
 	for repo := range d.images {
 		fromRes[repo] = regexp.MustCompile(`(?:^|[^\w./-])` + regexp.QuoteMeta(repo) + `:(\w(?:[\w.-]*\w)?)`)
@@ -835,11 +859,6 @@ func checkInfraCode(doc, dockerfile, makefile string) error {
 			var args []string
 			if err := json.Unmarshal([]byte(r[1]), &args); err != nil || strings.Join(args, " ") != strings.Join(d.entrypoint, " ") {
 				bad("doc says ENTRYPOINT %s, the Dockerfile has %q", r[1], d.entrypoint)
-			}
-		}
-		for _, r := range buildOutRe.FindAllStringSubmatch(e, -1) {
-			if !slices.Contains(buildOut, r[1]) {
-				bad("doc says go build -o %s, the Dockerfile and Makefile build to %q", r[1], buildOut)
 			}
 		}
 		for _, r := range makeWordRe.FindAllStringSubmatch(e, -1) {
@@ -1063,6 +1082,9 @@ func TestInfraMatchesCode(t *testing.T) {
 		"build -o in fence":                    doc("-o /build/bin/demo", "-o /app/bin/demo"),
 		"build -o in span":                     doc("The container runs", "The ^go build -o bin/app ./cmd/app^ runs"),
 		"build -o in prose":                    doc("The container runs", "go build -o bin/app ./cmd/app runs"),
+		"Docker build -o is the host output":   doc("-o /build/bin/demo", "-o ./out/demo"),
+		"host build -o is the Docker output":   doc("^go build -o ./out/demo ./cmd/app^", "^go build -o ./out/demo ./cmd/app^, or go build -o /build/bin/demo ./cmd/app"),
+		"no Docker section":                    doc("## Docker\n", "## Container\n"),
 		"build -o in table cell":               doc("^go build -o ./out/demo ./cmd/app^", "^go build -o ./out/demo ./cmd/app^ or go build -o bin/app"),
 		"make target in prose":                 doc("The container runs", "Run make deploy. The container runs"),
 		"make target in fence":                 doc("  USER 4242:4243\n", "  USER 4242:4243\n  make deploy\n"),
