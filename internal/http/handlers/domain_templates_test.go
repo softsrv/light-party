@@ -38,6 +38,94 @@ func TestDomainModelTemplates(t *testing.T) {
 	t.Run("profile", func(t *testing.T) {
 		output := renderPage(t, renderer, "profile.html", map[string]any{"User": user})
 		assertContains(t, output, "member@example.com", "Member since January 2, 2024", "Sign Out", "</html>")
+		main := shellElement(t, output, "main")
+		t.Run("sections and labels", func(t *testing.T) {
+			assertContains(t, shellElement(t, main, "h1"), `>Profile</h1>`)
+			assertContains(t, main, `>Account</h2>`, `>Change Password</h2>`, `>Active Sessions</h2>`, `>Danger Zone</h2>`,
+				`>`+user.Email+`</p>`, `>Member since January 2, 2024</p>`,
+				`>Permanently delete your account and all associated data. This cannot be undone.</p>`)
+			fields := regexp.MustCompile(`(?s)<fieldset\b[^>]*>.*?</fieldset>`).FindAllString(main, -1)
+			labels := []string{"Current Password", "New Password", "Confirm New Password"}
+			if len(fields) != len(labels) {
+				t.Fatalf("got %d password fieldsets, want %d", len(fields), len(labels))
+			}
+			for i, field := range fields {
+				assertBrowseClasses(t, field, "fieldset", "fieldset", "")
+				label := shellElement(t, field, "label")
+				assertBrowseClasses(t, label, "label", "label", "")
+				assertContains(t, label, ">"+labels[i]+"</label>")
+				assertBrowseClasses(t, field, "input", "input", "")
+			}
+		})
+		t.Run("password form", func(t *testing.T) {
+			form := shellElement(t, main, "form")
+			assertBrowseAttrs(t, form, "form", map[string]string{
+				"hx-post": "/profile/change-password", "hx-target": "#password-result", "hx-swap": "innerHTML",
+			})
+			assertContains(t, main, `<div id="password-result"`)
+			fields := regexp.MustCompile(`(?s)<fieldset\b[^>]*>.*?</fieldset>`).FindAllString(form, -1)
+			want := []struct{ id, autocomplete string }{
+				{"current_password", "current-password"}, {"new_password", "new-password"}, {"confirm_password", "new-password"},
+			}
+			if len(fields) != len(want) {
+				t.Fatalf("got %d password fieldsets, want %d", len(fields), len(want))
+			}
+			for i, field := range fields {
+				id := want[i].id
+				assertBrowseAttrs(t, field, "label", map[string]string{"for": id})
+				assertBrowseAttrs(t, field, "input", map[string]string{
+					"id": id, "name": id, "type": "password", "required": "", "autocomplete": want[i].autocomplete,
+				})
+				button := shellElement(t, field, "button")
+				assertBrowseAttrs(t, button, "button", map[string]string{"type": "button", "data-toggle-pwd": id})
+				icons := authTags(button, "svg")
+				if len(icons) != 2 {
+					t.Errorf("%s visibility button has %d icons, want 2", id, len(icons))
+					continue
+				}
+				assertAuthClasses(t, icons[0], "eye")
+				if slices.Contains(strings.Fields(authAttrs(icons[0])["class"]), "hidden") {
+					t.Errorf("%s eye icon is initially hidden", id)
+				}
+				assertAuthClasses(t, icons[1], "eye-off", "hidden")
+			}
+		})
+		t.Run("no retired classes", func(t *testing.T) {
+			for _, tag := range authTags(shellElement(t, output, "body"), `[a-z][a-z0-9-]*`) {
+				for _, class := range strings.Fields(authAttrs(tag)["class"]) {
+					switch class {
+					case "form-control", "label-text", "input-bordered":
+						t.Errorf("retired daisyUI class %q in %s", class, tag)
+					}
+				}
+			}
+		})
+		t.Run("sessions and account deletion", func(t *testing.T) {
+			var loaders []string
+			for _, tag := range authTags(main, "div") {
+				if authAttrs(tag)["hx-get"] == "/auth/sessions" {
+					loaders = append(loaders, tag)
+				}
+			}
+			if len(loaders) != 1 {
+				t.Fatalf("got %d sessions loaders, want 1", len(loaders))
+			}
+			assertBrowseAttrs(t, loaders[0], "div", map[string]string{
+				"hx-get": "/auth/sessions", "hx-trigger": "load", "hx-target": "this", "hx-swap": "innerHTML",
+			})
+			forms := regexp.MustCompile(`(?s)<form\b[^>]*>.*?</form>`).FindAllString(main, -1)
+			if len(forms) != 2 {
+				t.Fatalf("got %d profile forms, want 2", len(forms))
+			}
+			assertBrowseAttrs(t, forms[1], "form", map[string]string{
+				"hx-post": "/profile/delete", "hx-target": "#delete-result", "hx-swap": "innerHTML",
+				"hx-confirm": "Are you sure you want to permanently delete your account? This cannot be undone.",
+			})
+			button := shellElement(t, forms[1], "button")
+			assertBrowseAttrs(t, button, "button", map[string]string{"type": "submit"})
+			assertContains(t, button, `>Delete Account</button>`)
+			assertContains(t, main, `<div id="delete-result"`)
+		})
 	})
 	t.Run("dashboard", func(t *testing.T) {
 		output := renderPage(t, renderer, "dashboard.html", map[string]any{"User": user, "MaxMB": int64(17), "Photos": []app.Photo{}})
@@ -74,17 +162,40 @@ func TestDomainModelTemplates(t *testing.T) {
 	t.Run("populated and empty session list", func(t *testing.T) {
 		ip := netip.MustParseAddr("192.0.2.4")
 		deviceName := "Laptop"
-		session := app.Session{ID: uuid.New(), DeviceName: &deviceName, IpAddress: &ip, LastUsedAt: created, CreatedAt: created}
-		output := renderPartial(t, renderer, "partials/session-list.html", map[string]any{"Sessions": []app.Session{session}})
-		assertContains(t, output, "Laptop", "192.0.2.4", "Last used Jan 2, 2024 15:04", "Created Jan 2, 2024", "/auth/sessions/"+session.ID.String())
-		unknown := app.Session{ID: uuid.New(), LastUsedAt: created, CreatedAt: created}
-		output = renderPartial(t, renderer, "partials/session-list.html", map[string]any{"Sessions": []app.Session{unknown}})
-		assertContains(t, output, "Unknown device", "/auth/sessions/"+unknown.ID.String())
-		if strings.Contains(output, "&lt;nil&gt;") {
-			t.Error("absent session IP should not render a nil value")
+		for _, tc := range []struct {
+			name, device, ipPrefix string
+			sessions               []app.Session
+		}{
+			{
+				name: "device and IP", device: deviceName, ipPrefix: ip.String() + " &bull; ",
+				sessions: []app.Session{{ID: uuid.New(), DeviceName: &deviceName, IpAddress: &ip, LastUsedAt: created, CreatedAt: created}},
+			},
+			{
+				name: "missing device and IP", device: "Unknown device",
+				sessions: []app.Session{{ID: uuid.New(), LastUsedAt: created, CreatedAt: created}},
+			},
+			{name: "empty", sessions: []app.Session{}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				output := strings.TrimSpace(renderPartial(t, renderer, "partials/session-list.html", map[string]any{"Sessions": tc.sessions}))
+				assertSwapRoot(t, output, "session-list")
+				if len(tc.sessions) == 0 {
+					assertContains(t, shellElement(t, output, "p"), `>No active sessions.</p>`)
+					if len(authTags(output, "button")) != 0 || strings.Contains(output, "Revoke") || strings.Contains(output, "hx-delete") {
+						t.Error("empty session list renders a revoke action")
+					}
+					return
+				}
+				row := shellElement(t, output, "li")
+				assertContains(t, row, `>`+tc.device+`</p>`, `>`+tc.ipPrefix+`Last used Jan 2, 2024 15:04</p>`, `>Created Jan 2, 2024</p>`)
+				button := shellElement(t, row, "button")
+				assertContains(t, button, `>Revoke</button>`)
+				assertBrowseAttrs(t, button, "button", map[string]string{
+					"type": "button", "hx-confirm": "Revoke this session?", "hx-delete": "/auth/sessions/" + tc.sessions[0].ID.String(),
+					"hx-target": "#session-list", "hx-swap": "outerHTML",
+				})
+			})
 		}
-		output = renderPartial(t, renderer, "partials/session-list.html", map[string]any{"Sessions": []app.Session{}})
-		assertContains(t, output, "No active sessions.")
 	})
 	t.Run("populated and empty photo gallery", func(t *testing.T) {
 		photo := app.Photo{ID: uuid.New(), ContentType: "image/png", SizeBytes: 12, CreatedAt: created}
@@ -101,7 +212,7 @@ func TestDomainModelTemplates(t *testing.T) {
 				output := strings.TrimSpace(renderPartial(t, renderer, "partials/photo-gallery.html", map[string]any{
 					"Photos": tc.photos, "Error": tc.err,
 				}))
-				assertPhotoGalleryRoot(t, output)
+				assertSwapRoot(t, output, "photo-gallery")
 				if tc.err != "" {
 					assertContains(t, output, `role="alert"`, `<span>`+tc.err+`</span>`)
 				}
@@ -739,15 +850,15 @@ func shellElement(t *testing.T, output, tag string) string {
 	return ""
 }
 
-// assertPhotoGalleryRoot checks the boundary of the gallery's div, accounting
-// for nested divs in the alert and card bodies.
-func assertPhotoGalleryRoot(t *testing.T, output string) {
+// assertSwapRoot checks that an outerHTML response has one replaceable div,
+// accounting for nested divs in the fragment.
+func assertSwapRoot(t *testing.T, output, id string) {
 	t.Helper()
 	divs := regexp.MustCompile(`</?div(?:\s[^>]*|)>`).FindAllStringIndex(output, -1)
 	if len(divs) == 0 || divs[0][0] != 0 {
-		t.Fatalf("gallery fragment does not start with its root div: %s", output)
+		t.Fatalf("fragment does not start with #%s root div: %s", id, output)
 	}
-	assertBrowseAttrs(t, output, "div", map[string]string{"id": "photo-gallery"})
+	assertBrowseAttrs(t, output, "div", map[string]string{"id": id})
 	depth, ids := 0, 0
 	for _, loc := range divs {
 		tag := output[loc[0]:loc[1]]
@@ -755,18 +866,18 @@ func assertPhotoGalleryRoot(t *testing.T, output string) {
 			depth--
 		} else {
 			depth++
-			if browseAttrs(t, tag, "div")["id"] == "photo-gallery" {
+			if browseAttrs(t, tag, "div")["id"] == id {
 				ids++
 			}
 		}
 		if depth == 0 {
 			if loc[1] != len(output) || ids != 1 {
-				t.Fatalf("expected one complete #photo-gallery root: %s", output)
+				t.Fatalf("expected one complete #%s root: %s", id, output)
 			}
 			return
 		}
 	}
-	t.Fatalf("gallery root is not closed: %s", output)
+	t.Fatalf("#%s root is not closed: %s", id, output)
 }
 
 // browseAttrs reads the first opening tag of this kind in a scoped template fragment.
