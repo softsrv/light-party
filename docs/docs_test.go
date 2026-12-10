@@ -3146,16 +3146,12 @@ type docRoute struct {
 }
 
 // groupClass returns the one auth class a group heading names: a whole word
-// equal to Public, authMW or verifiedMW anywhere in it. verifiedMW is
-// authMW plus RequireEmailVerified, so a heading that names verifiedMW may
-// name authMW too. A heading naming no class, or two, is an error.
+// equal to Public, authMW or verifiedMW anywhere in it. A heading naming no
+// class, or two distinct ones (authMW with verifiedMW included), is an error.
 func groupClass(heading string) (string, error) {
 	words := map[string]bool{}
 	for _, w := range strings.FieldsFunc(heading, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' }) {
 		words[w] = true
-	}
-	if words[classVerified] {
-		delete(words, classAuth)
 	}
 	var found []string
 	for _, c := range []string{classPublic, classAuth, classVerified} {
@@ -3197,14 +3193,6 @@ func parseRouterFence(lines []string) ([]docRoute, error) {
 	return out, nil
 }
 
-// docPathOf maps the docs' "/static/..." to the registered "/static/".
-func docPathOf(p string) string {
-	if strings.HasSuffix(p, "/...") {
-		return strings.TrimSuffix(p, "...")
-	}
-	return p
-}
-
 // checkRoutes requires the Router Layout fence of docs/04 to list every route
 // of router.go once, as a line whose first two fields are its method and
 // path, under a group heading naming its auth class, and to mark each rate
@@ -3231,7 +3219,7 @@ func checkRoutes(doc string, fsys fs.FS) error {
 	for _, r := range facts {
 		var hit []docRoute
 		for _, d := range docRoutes {
-			if d.method == r.method && docPathOf(d.path) == r.path {
+			if d.method == r.method && d.path == r.path {
 				hit = append(hit, d)
 			}
 		}
@@ -3322,6 +3310,8 @@ func TestRoutes(t *testing.T) {
 		"extra route not registered":        revert(t, real, "  GET  /health ", "  GET  /nope                      → x\n  GET  /health "),
 		"verified route in authMW group":    revert(t, real, "Verified routes (verifiedMW: valid JWT plus RequireEmailVerified):", "Authenticated again (authMW):"),
 		"group names two classes":           revert(t, real, "Verified routes (verifiedMW: valid JWT plus RequireEmailVerified):", "Verified routes (verifiedMW, Public):"),
+		"static path with a /... suffix":    revert(t, real, "  GET  /static/   ", "  GET  /static/..."),
+		"group names authMW and verifiedMW": revert(t, real, "Verified routes (verifiedMW: valid JWT plus RequireEmailVerified):", "Verified routes (verifiedMW: authMW plus RequireEmailVerified):"),
 		"group names no class":              revert(t, real, "Verified routes (verifiedMW: valid JWT plus RequireEmailVerified):", "Verified routes:"),
 		"authMW route under verified group": revert(t, real, "Authenticated routes (authMW: valid JWT, any email state):", "Authenticated routes (verifiedMW):"),
 		"route lines only in a comment":     "# H\n\n## " + "Router Layout (`internal/http/router.go`)" + "\n\n<!--\n" + line(real) + "-->\n",
