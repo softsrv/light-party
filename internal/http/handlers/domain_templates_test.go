@@ -57,6 +57,39 @@ func TestDomainModelTemplates(t *testing.T) {
 				assertBrowseClasses(t, field, "input", "input", "")
 			}
 		})
+		t.Run("password form", func(t *testing.T) {
+			form := shellElement(t, main, "form")
+			assertBrowseAttrs(t, form, "form", map[string]string{
+				"hx-post": "/profile/change-password", "hx-target": "#password-result", "hx-swap": "innerHTML",
+			})
+			assertContains(t, main, `<div id="password-result"`)
+			fields := regexp.MustCompile(`(?s)<fieldset\b[^>]*>.*?</fieldset>`).FindAllString(form, -1)
+			want := []struct{ id, autocomplete string }{
+				{"current_password", "current-password"}, {"new_password", "new-password"}, {"confirm_password", "new-password"},
+			}
+			if len(fields) != len(want) {
+				t.Fatalf("got %d password fieldsets, want %d", len(fields), len(want))
+			}
+			for i, field := range fields {
+				id := want[i].id
+				assertBrowseAttrs(t, field, "label", map[string]string{"for": id})
+				assertBrowseAttrs(t, field, "input", map[string]string{
+					"id": id, "name": id, "type": "password", "required": "", "autocomplete": want[i].autocomplete,
+				})
+				button := shellElement(t, field, "button")
+				assertBrowseAttrs(t, button, "button", map[string]string{"type": "button", "data-toggle-pwd": id})
+				icons := authTags(button, "svg")
+				if len(icons) != 2 {
+					t.Errorf("%s visibility button has %d icons, want 2", id, len(icons))
+					continue
+				}
+				assertAuthClasses(t, icons[0], "eye")
+				if slices.Contains(strings.Fields(authAttrs(icons[0])["class"]), "hidden") {
+					t.Errorf("%s eye icon is initially hidden", id)
+				}
+				assertAuthClasses(t, icons[1], "eye-off", "hidden")
+			}
+		})
 	})
 	t.Run("dashboard", func(t *testing.T) {
 		output := renderPage(t, renderer, "dashboard.html", map[string]any{"User": user, "MaxMB": int64(17), "Photos": []app.Photo{}})
