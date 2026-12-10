@@ -1622,13 +1622,18 @@ func codeSpans(root ast.Node, src []byte) []string {
 	return out
 }
 
-// renderedText is everything a reader sees as text: inline text (code spans
-// and headings included) and the lines of code blocks. HTML shows nothing.
+// renderedText is everything a reader sees as text: inline text (code spans,
+// autolinks and headings included) and the lines of code blocks. HTML shows
+// nothing. Inline nodes join as rendered (test**containers** reads
+// "testcontainers"); every block starts on a new line.
 func renderedText(root ast.Node, src []byte) string {
 	var b strings.Builder
 	_ = ast.Walk(root, func(c ast.Node, entering bool) (ast.WalkStatus, error) {
 		if !entering {
 			return ast.WalkContinue, nil
+		}
+		if c.Type() == ast.TypeBlock {
+			b.WriteByte('\n')
 		}
 		switch t := c.(type) {
 		case *ast.CodeBlock, *ast.FencedCodeBlock:
@@ -1639,7 +1644,11 @@ func renderedText(root ast.Node, src []byte) string {
 			b.WriteByte('\n')
 		case *ast.Text:
 			b.Write(t.Value(src))
-			b.WriteByte(' ')
+			if t.SoftLineBreak() || t.HardLineBreak() {
+				b.WriteByte('\n')
+			}
+		case *ast.AutoLink:
+			b.Write(t.Label(src))
 		case *ast.String:
 			b.Write(t.Value)
 		}
@@ -1762,10 +1771,16 @@ var (
 )
 
 // repoRootFile reports whether a bare name is a root file docs cite: the
-// Makefile, a Dockerfile*, or a Compose file with an extension.
+// Makefile, a Dockerfile*, a Compose file with an extension, or a root
+// dotfile config (an *ignore file, or a dotfile with an extension such as
+// .air.toml). A bare extension (.html) or .env, which is never committed, is
+// not a repo path.
 func repoRootFile(name string) bool {
 	if name == "Makefile" {
 		return true
+	}
+	if rest, ok := strings.CutPrefix(name, "."); ok {
+		return rest != "" && (strings.HasSuffix(rest, "ignore") || strings.Contains(rest, "."))
 	}
 	return rootTreeFile(name) && (strings.HasPrefix(name, "Dockerfile") || strings.Contains(name, "."))
 }
@@ -1844,7 +1859,7 @@ func checkRepoPaths(doc, dir string, fsys fs.FS) error {
 var (
 	makeVarLine    = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)\s*[:?]?=\s*(.*?)\s*$`)
 	makeTargetLine = regexp.MustCompile(`^([A-Za-z0-9_.-]+):(\s|$)`)
-	goBuildOut     = regexp.MustCompile(`\bgo build\b[^\n]*?\s-o\s+(\S+)`)
+	goBuildOut     = regexp.MustCompile(`\bgo build\b[^\n]*?\s-o(?:=|\s+)(\S+)`)
 	imageRef       = regexp.MustCompile(`([A-Za-z0-9][A-Za-z0-9_./-]*):(dev|prod)\b`)
 )
 
@@ -1985,12 +2000,28 @@ func checkBuildAndImages(infra, claude, makefile, dockerfile string) error {
 		return fmt.Errorf("## Development Workflow runs no line %q", run)
 	}
 
-	text := renderedText(p.doc, p.src)
-	for _, m := range goBuildOut.FindAllStringSubmatch(text, -1) {
-		if out := strings.Trim(m[1], "`"); out != makeOut[1] && out != dockerOut {
-			return fmt.Errorf("docs/05 builds to %q; the Makefile builds %q and the Dockerfile %q", out, makeOut[1], dockerOut)
+	// A go build under "### Multi-Stage Build" describes the Dockerfile; every
+	// other one describes the Makefile.
+	stage, err := section(blocks(p), p.src, 3, "Multi-Stage Build")
+	if err != nil {
+		return err
+	}
+	inStage := map[ast.Node]bool{}
+	for _, n := range stage {
+		inStage[n] = true
+	}
+	for _, n := range blocks(p) {
+		want, source := makeOut[1], "Makefile"
+		if inStage[n] {
+			want, source = dockerOut, "Dockerfile"
+		}
+		for _, m := range goBuildOut.FindAllStringSubmatch(renderedText(n, p.src), -1) {
+			if out := strings.Trim(m[1], "`"); out != want {
+				return fmt.Errorf("docs/05 builds to %q where the %s builds %q", out, source, want)
+			}
 		}
 	}
+	text := renderedText(p.doc, p.src)
 	for _, m := range imageRef.FindAllStringSubmatch(text, -1) {
 		if m[1] != app {
 			return fmt.Errorf("docs/05 names image %q; the Makefile APP_NAME is %q", m[0], app)
@@ -2000,8 +2031,14 @@ func checkBuildAndImages(infra, claude, makefile, dockerfile string) error {
 	cp := parse(claude)
 	for _, f := range walkFences(cp.doc) {
 		for _, l := range fenceLines(f, cp.src) {
-			if fs := strings.Fields(l); len(fs) >= 2 && fs[0] == "make" && fs[1] == "build" && strings.Contains(l, makeOut[1]) {
-				return nil
+			fs := strings.Fields(l)
+			if len(fs) < 2 || fs[0] != "make" || fs[1] != "build" {
+				continue
+			}
+			for _, w := range fs[2:] {
+				if strings.TrimRight(w, ".,;:)`") == makeOut[1] {
+					return nil
+				}
 			}
 		}
 	}
@@ -2022,12 +2059,32 @@ func checkEntrypoint(infra, dockerfile string) error {
 	}
 	for _, f := range fencesOf(body) {
 		for _, l := range fenceLines(f, p.src) {
-			if i := strings.Index(l, entry); i >= 0 && (i == 0 || l[i-1] == ' ' || l[i-1] == '\t') {
+			if documentsInstruction(l, entry) {
 				return nil
 			}
 		}
 	}
 	return fmt.Errorf("### Multi-Stage Build fence does not contain %q", entry)
+}
+
+// documentsInstruction reports whether a fence line documents instr as its
+// instruction: the line, past an optional "- " list marker, is instr whole,
+// optionally followed by a parenthesised annotation. instr inside an
+// annotation, or followed by more of an instruction, does not count.
+func documentsInstruction(line, instr string) bool {
+	l := strings.TrimSpace(line)
+	if rest, ok := strings.CutPrefix(l, "- "); ok {
+		l = strings.TrimSpace(rest)
+	}
+	rest, ok := strings.CutPrefix(l, instr)
+	if !ok {
+		return false
+	}
+	if rest == "" {
+		return true
+	}
+	note := strings.TrimLeft(rest, " \t")
+	return note != rest && strings.HasPrefix(note, "(") && strings.HasSuffix(note, ")")
 }
 
 // ── Claim 2.6: no testcontainers the module does not require ─────────────
@@ -2046,7 +2103,11 @@ func requiredModules(gomod string) []string {
 
 // checkNoPhantomTestInfra fails when the rendered text names a
 // testcontainers module (any token holding "testcontainers") that go.mod
-// does not require.
+// does not require. A token names a module only by its whole path or a whole
+// trailing part of it (testcontainers-go, testcontainers-go/modules/postgres):
+// each add-on module is versioned separately, so requiring the core module
+// does not cover naming an add-on. The bare project name is covered by any
+// required testcontainers module.
 func checkNoPhantomTestInfra(doc, gomod string) error {
 	p := parse(doc)
 	mods := requiredModules(gomod)
@@ -2054,18 +2115,27 @@ func checkNoPhantomTestInfra(doc, gomod string) error {
 		if !strings.Contains(strings.ToLower(tok), "testcontainers") {
 			continue
 		}
-		tok = strings.Trim(tok, "`.,;:()\"'")
-		ok := false
-		for _, m := range mods {
-			if strings.Contains(tok, m) || strings.Contains(m, tok) {
-				ok = true
-			}
-		}
-		if !ok {
+		tok = strings.Trim(tok, "`.,;:()\"'<>")
+		if !namesRequiredModule(tok, mods) {
 			return fmt.Errorf("names %q, which go.mod does not require", tok)
 		}
 	}
 	return nil
+}
+
+// namesRequiredModule reports whether tok is a required module's path, a
+// whole trailing part of one, or the bare project name with a testcontainers
+// module required.
+func namesRequiredModule(tok string, mods []string) bool {
+	for _, m := range mods {
+		if tok == m || strings.HasSuffix(m, "/"+tok) {
+			return true
+		}
+		if strings.EqualFold(tok, "testcontainers") && strings.HasPrefix(m, "github.com/testcontainers/") {
+			return true
+		}
+	}
+	return false
 }
 
 // ── Tests for claims 2.1-2.6 ─────────────────────────────────────────────
@@ -2203,9 +2273,13 @@ func TestRepoPaths(t *testing.T) {
 		"README.md":                 {Data: []byte("x")},
 		"docs/05-infrastructure.md": {Data: []byte("x")},
 		"db/queries/photos.sql":     {Data: []byte("x")},
+		".air.toml":                 {Data: []byte("x")},
+		".dockerignore":             {Data: []byte("x")},
 	}
 	good := map[string]string{
 		"existing path":             "See `internal/http/router.go`.\n",
+		"root dotfile configs":      "`.air.toml` and `.dockerignore`.\n",
+		"env file and extension":    "`.env`, `.env*` and `.html` files.\n",
 		"line citation":             "See `internal/http/router.go:89`.\n",
 		"line range citation":       "See `internal/http/router.go:89-104`.\n",
 		"glob":                      "All `web/templates/**` and `db/queries/*.sql`.\n",
@@ -2239,6 +2313,8 @@ func TestRepoPaths(t *testing.T) {
 		"missing Dockerfile.dev": "`Dockerfile.dev`\n",
 		"missing root yaml":      "`docker-compose.test.yml`\n",
 		"dot slash path":         "`./internal/nope.go`\n",
+		"missing air config":     "`.air.old.toml`\n",
+		"missing ignore file":    "### `.gitignore`\n",
 	}
 	for _, name := range sortedKeys(bad) {
 		if err := checkRepoPaths(bad[name], "docs", fsys); err == nil {
@@ -2269,6 +2345,16 @@ func TestRepoPaths(t *testing.T) {
 	if err := checkRepoPaths(stale, "docs", root); err == nil {
 		t.Error("real docs/05 with the stale compose file: check passed, want failure")
 	}
+	// docs/05 citing root configs after a rename.
+	real05 := readRepo(t, "docs/05-infrastructure.md")
+	for _, r := range []struct{ old, repl string }{
+		{"`.air.toml` is configured", "`.air.old.toml` is configured"},
+		{"### `.dockerignore`", "### `.containerignore`"},
+	} {
+		if err := checkRepoPaths(revert(t, real05, r.old, r.repl), "docs", root); err == nil {
+			t.Errorf("real docs/05 with %q: check passed, want failure", r.repl)
+		}
+	}
 }
 
 func TestBuildAndImages(t *testing.T) {
@@ -2285,6 +2371,8 @@ func TestBuildAndImages(t *testing.T) {
 	// Each stale text the docs once held, put back.
 	reverts := map[string]struct{ old, repl string }{
 		"binary bin/app in the build fence":  {"-o /build/bin/app ./cmd/app`", "-o /app/bin/app ./cmd/app`"},
+		"build fence names the make binary":  {"-o /build/bin/app ./cmd/app`", "-o ./bin/light-party ./cmd/app`"},
+		"build fence -o= names bin/app":      {"-o /build/bin/app ./cmd/app`", "-o=/app/bin/app ./cmd/app`"},
 		"build recipe without ldflags":       {"`go build -ldflags=\"-s -w\" -o ./bin/light-party ./cmd/app`", "`go build -o ./bin/app ./cmd/app`"},
 		"dev image app:dev":                  {"`docker build -t light-party:dev .`", "`docker build -t app:dev .`"},
 		"prod image app:prod":                {"`docker build -t light-party:prod --build-arg APP_ENV=production .`", "`docker build -t app:prod --build-arg APP_ENV=production .`"},
@@ -2299,6 +2387,12 @@ func TestBuildAndImages(t *testing.T) {
 	}
 	if err := checkBuildAndImages(infra, revert(t, claude, "Compile to ./bin/light-party", "Compile to ./bin/app"), makefile, dockerfile); err == nil {
 		t.Error("CLAUDE.md naming ./bin/app: check passed, want failure")
+	}
+	if err := checkBuildAndImages(infra, revert(t, claude, "Compile to ./bin/light-party", "Compile to ./bin/light-party-old"), makefile, dockerfile); err == nil {
+		t.Error("CLAUDE.md naming ./bin/light-party-old: check passed, want failure")
+	}
+	if err := checkBuildAndImages(revert(t, infra, "-o /build/bin/app ./cmd/app`", "-o=/build/bin/app ./cmd/app`"), claude, makefile, dockerfile); err != nil {
+		t.Errorf("build fence with -o=/build/bin/app rejected: %v", err)
 	}
 	// Facts changing without the docs.
 	if err := checkBuildAndImages(infra, claude, strings.Replace(makefile, "APP_NAME         := light-party", "APP_NAME         := lp", 1), dockerfile); err == nil {
@@ -2358,6 +2452,20 @@ func TestEntrypoint(t *testing.T) {
 	if err := checkEntrypoint(good, "FROM x\n"); err == nil {
 		t.Error("Dockerfile without ENTRYPOINT: check passed, want failure")
 	}
+	// A shell-form ENTRYPOINT is matched whole, not as a prefix.
+	shell := strings.Replace(df, `ENTRYPOINT ["./app"]`, `ENTRYPOINT ./app`, 1)
+	if err := checkEntrypoint(doc("```\n    - ENTRYPOINT ./app   (WORKDIR /app)\n```\n"), shell); err != nil {
+		t.Errorf("shell-form entrypoint rejected: %v", err)
+	}
+	if err := checkEntrypoint(doc("```\n    - ENTRYPOINT ./app-old\n```\n"), shell); err == nil {
+		t.Error("doc ENTRYPOINT ./app-old for Dockerfile ENTRYPOINT ./app: check passed, want failure")
+	}
+	if err := checkEntrypoint(doc("```\n    - ENTRYPOINT [\"./old\"]   (was ENTRYPOINT [\"./app\"])\n```\n"), df); err == nil {
+		t.Error("entrypoint only in an annotation: check passed, want failure")
+	}
+	if err := checkEntrypoint(doc("```\n    - ENTRYPOINT [\"./app\"] --flag\n```\n"), df); err == nil {
+		t.Error("entrypoint followed by more arguments: check passed, want failure")
+	}
 	if err := checkEntrypoint(revert(t, infra, `ENTRYPOINT ["./app"]`, `ENTRYPOINT /app/bin/app`), dockerfile); err == nil {
 		t.Error("real docs/05 with the old entrypoint: check passed, want failure")
 	}
@@ -2380,13 +2488,25 @@ func TestNoPhantomTestInfra(t *testing.T) {
 	if err := checkNoPhantomTestInfra("Uses `testcontainers-go`.\n", with); err != nil {
 		t.Errorf("a required module may be named: %v", err)
 	}
+	// The core module does not cover a separately versioned add-on.
+	for _, d := range []string{"Uses `github.com/testcontainers/testcontainers-go/modules/postgres`.\n", "Uses testcontainers-go/modules/postgres.\n", "Uses `testcontainers`-go-old.\n"} {
+		if err := checkNoPhantomTestInfra(d, with); err == nil {
+			t.Errorf("%q with only the core module required: check passed, want failure", d)
+		}
+	}
+	const withPostgres = with + "require github.com/testcontainers/testcontainers-go/modules/postgres v0.30.0\n"
+	if err := checkNoPhantomTestInfra("Uses `github.com/testcontainers/testcontainers-go/modules/postgres`.\n", withPostgres); err != nil {
+		t.Errorf("a required add-on may be named: %v", err)
+	}
 	bad := map[string]string{
-		"prose":       "Tests use testcontainers-go.\n",
-		"code span":   "Tests use `github.com/testcontainers/testcontainers-go`.\n",
-		"heading":     "## Testcontainers\n",
-		"fence":       "```\nmake test-integration # uses testcontainers\n```\n",
-		"list item":   "- testcontainers-go/modules/postgres\n",
-		"capitalised": "Testcontainers starts Postgres.\n",
+		"prose":             "Tests use testcontainers-go.\n",
+		"code span":         "Tests use `github.com/testcontainers/testcontainers-go`.\n",
+		"heading":           "## Testcontainers\n",
+		"fence":             "```\nmake test-integration # uses testcontainers\n```\n",
+		"list item":         "- testcontainers-go/modules/postgres\n",
+		"capitalised":       "Testcontainers starts Postgres.\n",
+		"autolink":          "## <https://golang.testcontainers.org/>\n",
+		"split by emphasis": "Tests use test**containers**.\n",
 	}
 	for _, name := range sortedKeys(bad) {
 		if err := checkNoPhantomTestInfra(bad[name], without); err == nil {
