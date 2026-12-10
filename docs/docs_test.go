@@ -16,6 +16,7 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
+	"time"
 	"unicode"
 
 	"github.com/yuin/goldmark"
@@ -2735,6 +2736,571 @@ func TestNoPhantomTestInfra(t *testing.T) {
 		}
 		if err := checkNoPhantomTestInfra(real+"\n<!-- keep for reference --> <!-- testcontainers-go; docker-compose.test.yml -->\n", gomod); err != nil {
 			t.Errorf("%s with testcontainers only in adjacent comments rejected: %v", f, err)
+		}
+	}
+}
+
+// ── Claims 3.1, 3.2: the Router Layout matches router.go ─────────────────────
+
+// paragraphLines returns the lines of a paragraph as a reader sees them: the
+// text of each inline node (code spans included, backticks not), one entry
+// per source line. Raw inline HTML, comments included, shows nothing. The
+// docs parser enables no table extension, so a table row is one such line.
+func paragraphLines(n ast.Node, src []byte) []string {
+	var lines []string
+	var cur strings.Builder
+	_ = ast.Walk(n, func(c ast.Node, entering bool) (ast.WalkStatus, error) {
+		if !entering {
+			return ast.WalkContinue, nil
+		}
+		switch t := c.(type) {
+		case *ast.RawHTML:
+			return ast.WalkSkipChildren, nil
+		case *ast.Text:
+			cur.Write(t.Value(src))
+			if t.SoftLineBreak() || t.HardLineBreak() {
+				lines = append(lines, cur.String())
+				cur.Reset()
+			}
+		case *ast.String:
+			cur.Write(t.Value)
+		}
+		return ast.WalkContinue, nil
+	})
+	if cur.Len() > 0 {
+		lines = append(lines, cur.String())
+	}
+	return lines
+}
+
+// Auth classes of a route, as router.go applies them.
+const (
+	classPublic   = "Public"
+	classAuth     = "authMW"
+	classVerified = "verifiedMW"
+)
+
+// routeFact is one route registered in router.go.
+type routeFact struct {
+	pattern string // "METHOD /path", as registered
+	method  string
+	path    string
+	class   string // classPublic, classAuth or classVerified
+	figure  string // "30/hour" when a rate limiter wraps it, else ""
+	handler string // the handler's method name; "" for an inline or stdlib handler
+	owner   string // the handler type (ProfileHandler) or, for a plain function, its name
+}
+
+var httpMethods = map[string]bool{"GET": true, "POST": true, "PUT": true, "PATCH": true, "DELETE": true, "HEAD": true, "OPTIONS": true}
+
+// durationOf evaluates time.Hour, time.Minute, time.Second and N*unit.
+func durationOf(e goast.Expr, timeName string) (time.Duration, error) {
+	switch v := e.(type) {
+	case *goast.ParenExpr:
+		return durationOf(v.X, timeName)
+	case *goast.SelectorExpr:
+		sel, ok := pkgSelector(v, timeName)
+		if ok {
+			switch sel {
+			case "Hour":
+				return time.Hour, nil
+			case "Minute":
+				return time.Minute, nil
+			case "Second":
+				return time.Second, nil
+			}
+		}
+	case *goast.BinaryExpr:
+		if v.Op == token.MUL {
+			if lit, ok := v.X.(*goast.BasicLit); ok && lit.Kind == token.INT {
+				n, err := strconv.Atoi(lit.Value)
+				if err != nil {
+					return 0, err
+				}
+				d, err := durationOf(v.Y, timeName)
+				return time.Duration(n) * d, err
+			}
+		}
+	}
+	return 0, fmt.Errorf("cannot evaluate rate-limit window %T", e)
+}
+
+// figureOf writes a limit the way the docs do: 30/hour, 10/minute, 5/15min.
+func figureOf(n int, d time.Duration) string {
+	switch {
+	case d == time.Hour:
+		return fmt.Sprintf("%d/hour", n)
+	case d == time.Minute:
+		return fmt.Sprintf("%d/minute", n)
+	case d%time.Hour == 0:
+		return fmt.Sprintf("%d/%dh", n, d/time.Hour)
+	case d%time.Minute == 0:
+		return fmt.Sprintf("%d/%dmin", n, d/time.Minute)
+	}
+	return fmt.Sprintf("%d/%ds", n, d/time.Second)
+}
+
+// routerFacts parses internal/http/router.go and returns every route
+// registered on the *http.ServeMux built in the file, with the auth class and
+// rate limit its wrappers give it. Names resolve through the parser's object
+// resolution, so a shadowing local is a different variable; the net/http,
+// middleware and time packages resolve through their import names.
+func routerFacts(fsys fs.FS) ([]routeFact, error) {
+	mod, err := moduleOf(fsys)
+	if err != nil {
+		return nil, err
+	}
+	files, err := goFiles(fsys, "internal/http", 0)
+	if err != nil {
+		return nil, err
+	}
+	var rf *goFile
+	for i := range files {
+		if files[i].path == "internal/http/router.go" {
+			rf = &files[i]
+		}
+	}
+	if rf == nil {
+		return nil, errors.New("internal/http/router.go not found")
+	}
+	httpName, err := importName(*rf, "net/http")
+	if err != nil {
+		return nil, err
+	}
+	mwName, err := importName(*rf, mod+"/internal/http/middleware")
+	if err != nil {
+		return nil, err
+	}
+	timeName, err := importName(*rf, "time")
+	if err != nil {
+		return nil, err
+	}
+	handlersName, err := importName(*rf, mod+"/internal/http/handlers")
+	if err != nil {
+		return nil, err
+	}
+	// ownerOf names the type or function a handler expression belongs to.
+	var ownerOfSel func(s *goast.SelectorExpr) string
+
+	var (
+		muxes    = map[any]bool{}
+		authVars = map[any]bool{}
+		verified = map[any]bool{}
+		limiters = map[any]string{}
+		ctors    = map[any]string{} // handler variable -> its handler type
+		facts    []routeFact
+		walkErr  error
+		isMWCall = func(e goast.Expr, name string) bool {
+			c, ok := e.(*goast.CallExpr)
+			if !ok {
+				return false
+			}
+			sel, ok := pkgSelector(c.Fun, mwName)
+			return ok && sel == name
+		}
+		callsAuth func(e goast.Node) bool
+	)
+	callsAuth = func(n goast.Node) bool {
+		found := false
+		goast.Inspect(n, func(c goast.Node) bool {
+			if call, ok := c.(*goast.CallExpr); ok {
+				if id, ok := call.Fun.(*goast.Ident); ok && id.Obj != nil && authVars[id.Obj] {
+					found = true
+				}
+			}
+			return !found
+		})
+		return found
+	}
+	callsRequireVerified := func(n goast.Node) bool {
+		found := false
+		goast.Inspect(n, func(c goast.Node) bool {
+			if call, ok := c.(*goast.CallExpr); ok && isMWCall(call, "RequireEmailVerified") {
+				found = true
+			}
+			return !found
+		})
+		return found
+	}
+
+	ownerOfSel = func(s *goast.SelectorExpr) string {
+		if id, ok := s.X.(*goast.Ident); ok && id.Obj != nil {
+			return ctors[id.Obj]
+		}
+		if _, ok := pkgSelector(s, handlersName); ok {
+			return s.Sel.Name
+		}
+		return ""
+	}
+
+	// Declarations first: the router assigns each wrapper before it uses it.
+	goast.Inspect(rf.ast, func(n goast.Node) bool {
+		as, ok := n.(*goast.AssignStmt)
+		if !ok || as.Tok != token.DEFINE || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
+			return true
+		}
+		id, ok := as.Lhs[0].(*goast.Ident)
+		if !ok || id.Obj == nil {
+			return true
+		}
+		switch rhs := as.Rhs[0].(type) {
+		case *goast.CallExpr:
+			if sel, ok := pkgSelector(rhs.Fun, httpName); ok && sel == "NewServeMux" {
+				muxes[id.Obj] = true
+			}
+			if sel, ok := pkgSelector(rhs.Fun, handlersName); ok && strings.HasPrefix(sel, "New") {
+				ctors[id.Obj] = strings.TrimPrefix(sel, "New")
+			}
+			if isMWCall(rhs, "Authenticate") {
+				authVars[id.Obj] = true
+			}
+			if isMWCall(rhs, "NewRateLimiter") {
+				if len(rhs.Args) != 4 {
+					walkErr = fmt.Errorf("%s: NewRateLimiter takes %d arguments; want 4", id.Name, len(rhs.Args))
+					return true
+				}
+				lit, ok := rhs.Args[1].(*goast.BasicLit)
+				if !ok || lit.Kind != token.INT {
+					walkErr = fmt.Errorf("%s: the limit is not an integer literal", id.Name)
+					return true
+				}
+				n, _ := strconv.Atoi(lit.Value)
+				d, err := durationOf(rhs.Args[2], timeName)
+				if err != nil {
+					walkErr = fmt.Errorf("%s: %w", id.Name, err)
+					return true
+				}
+				limiters[id.Obj] = figureOf(n, d)
+			}
+		case *goast.FuncLit:
+			if callsAuth(rhs.Body) && callsRequireVerified(rhs.Body) {
+				verified[id.Obj] = true
+			}
+		}
+		return true
+	})
+	if walkErr != nil {
+		return nil, walkErr
+	}
+	if len(muxes) != 1 {
+		return nil, fmt.Errorf("router.go builds %d ServeMux values; want exactly one", len(muxes))
+	}
+
+	goast.Inspect(rf.ast, func(n goast.Node) bool {
+		call, ok := n.(*goast.CallExpr)
+		if !ok || walkErr != nil {
+			return true
+		}
+		sel, ok := call.Fun.(*goast.SelectorExpr)
+		if !ok || (sel.Sel.Name != "Handle" && sel.Sel.Name != "HandleFunc") {
+			return true
+		}
+		x, ok := sel.X.(*goast.Ident)
+		if !ok || x.Obj == nil || !muxes[x.Obj] {
+			return true
+		}
+		if len(call.Args) != 2 {
+			walkErr = fmt.Errorf("a mux.%s call has %d arguments; want 2", sel.Sel.Name, len(call.Args))
+			return true
+		}
+		lit, ok := call.Args[0].(*goast.BasicLit)
+		if !ok || lit.Kind != token.STRING {
+			walkErr = errors.New("a route pattern is not a string literal")
+			return true
+		}
+		pat, err := strconv.Unquote(lit.Value)
+		if err != nil {
+			walkErr = err
+			return true
+		}
+		f := strings.Fields(pat)
+		if len(f) != 2 || !httpMethods[f[0]] {
+			walkErr = fmt.Errorf("route %q is not \"METHOD /path\"", pat)
+			return true
+		}
+		rt := routeFact{pattern: pat, method: f[0], path: f[1], class: classPublic}
+		e := call.Args[1]
+		for {
+			c, ok := e.(*goast.CallExpr)
+			if !ok {
+				if s, ok := e.(*goast.SelectorExpr); ok {
+					rt.handler = s.Sel.Name
+					rt.owner = ownerOfSel(s)
+				}
+				break
+			}
+			if s, ok := c.Fun.(*goast.SelectorExpr); ok {
+				if id, ok := s.X.(*goast.Ident); ok && id.Obj != nil && s.Sel.Name == "Middleware" {
+					fig, isLimiter := limiters[id.Obj]
+					if isLimiter && len(c.Args) == 1 {
+						rt.figure = fig
+						e = c.Args[0]
+						continue
+					}
+				}
+				if h, ok := pkgSelector(s, httpName); ok && h == "HandlerFunc" && len(c.Args) == 1 {
+					e = c.Args[0]
+					continue
+				}
+				if _, ok := pkgSelector(s, httpName); !ok {
+					rt.handler = s.Sel.Name // handlers.HandleReadiness(pool)
+					rt.owner = ownerOfSel(s)
+				}
+				break
+			}
+			if id, ok := c.Fun.(*goast.Ident); ok && id.Obj != nil && len(c.Args) == 1 {
+				switch {
+				case verified[id.Obj]:
+					rt.class = classVerified
+				case authVars[id.Obj] && rt.class != classVerified:
+					rt.class = classAuth
+				default:
+					walkErr = fmt.Errorf("route %q is wrapped by %s, which the check cannot classify", pat, id.Name)
+					return true
+				}
+				e = c.Args[0]
+				continue
+			}
+			break
+		}
+		facts = append(facts, rt)
+		return true
+	})
+	if walkErr != nil {
+		return nil, walkErr
+	}
+	if len(facts) == 0 {
+		return nil, errors.New("router.go registers no route")
+	}
+	return facts, nil
+}
+
+var (
+	rateLimitedRe = regexp.MustCompile(`(?i)\brate limited\b`)
+	figureRe      = regexp.MustCompile(`(?:^|[^A-Za-z0-9/])(\d+/[A-Za-z0-9]+)`)
+)
+
+// docRoute is one route line of the Router Layout fence.
+type docRoute struct {
+	line    string
+	method  string
+	path    string
+	heading string
+}
+
+// groupClass returns the one auth class a group heading names: a whole word
+// equal to Public, authMW or verifiedMW anywhere in it. verifiedMW is
+// authMW plus RequireEmailVerified, so a heading that names verifiedMW may
+// name authMW too. A heading naming no class, or two, is an error.
+func groupClass(heading string) (string, error) {
+	words := map[string]bool{}
+	for _, w := range strings.FieldsFunc(heading, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' }) {
+		words[w] = true
+	}
+	if words[classVerified] {
+		delete(words, classAuth)
+	}
+	var found []string
+	for _, c := range []string{classPublic, classAuth, classVerified} {
+		if words[c] {
+			found = append(found, c)
+		}
+	}
+	if len(found) != 1 {
+		return "", fmt.Errorf("group heading %q names %d auth classes; want exactly one of %s, %s, %s", heading, len(found), classPublic, classAuth, classVerified)
+	}
+	return found[0], nil
+}
+
+// parseRouterFence reads the route lines of the Router Layout fence. A line
+// at column 0 that is not a route heads a group; a line whose first field is
+// an HTTP method is a route and must belong to a group.
+func parseRouterFence(lines []string) ([]docRoute, error) {
+	var out []docRoute
+	heading := ""
+	for _, raw := range lines {
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		f := strings.Fields(raw)
+		if httpMethods[f[0]] {
+			if len(f) < 2 {
+				return nil, fmt.Errorf("route line %q has no path", strings.TrimSpace(raw))
+			}
+			if heading == "" {
+				return nil, fmt.Errorf("route line %q is under no group heading", strings.TrimSpace(raw))
+			}
+			out = append(out, docRoute{line: raw, method: f[0], path: f[1], heading: heading})
+			continue
+		}
+		if raw[0] != ' ' && raw[0] != '\t' {
+			heading = strings.TrimSpace(raw)
+		}
+	}
+	return out, nil
+}
+
+// docPathOf maps the docs' "/static/..." to the registered "/static/".
+func docPathOf(p string) string {
+	if strings.HasSuffix(p, "/...") {
+		return strings.TrimSuffix(p, "...")
+	}
+	return p
+}
+
+// checkRoutes requires the Router Layout fence of docs/04 to list every route
+// of router.go once, as a line whose first two fields are its method and
+// path, under a group heading naming its auth class, and to mark each rate
+// limited route "rate limited" with its figure (and no other route).
+func checkRoutes(doc string, fsys fs.FS) error {
+	facts, err := routerFacts(fsys)
+	if err != nil {
+		return err
+	}
+	p := parse(doc)
+	body, err := section(blocks(p), p.src, 2, routerLayoutHeading)
+	if err != nil {
+		return err
+	}
+	fences := fencesOf(body)
+	if len(fences) != 1 {
+		return fmt.Errorf("Router Layout holds %d fenced blocks; want exactly one", len(fences))
+	}
+	docRoutes, err := parseRouterFence(fenceLines(fences[0], p.src))
+	if err != nil {
+		return err
+	}
+	seen := map[string]bool{}
+	for _, r := range facts {
+		var hit []docRoute
+		for _, d := range docRoutes {
+			if d.method == r.method && docPathOf(d.path) == r.path {
+				hit = append(hit, d)
+			}
+		}
+		if len(hit) != 1 {
+			return fmt.Errorf("route %q has %d Router Layout lines; want exactly one", r.pattern, len(hit))
+		}
+		seen[hit[0].method+" "+hit[0].path] = true
+		class, err := groupClass(hit[0].heading)
+		if err != nil {
+			return fmt.Errorf("route %q: %w", r.pattern, err)
+		}
+		if class != r.class {
+			return fmt.Errorf("route %q is under a %s group; router.go makes it %s", r.pattern, class, r.class)
+		}
+		limited := rateLimitedRe.MatchString(hit[0].line)
+		switch {
+		case r.figure == "" && limited:
+			return fmt.Errorf("route %q is marked rate limited; router.go has no limiter on it", r.pattern)
+		case r.figure != "":
+			var figs []string
+			for _, m := range figureRe.FindAllStringSubmatch(hit[0].line, -1) {
+				figs = append(figs, m[1])
+			}
+			if !limited || len(figs) != 1 || figs[0] != r.figure {
+				return fmt.Errorf("route %q must say \"rate limited %s\"; line: %q", r.pattern, r.figure, strings.TrimSpace(hit[0].line))
+			}
+		}
+	}
+	for _, d := range docRoutes {
+		if !seen[d.method+" "+d.path] {
+			return fmt.Errorf("Router Layout lists %s %s, which router.go does not register", d.method, d.path)
+		}
+	}
+	return nil
+}
+
+func TestRoutes(t *testing.T) {
+	t.Parallel()
+
+	root := os.DirFS("..")
+	real := readRepo(t, "docs/04-http-layer.md")
+	if err := checkRoutes(real, root); err != nil {
+		t.Fatalf("docs/04-http-layer.md: %v", err)
+	}
+	facts, err := routerFacts(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(facts) != 26 {
+		t.Errorf("router.go has %d routes; this test expects 26", len(facts))
+	}
+	byPattern := map[string]routeFact{}
+	for _, f := range facts {
+		byPattern[f.pattern] = f
+	}
+	for pat, want := range map[string]routeFact{
+		"POST /photos":        {class: classVerified, figure: "30/hour", handler: "Upload"},
+		"POST /auth/logout":   {class: classAuth, handler: "Logout"},
+		"GET /login":          {class: classPublic, handler: "LoginPage"},
+		"DELETE /photos/{id}": {class: classVerified, handler: "Delete"},
+		"POST /auth/login":    {class: classPublic, figure: "5/15min", handler: "Login"},
+	} {
+		got := byPattern[pat]
+		if got.class != want.class || got.figure != want.figure || got.handler != want.handler {
+			t.Errorf("%s: class/figure/handler = %q/%q/%q; want %q/%q/%q", pat, got.class, got.figure, got.handler, want.class, want.figure, want.handler)
+		}
+	}
+
+	// Mutations of the real doc: each must fail.
+	line := func(l string) string { return l }
+	for name, doc := range map[string]string{
+		"photo line without the rate mark":  revert(t, real, "(rate limited 30/hour per IP, runs before authMW", "(30/hour per IP, runs before authMW"),
+		"photo line with a wrong figure":    revert(t, real, "rate limited 30/hour per IP", "rate limited 3/hour per IP"),
+		"login line with a wrong figure":    revert(t, real, "(rate limited 5/15min)", "(rate limited 5/hour)"),
+		"rate mark on an unlimited route":   revert(t, real, "→ render login page", "→ render login page (rate limited)"),
+		"route line removed":                revert(t, real, "  DELETE /photos/{id}             → delete the owner's photo; re-render the gallery\n", ""),
+		"verify-email page line removed":    revert(t, real, "  GET  /verify-email              → render \"check your email\" / verification status page\n", ""),
+		"route moved to the public group":   revert(t, revert(t, real, "  GET  /profile                   → render profile page\n", ""), "  GET  /health ", "  GET  /profile                   → render profile page\n  GET  /health "),
+		"path only as a longer path":        revert(t, real, "  GET  /verify-email              → render", "  GET  /verify-emails             → render"),
+		"static line as a prefix":           revert(t, real, "  GET  /static/...  ", "  GET  /static/x/...  "),
+		"root route line removed":           revert(t, real, "  GET  /                          → redirect to /login or /dashboard\n", ""),
+		"method changed":                    revert(t, real, "  DELETE /photos/{id} ", "  GET    /photos/{id} "),
+		"duplicate route line":              revert(t, real, "  GET  /health ", "  GET  /ready                     → dup\n  GET  /health "),
+		"extra route not registered":        revert(t, real, "  GET  /health ", "  GET  /nope                      → x\n  GET  /health "),
+		"verified route in authMW group":    revert(t, real, "Verified routes (verifiedMW = authMW + RequireEmailVerified):", "Authenticated again (authMW):"),
+		"group names two classes":           revert(t, real, "Verified routes (verifiedMW = authMW + RequireEmailVerified):", "Verified routes (verifiedMW, Public):"),
+		"group names no class":              revert(t, real, "Verified routes (verifiedMW = authMW + RequireEmailVerified):", "Verified routes:"),
+		"authMW route under verified group": revert(t, real, "Authenticated routes (authMW: valid JWT, any email state):", "Authenticated routes (verifiedMW):"),
+		"route lines only in a comment":     "# H\n\n## " + "Router Layout (`internal/http/router.go`)" + "\n\n<!--\n" + line(real) + "-->\n",
+	} {
+		if err := checkRoutes(doc, root); err == nil {
+			t.Errorf("%s: check passed, want failure", name)
+		}
+	}
+
+	// A router change without a doc change fails.
+	src, err := os.ReadFile("../internal/http/router.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mod := func(old, repl string) fs.FS {
+		s := string(src)
+		if strings.Count(s, old) != 1 {
+			t.Fatalf("want one %q in router.go", old)
+		}
+		gomod, _ := os.ReadFile("../go.mod")
+		return fstest.MapFS{
+			"go.mod":                  {Data: gomod},
+			"internal/http/router.go": {Data: []byte(strings.Replace(s, old, repl, 1))},
+		}
+	}
+	// Control: an unchanged router.go read through the same fixture passes.
+	same := `mux.HandleFunc("GET /health", handlers.HandleLiveness)`
+	if err := checkRoutes(real, mod(same, same)); err != nil {
+		t.Fatalf("control: unchanged router.go rejected: %v", err)
+	}
+	for name, fsys := range map[string]fs.FS{
+		"new route":                    mod(`mux.HandleFunc("GET /health", handlers.HandleLiveness)`, `mux.HandleFunc("GET /health", handlers.HandleLiveness); mux.HandleFunc("GET /new", handlers.HandleLiveness)`),
+		"verified becomes auth":        mod(`verifiedMW(http.HandlerFunc(profileH.ProfilePage))`, `authMW(http.HandlerFunc(profileH.ProfilePage))`),
+		"limiter dropped":              mod(`uploadRL.Middleware(verifiedMW(http.HandlerFunc(photoH.Upload)))`, `verifiedMW(http.HandlerFunc(photoH.Upload))`),
+		"limit changed":                mod(`uploadRL := middleware.NewRateLimiter(ctx, 30, time.Hour, ipKey)`, `uploadRL := middleware.NewRateLimiter(ctx, 20, time.Hour, ipKey)`),
+		"public becomes rate limited":  mod(`mux.HandleFunc("GET /login", authH.LoginPage)`, `mux.Handle("GET /login", loginRL.Middleware(http.HandlerFunc(authH.LoginPage)))`),
+		"public becomes authenticated": mod(`mux.HandleFunc("GET /verify-email", authH.VerifyEmailPage)`, `mux.Handle("GET /verify-email", authMW(http.HandlerFunc(authH.VerifyEmailPage)))`),
+	} {
+		if err := checkRoutes(real, fsys); err == nil {
+			t.Errorf("%s: check passed, want failure", name)
 		}
 	}
 }

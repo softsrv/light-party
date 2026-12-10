@@ -51,16 +51,16 @@ There is no global CSRF middleware — CSRF is mitigated by `SameSite=Lax` cooki
 Public routes (no auth middleware):
   GET  /                          → redirect to /login or /dashboard
   GET  /login                     → render login page
-  POST /auth/login                → process login (rate limited)
+  POST /auth/login                → process login (rate limited 5/15min)
   GET  /register                  → render registration page
-  POST /auth/register             → process registration (rate limited)
+  POST /auth/register             → process registration (rate limited 3/hour)
   GET  /forgot-password           → render forgot-password form
-  POST /auth/forgot-password      → request reset email (rate limited)
+  POST /auth/forgot-password      → request reset email (rate limited 10/hour)
   GET  /reset-password            → render reset-password form (token in query param)
-  POST /auth/reset-password       → complete password reset (rate limited)
+  POST /auth/reset-password       → complete password reset (rate limited 5/hour)
   GET  /verify-email              → render "check your email" / verification status page
   GET  /auth/verify-email         → consume verification link token; auto-login; redirect
-  POST /auth/refresh              → issue new access token, reuse refresh token (rate limited)
+  POST /auth/refresh              → issue new access token, reuse refresh token (rate limited 10/minute)
 
   GET  /health                    → liveness check (always 200)
   GET  /ready                     → readiness check (200 if DB reachable, else 503)
@@ -80,7 +80,7 @@ Verified routes (verifiedMW = authMW + RequireEmailVerified):
   POST /profile/delete            → delete account and its photos; clear cookies; HX-Redirect /login
 
   GET  /dashboard                 → photo dashboard: upload form and the user's photo gallery
-  POST /photos                    → upload one photo (uploadRL 30/hour per IP runs before authMW; see Photo upload)
+  POST /photos                    → upload one photo (rate limited 30/hour per IP, runs before authMW; see Photo upload)
   GET  /photos/{id}               → stream the owner's photo bytes; 404 for anyone else's
   DELETE /photos/{id}             → delete the owner's photo; re-render the gallery
 ```
@@ -233,6 +233,9 @@ The app is server-rendered first. HTMX is used for partial swaps and form submis
 The listener lives in `web/static/js/app.js`, which `web/templates/base.html` loads. It is not inline in the template:
 
 ```js
+// When the server fires the token-expired event, attempt a silent refresh.
+// If the refresh succeeds, replay the original request.
+// If it fails, redirect to login.
 document.body.addEventListener('token-expired', async function () {
   try {
     var res = await fetch('/auth/refresh', { method: 'POST' });
@@ -279,7 +282,7 @@ htmx handles the response headers, in this order
 Non-HTMX request: 303 to /login; the HX-Trigger header is ignored (no htmx).
 ```
 
-So an expired access token sends the user to `/login`; the refresh and retry the listener attempts do not rescue the original request. The listener describes the intended flow; the code does not deliver it yet.
+So an expired access token sends the user to `/login`; the refresh and retry the listener attempts do not rescue the original request. This is a known defect, out of scope for this docs change: the listener describes the intended flow, and the code does not deliver it yet.
 
 ---
 
