@@ -1,8 +1,11 @@
 package repofiles_test
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -178,6 +181,47 @@ func TestTrackedFilesDropsDeletedFiles(t *testing.T) {
 	}
 }
 
+func TestPresentFiles(t *testing.T) {
+	reg := fstest.MapFS{"a.txt": {Data: []byte("x\n")}, "sub": {Mode: fs.ModeDir}, "pipe": {Mode: fs.ModeNamedPipe}}
+	stat := func(errs map[string]error) func(string) (fs.FileInfo, error) {
+		return func(f string) (fs.FileInfo, error) {
+			if err, ok := errs[f]; ok {
+				return nil, err
+			}
+			return fs.Stat(reg, f)
+		}
+	}
+	cases := []struct {
+		name  string
+		files []string
+		errs  map[string]error
+		want  []string // the kept paths, when err is empty
+		err   string   // a substring of the expected error
+	}{
+		{name: "regular file kept", files: []string{"a.txt"}, want: []string{"a.txt"}},
+		{name: "missing file and directory drop out", files: []string{"a.txt", "gone.txt", "sub"}, want: []string{"a.txt"}},
+		{name: "permission error fails naming path", files: []string{"a.txt", "big.go"}, errs: map[string]error{"big.go": fs.ErrPermission}, err: "big.go: cannot stat: permission denied"},
+		{name: "other stat error fails", files: []string{"a.txt", "x.go"}, errs: map[string]error{"x.go": errors.New("input/output error")}, err: "x.go: cannot stat: input/output error"},
+		{name: "wrapped not-exist drops out", files: []string{"a.txt", "w.go"}, errs: map[string]error{"w.go": &fs.PathError{Op: "stat", Path: "w.go", Err: fs.ErrNotExist}}, want: []string{"a.txt"}},
+		{name: "non-regular entry fails", files: []string{"a.txt", "pipe"}, err: "pipe: not a regular file"},
+		{name: "nothing left fails", files: []string{"gone.txt", "sub"}, err: "none of the 2 tracked paths"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := presentFiles(c.files, stat(c.errs))
+			if c.err != "" {
+				if err == nil || !strings.Contains(err.Error(), c.err) {
+					t.Fatalf("presentFiles = %q, %v; want an error containing %q", got, err, c.err)
+				}
+				return
+			}
+			if err != nil || !slices.Equal(got, c.want) {
+				t.Fatalf("presentFiles = %q, %v; want %q", got, err, c.want)
+			}
+		})
+	}
+}
+
 func TestCIRunsAllTestsFixtures(t *testing.T) {
 	wf := func(testSteps string) []byte {
 		return []byte("name: CI\njobs:\n  lint:\n    steps:\n      - run: golangci-lint run\n  test:\n    runs-on: x\n    steps:\n" +
@@ -200,6 +244,24 @@ func TestCIRunsAllTestsFixtures(t *testing.T) {
 		{"step gated by if", wf("      - if: github.event_name == 'push'\n        run: go test ./...\n"), false},
 		{"full step only in another job", []byte("jobs:\n  test:\n    steps:\n      - run: go test ./foo\n  docker:\n    steps:\n      - run: go test ./...\n"), false},
 		{"no test job", []byte("jobs:\n  lint:\n    steps:\n      - run: go test ./...\n"), false},
+		{"double-quoted -run", wf("      - run: go test -race -count=1 -tags integration \"-run=TestLivePins\" ./...\n"), false},
+		{"single-quoted -run", wf("      - run: go test '-run' TestLivePins ./...\n"), false},
+		{"quote inside a flag", wf("      - run: go test -r\"un\"=X ./...\n"), false},
+		{"-test.run=X", wf("      - run: go test -test.run=X ./...\n"), false},
+		{"-test.short", wf("      - run: go test -test.short ./...\n"), false},
+		{"-test.skip X", wf("      - run: go test -test.skip X ./...\n"), false},
+		{"-skip X", wf("      - run: go test -skip X ./...\n"), false},
+		{"quoted ./... still passes", wf("      - run: go test -race -count=1 -tags integration './...'\n"), true},
+		{"double-quoted ./... still passes", wf("      - run: go test -race \"./...\"\n"), true},
+		{"quoted narrowed path", wf("      - run: go test \"./internal/...\"\n"), false},
+		{"variable expansion", wf("      - run: go test $GOFLAGS ./...\n"), false},
+		{"expansion in double quotes", wf("      - run: go test \"${FLAGS}\" ./...\n"), false},
+		{"backslash", wf("      - run: go test -\\run=X ./...\n"), false},
+		{"unclosed quote", wf("      - run: go test \"-race ./...\n"), false},
+		{"chained command", wf("      - run: go test ./... && go test -run X ./foo\n"), false},
+		{"go test in a multi-line block", wf("      - run: |\n          go test ./...\n"), false},
+		{"go test in a folded block", wf("      - name: t\n        run: >-\n          go test\n          -run X ./...\n"), false},
+		{"multi-line block without go test passes", wf("      - run: |\n          go install x@v1\n          git diff\n      - run: go test ./...\n"), true},
 	}
 	for _, c := range cases {
 		if err := ciRunsAllTests(c.yml); (err == nil) != c.valid {
