@@ -128,20 +128,24 @@ func TestDomainModelTemplates(t *testing.T) {
 		})
 	})
 	t.Run("dashboard", func(t *testing.T) {
-		output := renderPage(t, renderer, "dashboard.html", map[string]any{"User": user, "MaxMB": int64(17), "Photos": []app.Photo{}})
+		output := renderPage(t, renderer, "dashboard.html", map[string]any{
+			"User": user, "MaxMB": int64(17), "Photos": []app.Photo{},
+			// Non-default values: a literal left in the template would fail below.
+			"PhotoAccept": "image/x-one,image/x-two", "PhotoTypes": "One or Two",
+		})
 		main := shellElement(t, output, "main")
 		assertContains(t, shellElement(t, main, "h1"), `>Welcome back</h1>`)
 		assertContains(t, main, `>member@example.com</p>`)
 		photos := shellElement(t, main, "section")
 		assertContains(t, shellElement(t, photos, "h2"), `>Your house photos</h2>`)
-		assertContains(t, photos, "JPEG, PNG, or WebP up to 17 MB.", "No photos yet. Upload one to get started.")
+		assertContains(t, photos, "One or Two up to 17 MB.", "No photos yet. Upload one to get started.")
 		form := shellElement(t, photos, "form")
 		assertBrowseAttrs(t, form, "form", map[string]string{
 			"action": "/photos", "method": "post", "enctype": "multipart/form-data", "data-reset-on-success": "",
 			"hx-post": "/photos", "hx-encoding": "multipart/form-data", "hx-target": "#photo-gallery", "hx-swap": "outerHTML",
 		})
 		assertBrowseAttrs(t, form, "input", map[string]string{
-			"id": "house-photo", "name": "photo", "type": "file", "accept": "image/jpeg,image/png,image/webp", "required": "",
+			"id": "house-photo", "name": "photo", "type": "file", "accept": "image/x-one,image/x-two", "required": "",
 		})
 		assertBrowseClasses(t, form, "input", "file-input", "file-input-bordered")
 		label := shellElement(t, form, "label")
@@ -549,6 +553,7 @@ func TestSharedShell(t *testing.T) {
 	t.Run("signed in", func(t *testing.T) {
 		output := renderPage(t, renderer, "dashboard.html", map[string]any{
 			"User": app.User{Email: "member@example.com"}, "MaxMB": int64(10),
+			"PhotoAccept": app.PhotoAccept(), "PhotoTypes": app.PhotoTypesLabel(),
 		})
 		nav := assertSharedShell(t, output, "Dashboard", "max-w-5xl", "member@example.com")
 		for _, link := range []struct{ path, label string }{{"/dashboard", "Dashboard"}, {"/catalog", "Catalog"}} {
@@ -631,7 +636,7 @@ func TestSharedThemeMarkup(t *testing.T) {
 		data       map[string]any
 	}{
 		{"signed out", "auth/login.html", map[string]any{}},
-		{"signed in", "dashboard.html", map[string]any{"User": app.User{Email: "member@example.com"}, "MaxMB": int64(10)}},
+		{"signed in", "dashboard.html", map[string]any{"User": app.User{Email: "member@example.com"}, "MaxMB": int64(10), "PhotoAccept": app.PhotoAccept(), "PhotoTypes": app.PhotoTypesLabel()}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			response := httptest.NewRecorder()
