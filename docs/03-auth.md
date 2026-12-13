@@ -51,7 +51,7 @@ The access token is also accepted from `Authorization: Bearer <token>` to suppor
 ## Password Requirements
 
 **Validation rules:**
-- Minimum 8 characters (configurable via `PASSWORD_MIN_LENGTH`)
+- Minimum length set by `PASSWORD_MIN_LENGTH` (default in `cmd/app/main.go`); the register, reset-password and profile forms read it from `AuthService.PasswordMinLen()`
 - Maximum 72 bytes — bcrypt silently truncates input beyond 72 bytes, so `users.ValidatePassword` rejects longer passwords rather than hashing a truncated value
 - No complexity requirements — length beats complexity for user-chosen passwords
 

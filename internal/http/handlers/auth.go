@@ -29,6 +29,7 @@ type authServicer interface {
 	CompletePasswordReset(ctx context.Context, rawToken, newPassword string) error
 	VerifyEmail(ctx context.Context, rawToken string, meta app.DeviceMeta) (app.TokenResult, error)
 	ResendVerification(ctx context.Context, userID uuid.UUID) error
+	PasswordMinLen() int
 }
 
 // AuthHandler groups all authentication HTTP handlers.
@@ -56,7 +57,9 @@ func (h *AuthHandler) LoginPage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *AuthHandler) RegisterPage(w http.ResponseWriter, r *http.Request) {
-	h.renderer.Page(w, http.StatusOK, "auth/register.html", nil)
+	h.renderer.Page(w, http.StatusOK, "auth/register.html", map[string]any{
+		"PasswordMinLen": h.auth.PasswordMinLen(),
+	})
 }
 
 func (h *AuthHandler) ForgotPasswordPage(w http.ResponseWriter, r *http.Request) {
@@ -66,7 +69,8 @@ func (h *AuthHandler) ForgotPasswordPage(w http.ResponseWriter, r *http.Request)
 func (h *AuthHandler) ResetPasswordPage(w http.ResponseWriter, r *http.Request) {
 	token := r.URL.Query().Get("token")
 	h.renderer.Page(w, http.StatusOK, "auth/reset-password.html", map[string]any{
-		"Token": token,
+		"Token":          token,
+		"PasswordMinLen": h.auth.PasswordMinLen(),
 	})
 }
 
