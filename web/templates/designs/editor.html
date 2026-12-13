@@ -50,7 +50,7 @@
             </div>
             <div class="fieldset">
               <label class="label" for="reference-unit">Unit</label>
-              <select id="reference-unit" data-reference-unit class="select w-auto"><option value="ft">ft</option><option value="m"{{with .Design.Reference}}{{if eq .Unit "m"}} selected{{end}}{{end}}>m</option></select>
+              <select id="reference-unit" data-reference-unit class="select w-auto">{{$selected := .SelectedUnit}}{{range .Units}}<option value="{{.}}"{{if eq . $selected}} selected{{end}}>{{.}}</option>{{end}}</select>
             </div>
           </div>
           <p data-reference-status role="status" class="text-sm"></p>

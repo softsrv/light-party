@@ -3,6 +3,7 @@ package design_test
 import (
 	"errors"
 	"math"
+	"slices"
 	"testing"
 
 	"github.com/softsrv/light-party/internal/catalog"
@@ -60,6 +61,21 @@ func TestReferenceStates(t *testing.T) {
 			}
 		})
 	}
+	t.Run("every listed unit", func(t *testing.T) {
+		if len(design.Units()) == 0 {
+			t.Fatal("design.Units() is empty")
+		}
+		for _, unit := range design.Units() {
+			ok := ref
+			ok.Unit = unit
+			if err := design.ValidateReference(&ok); err != nil {
+				t.Errorf("listed unit %q rejected: %v", unit, err)
+			}
+		}
+		if slices.Contains(design.Units(), "cm") {
+			t.Error(`"cm" must stay outside design.Units()`)
+		}
+	})
 	t.Run("coincident run", func(t *testing.T) {
 		got, err := design.MeasureRun(&ref, run, light)
 		if err != nil || got == nil || *got != (design.Measurement{Unit: design.Feet}) {

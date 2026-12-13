@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 
 	"github.com/softsrv/light-party/internal/catalog"
 )
@@ -48,6 +49,10 @@ type Measurement struct {
 	Strands int64   `json:"strands"`
 }
 
+// Units lists every reference unit, in the order the editor offers them. It
+// is the one owner of the set: validation and the editor's select both read it.
+func Units() []string { return []string{Feet, Metres} }
+
 // ValidateReference accepts nil as unset and otherwise checks the scalar
 // bounds and that the drawn line spans at least one natural photo pixel.
 func ValidateReference(ref *Reference) error {
@@ -60,7 +65,7 @@ func referencePixels(ref *Reference) (float64, error) {
 		return 0, nil
 	}
 	switch {
-	case ref.Unit != Feet && ref.Unit != Metres:
+	case !slices.Contains(Units(), ref.Unit):
 		return 0, fmt.Errorf("%w: choose feet or metres", ErrInvalidReference)
 	case !(ref.Length >= MinReferenceLength && ref.Length <= MaxReferenceLength):
 		return 0, fmt.Errorf("%w: enter a length between %f and %d", ErrInvalidReference, MinReferenceLength, MaxReferenceLength)
