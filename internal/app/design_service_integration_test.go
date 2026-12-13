@@ -7,7 +7,6 @@ import (
 	"errors"
 	"math"
 	"reflect"
-	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -110,6 +109,7 @@ func TestIntegration_DesignReferenceSchema(t *testing.T) {
 	const (
 		minLength = float64(design.MinReferenceLength)
 		maxLength = float64(design.MaxReferenceLength)
+		minPixels = int32(design.MinPhotoDimension)
 		maxPixels = int32(design.MaxPhotoDimension)
 	)
 	valid := [fieldCount]any{0.0, 0.25, 1.0, 0.25, 7.62, design.Metres, int32(1200), int32(800)}
@@ -131,7 +131,7 @@ func TestIntegration_DesignReferenceSchema(t *testing.T) {
 
 	t.Run("complete metres", func(t *testing.T) { apply(t, valid, false) })
 	t.Run("complete at lower bounds", func(t *testing.T) {
-		apply(t, [fieldCount]any{1.0, 0.0, 0.0, 1.0, minLength, design.Feet, int32(1), int32(1)}, false)
+		apply(t, [fieldCount]any{1.0, 0.0, 0.0, 1.0, minLength, design.Feet, minPixels, minPixels}, false)
 	})
 	t.Run("complete at upper bounds", func(t *testing.T) {
 		apply(t, [fieldCount]any{0.0, 1.0, 1.0, 0.0, maxLength, design.Metres, maxPixels, maxPixels}, false)
@@ -150,9 +150,9 @@ func TestIntegration_DesignReferenceSchema(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read designs_reference_check definition: %v", err)
 		}
-		got, ok := constraintUnits(def)
-		if !ok {
-			t.Fatalf("no ref_unit list found in constraint definition: %s", def)
+		got, err := constraintUnits(def)
+		if err != nil {
+			t.Fatalf("designs_reference_check unit predicate: %v\n%s", err, def)
 		}
 		want := design.Units()
 		slices.Sort(got)
@@ -195,7 +195,7 @@ func TestIntegration_DesignReferenceSchema(t *testing.T) {
 	})
 	for i := 6; i < fieldCount; i++ {
 		t.Run("pixel_dimension_range/"+fields[i], func(t *testing.T) {
-			for _, v := range []int32{0, -1, maxPixels + 1} {
+			for _, v := range []int32{minPixels - 1, maxPixels + 1} {
 				bad := valid
 				bad[i] = v
 				apply(t, bad, true)
@@ -203,27 +203,6 @@ func TestIntegration_DesignReferenceSchema(t *testing.T) {
 		})
 	}
 	t.Run("all unset", func(t *testing.T) { apply(t, [fieldCount]any{}, false) })
-}
-
-// refUnitList matches Postgres' rendering of ref_unit IN ('ft', 'm'), which
-// is ref_unit = ANY (ARRAY['ft'::text, 'm'::text]).
-var (
-	refUnitList = regexp.MustCompile(`ref_unit\s*=\s*ANY\s*\(\s*\(?ARRAY\[([^\]]*)\]`)
-	quotedUnit  = regexp.MustCompile(`'([^']*)'`)
-)
-
-// constraintUnits returns the units the constraint definition allows, and false
-// when the definition holds no ref_unit list in the form Postgres renders.
-func constraintUnits(def string) ([]string, bool) {
-	list := refUnitList.FindStringSubmatch(def)
-	if list == nil {
-		return nil, false
-	}
-	var units []string
-	for _, m := range quotedUnit.FindAllStringSubmatch(list[1], -1) {
-		units = append(units, m[1])
-	}
-	return units, len(units) > 0
 }
 
 func TestIntegration_DesignAccountDeletion(t *testing.T) {

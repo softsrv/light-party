@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 
 	"github.com/softsrv/light-party/internal/catalog"
 )
@@ -16,6 +17,7 @@ const (
 
 	MinReferenceLength = 0.000001
 	MaxReferenceLength = 1_000_000_000
+	MinPhotoDimension  = 1
 	MaxPhotoDimension  = 1_000_000
 	metresPerFoot      = 0.3048
 )
@@ -66,11 +68,11 @@ func referencePixels(ref *Reference) (float64, error) {
 	}
 	switch {
 	case !slices.Contains(Units(), ref.Unit):
-		return 0, fmt.Errorf("%w: choose feet or metres", ErrInvalidReference)
+		return 0, fmt.Errorf("%w: choose a unit: %s", ErrInvalidReference, strings.Join(Units(), ", "))
 	case !(ref.Length >= MinReferenceLength && ref.Length <= MaxReferenceLength):
 		return 0, fmt.Errorf("%w: enter a length between %f and %d", ErrInvalidReference, MinReferenceLength, MaxReferenceLength)
-	case ref.PhotoW < 1 || ref.PhotoW > MaxPhotoDimension || ref.PhotoH < 1 || ref.PhotoH > MaxPhotoDimension:
-		return 0, fmt.Errorf("%w: photo width and height must each be between 1 and %d pixels", ErrInvalidReference, MaxPhotoDimension)
+	case !photoDimension(ref.PhotoW) || !photoDimension(ref.PhotoH):
+		return 0, fmt.Errorf("%w: photo width and height must each be between %d and %d pixels", ErrInvalidReference, MinPhotoDimension, MaxPhotoDimension)
 	case !ref.valid():
 		return 0, fmt.Errorf("%w: endpoints must be on the photo", ErrInvalidReference)
 	}
@@ -86,6 +88,8 @@ func (s Segment) valid() bool {
 }
 
 func onPhoto(v float64) bool { return v >= 0 && v <= 1 }
+
+func photoDimension(v int) bool { return v >= MinPhotoDimension && v <= MaxPhotoDimension }
 
 func (s Segment) pixels(w, h int) float64 {
 	return math.Hypot((s.X2-s.X1)*float64(w), (s.Y2-s.Y1)*float64(h))
