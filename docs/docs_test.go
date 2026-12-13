@@ -4162,8 +4162,8 @@ func TestServiceMethods(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(methods["PhotoService"]) != 5 || len(methods["UserService"]) != 4 || len(methods["AuthService"]) != 11 {
-		t.Errorf("service methods = %v; this test expects 11 Auth, 4 User, 5 Photo", methods)
+	if len(methods["PhotoService"]) != 7 || len(methods["UserService"]) != 4 || len(methods["AuthService"]) != 11 {
+		t.Errorf("service methods = %v; this test expects 11 Auth, 4 User, 7 Photo", methods)
 	}
 	for name, doc := range map[string]string{
 		"DeleteAccount dropped":                     revert(t, real, "  └── DeleteAccount(ctx, userID) → error ", "  └── Remove(ctx, userID) → error "),

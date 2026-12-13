@@ -243,6 +243,8 @@ PhotoService
   Open(ctx, userID, photoID) → (Photo, reader, error)
   Delete(ctx, userID, photoID) → error
   MaxBytes() → int64
+  PhotoAccept() → string
+  PhotoTypesLabel() → string
 ```
 
 ### `DesignService`
