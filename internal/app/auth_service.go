@@ -101,6 +101,12 @@ func NewAuthService(q *db.Queries, pool pgxBeginner, mailer email.Mailer, cfg Au
 	}
 }
 
+// PasswordMinLen reports the minimum password length this service enforces.
+// Pages read it from here so the form hint and the server check name the same number.
+func (s *AuthService) PasswordMinLen() int {
+	return s.cfg.PasswordMinLen
+}
+
 // Shutdown blocks until all in-flight background email goroutines have finished.
 // Call this during application shutdown, after the HTTP server has stopped
 // accepting new requests, to avoid cutting off in-progress email deliveries.
