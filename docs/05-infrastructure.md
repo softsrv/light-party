@@ -207,6 +207,15 @@ Integration test files use the `//go:build integration` build tag so `make test`
 - Test helpers return `testing.TB` errors (not `t.Fatal`) so they compose cleanly
 - No `init()` in test files
 
+### File Size Limit
+
+A hand-written file stays under 500 lines, so a person can read it whole. The test in `repofiles/size_test.go` enforces this in CI's `test` job, which already runs every package: it fails when a tracked file has more than 500 lines.
+
+- **What it counts:** every file `git ls-files` lists, so the test needs a git checkout. In a dev container with a host-owned mount, git's ownership check can refuse the checkout and fail the test; mark the directory as safe for git, then run it again.
+- **Generated files are exempt.** A Go file whose header reads `Code generated ... DO NOT EDIT.` before the package clause is skipped. This covers the sqlc output in `internal/db/`.
+- **Vendored files are exempt, by path.** Only `web/static/js/htmx.min.js` is on the list. A vendored path that no longer exists in the tree fails the test.
+- **Exceptions only shrink.** Seven files that were already over the limit are named in the test as exceptions. Adding to that list is not how a new file passes: split the file. When an excepted file drops to 500 lines or fewer, or leaves the tree, the test fails until its entry is removed.
+
 ### Coverage Target
 
 | Package | Target |
