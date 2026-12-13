@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"math"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -143,22 +142,33 @@ func TestIntegration_DesignReferenceSchema(t *testing.T) {
 			apply(t, ok, false)
 		})
 	}
-	t.Run("unit_set_equals_constraint", func(t *testing.T) {
-		var def string
-		err := pool.QueryRow(ctx, `SELECT pg_get_constraintdef(oid) FROM pg_constraint
-			WHERE conname = 'designs_reference_check' AND conrelid = 'designs'::regclass`).Scan(&def)
+	t.Run("constraint_equals_go_definition", func(t *testing.T) {
+		// Postgres renders the Go-built predicate on a scratch table with the
+		// same column types; the migrated constraint's whole definition must
+		// equal it, so any extra unit, branch or changed bound fails.
+		tx, err := pool.Begin(ctx)
 		if err != nil {
-			t.Fatalf("read designs_reference_check definition: %v", err)
+			t.Fatalf("begin: %v", err)
 		}
-		got, err := constraintUnits(def)
+		defer func() { _ = tx.Rollback(ctx) }()
+		_, err = tx.Exec(ctx, `CREATE TEMP TABLE designs_reference_expected (
+			ref_x1 DOUBLE PRECISION, ref_y1 DOUBLE PRECISION, ref_x2 DOUBLE PRECISION, ref_y2 DOUBLE PRECISION,
+			ref_length DOUBLE PRECISION, ref_unit TEXT, photo_w INTEGER, photo_h INTEGER,
+			CONSTRAINT designs_reference_check CHECK (`+goReferenceCheck()+`)) ON COMMIT DROP`)
 		if err != nil {
-			t.Fatalf("designs_reference_check unit predicate: %v\n%s", err, def)
+			t.Fatalf("render Go-built check %s: %v", goReferenceCheck(), err)
 		}
-		want := design.Units()
-		slices.Sort(got)
-		slices.Sort(want)
-		if !reflect.DeepEqual(got, want) {
-			t.Fatalf("constraint ref_unit list %v != design.Units() %v", got, want)
+		const defOf = `SELECT pg_get_constraintdef(oid) FROM pg_constraint
+			WHERE conname = 'designs_reference_check' AND conrelid = $1::text::regclass`
+		var migrated, expected string
+		if err := tx.QueryRow(ctx, defOf, "designs").Scan(&migrated); err != nil {
+			t.Fatalf("read migrated designs_reference_check: %v", err)
+		}
+		if err := tx.QueryRow(ctx, defOf, "designs_reference_expected").Scan(&expected); err != nil {
+			t.Fatalf("read Go-built designs_reference_check: %v", err)
+		}
+		if migrated != expected {
+			t.Fatalf("migrated designs_reference_check differs from scale.go's bounds and units:\nmigrated %s\n  Go     %s", migrated, expected)
 		}
 	})
 	for i, field := range fields {
