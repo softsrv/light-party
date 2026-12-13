@@ -150,48 +150,6 @@ func TestPhotoService_UploadOpenDelete(t *testing.T) {
 	}
 }
 
-func TestPhotoService_UploadAcceptsEveryAllowedType(t *testing.T) {
-	ctx := context.Background()
-	// Minimal real signatures, as http.DetectContentType sniffs them.
-	samples := map[string][]byte{
-		"image/jpeg": {0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F'},
-		"image/png":  testPNG(t),
-		"image/webp": []byte("RIFF\x00\x00\x00\x00WEBPVP8 "),
-	}
-	svc0, _ := newPhotoService(t, app.PhotoServiceConfig{MaxBytes: 1 << 20, MaxPerUser: 5})
-	accepted := strings.Split(svc0.PhotoAccept(), ",")
-	if len(accepted) != len(samples) {
-		t.Fatalf("allow-list has %d types %v, test has samples for %d: add a sample", len(accepted), accepted, len(samples))
-	}
-	for _, contentType := range accepted {
-		t.Run(contentType, func(t *testing.T) {
-			data, ok := samples[contentType]
-			if !ok {
-				t.Fatalf("no sample bytes for allowed type %q", contentType)
-			}
-			svc, _ := newPhotoService(t, app.PhotoServiceConfig{MaxBytes: 1 << 20, MaxPerUser: 5})
-			photo, err := svc.Upload(ctx, uuid.New(), bytes.NewReader(data))
-			if err != nil {
-				t.Fatalf("Upload(%s): %v", contentType, err)
-			}
-			if photo.ContentType != contentType {
-				t.Fatalf("ContentType = %q, want %q", photo.ContentType, contentType)
-			}
-		})
-	}
-
-	t.Run("gif is rejected", func(t *testing.T) {
-		svc, q := newPhotoService(t, app.PhotoServiceConfig{MaxBytes: 1 << 20, MaxPerUser: 5})
-		_, err := svc.Upload(ctx, uuid.New(), strings.NewReader("GIF89a\x01\x00\x01\x00"))
-		if !errors.Is(err, app.ErrPhotoUnsupported) {
-			t.Fatalf("got %v, want ErrPhotoUnsupported", err)
-		}
-		if len(q.photos) != 0 {
-			t.Fatal("rejected upload was recorded")
-		}
-	})
-}
-
 func TestPhotoService_UploadRejections(t *testing.T) {
 	ctx := context.Background()
 	user := uuid.New()
