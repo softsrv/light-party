@@ -23,6 +23,13 @@ type stubPhotoService struct {
 	owner    uuid.UUID
 }
 
+// The stub's allow-list differs from the app's, so a handler or template that
+// copied today's JPEG/PNG/WebP literals instead of asking the service fails.
+const (
+	stubPhotoAccept = "image/x-one,image/x-two"
+	stubPhotoTypes  = "One or Two"
+)
+
 func (s *stubPhotoService) Upload(_ context.Context, _ uuid.UUID, r io.Reader) (app.Photo, error) {
 	b, err := io.ReadAll(r)
 	if err != nil {
@@ -62,6 +69,10 @@ func (s *stubPhotoService) Delete(_ context.Context, userID, photoID uuid.UUID) 
 }
 
 func (s *stubPhotoService) MaxBytes() int64 { return 10 << 20 }
+
+func (s *stubPhotoService) PhotoAccept() string { return stubPhotoAccept }
+
+func (s *stubPhotoService) PhotoTypesLabel() string { return stubPhotoTypes }
 
 func multipartBody(t *testing.T, field, filename string, data []byte) (*bytes.Buffer, string) {
 	t.Helper()
@@ -117,7 +128,7 @@ func TestPhotoUpload_ErrorsRenderInline(t *testing.T) {
 		wantMsg  string
 	}{
 		{"missing file", "notphoto", nil, http.StatusBadRequest, "Choose a photo"},
-		{"unsupported", "photo", app.ErrPhotoUnsupported, http.StatusUnsupportedMediaType, "JPEG, PNG, or WebP"},
+		{"unsupported", "photo", app.ErrPhotoUnsupported, http.StatusUnsupportedMediaType, "Photos must be " + stubPhotoTypes + " images."},
 		{"too large", "photo", app.ErrPhotoTooLarge, http.StatusRequestEntityTooLarge, "limit is 10 MB"},
 		{"limit reached", "photo", app.ErrPhotoLimitReached, http.StatusConflict, "photo limit"},
 	}
@@ -155,8 +166,8 @@ func TestPhotoDashboard_UploadInputFromAllowList(t *testing.T) {
 	}
 	body := rr.Body.String()
 	form := shellElement(t, shellElement(t, body, "main"), "form")
-	assertBrowseAttrs(t, form, "input", map[string]string{"id": "house-photo", "accept": app.PhotoAccept()})
-	assertContains(t, shellElement(t, body, "main"), app.PhotoTypesLabel()+" up to 10 MB.")
+	assertBrowseAttrs(t, form, "input", map[string]string{"id": "house-photo", "accept": stubPhotoAccept})
+	assertContains(t, shellElement(t, body, "main"), stubPhotoTypes+" up to 10 MB.")
 }
 
 func TestPhotoUpload_UnsupportedShowsAllowedTypes(t *testing.T) {
@@ -173,8 +184,8 @@ func TestPhotoUpload_UnsupportedShowsAllowedTypes(t *testing.T) {
 	if rr.Code != http.StatusUnsupportedMediaType {
 		t.Errorf("status = %d, want 415", rr.Code)
 	}
-	if !strings.Contains(rr.Body.String(), app.PhotoTypesLabel()) {
-		t.Errorf("body = %q, want it to contain %q", rr.Body.String(), app.PhotoTypesLabel())
+	if !strings.Contains(rr.Body.String(), stubPhotoTypes) {
+		t.Errorf("body = %q, want it to contain %q", rr.Body.String(), stubPhotoTypes)
 	}
 }
 

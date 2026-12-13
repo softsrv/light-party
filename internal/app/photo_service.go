@@ -35,19 +35,28 @@ var allowedPhotoTypes = []photoType{
 	{contentType: "image/webp", ext: ".webp", label: "WebP"},
 }
 
-// photoExtension returns the storage extension for a sniffed content type.
-func photoExtension(contentType string) (string, bool) {
+// detectPhotoType decides whether head, the first bytes of an upload, is an
+// allowed photo: it sniffs the content type from the bytes and looks it up in
+// the allow-list, returning the matching entry.
+func detectPhotoType(head []byte) (photoType, bool) {
+	contentType := http.DetectContentType(head)
 	for _, t := range allowedPhotoTypes {
 		if t.contentType == contentType {
-			return t.ext, true
+			return t, true
 		}
 	}
-	return "", false
+	return photoType{}, false
 }
 
 // PhotoAccept returns the allowed content types, comma-separated in allow-list
 // order, for an <input type="file"> accept attribute.
-func PhotoAccept() string {
+func (s *PhotoService) PhotoAccept() string { return photoAccept() }
+
+// PhotoTypesLabel returns the allowed types' human labels in allow-list order,
+// as prose: "JPEG, PNG, or WebP".
+func (s *PhotoService) PhotoTypesLabel() string { return photoTypesLabel() }
+
+func photoAccept() string {
 	types := make([]string, len(allowedPhotoTypes))
 	for i, t := range allowedPhotoTypes {
 		types[i] = t.contentType
@@ -55,9 +64,7 @@ func PhotoAccept() string {
 	return strings.Join(types, ",")
 }
 
-// PhotoTypesLabel returns the allowed types' human labels in allow-list order,
-// as prose: "JPEG, PNG, or WebP".
-func PhotoTypesLabel() string {
+func photoTypesLabel() string {
 	labels := make([]string, len(allowedPhotoTypes))
 	for i, t := range allowedPhotoTypes {
 		labels[i] = t.label
@@ -119,8 +126,7 @@ func (s *PhotoService) Upload(ctx context.Context, userID uuid.UUID, r io.Reader
 	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, bufio.ErrBufferFull) {
 		return Photo{}, fmt.Errorf("read photo: %w", err)
 	}
-	contentType := http.DetectContentType(head)
-	ext, ok := photoExtension(contentType)
+	pt, ok := detectPhotoType(head)
 	if !ok {
 		return Photo{}, ErrPhotoUnsupported
 	}
@@ -129,7 +135,7 @@ func (s *PhotoService) Upload(ctx context.Context, userID uuid.UUID, r io.Reader
 	if err != nil {
 		return Photo{}, fmt.Errorf("generate photo id: %w", err)
 	}
-	key := fmt.Sprintf("users/%s/%s%s", userID, id, ext)
+	key := fmt.Sprintf("users/%s/%s%s", userID, id, pt.ext)
 
 	// Read at most MaxBytes+1 so we can tell "exactly at the limit" from "over".
 	counter := &countingReader{r: io.LimitReader(br, s.cfg.MaxBytes+1)}
@@ -149,7 +155,7 @@ func (s *PhotoService) Upload(ctx context.Context, userID uuid.UUID, r io.Reader
 		ID:          id,
 		UserID:      userID,
 		StorageKey:  key,
-		ContentType: contentType,
+		ContentType: pt.contentType,
 		SizeBytes:   counter.n,
 	})
 	if err != nil {

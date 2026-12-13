@@ -568,7 +568,7 @@ func TestSharedShell(t *testing.T) {
 	t.Run("signed in", func(t *testing.T) {
 		output := renderPage(t, renderer, "dashboard.html", map[string]any{
 			"User": app.User{Email: "member@example.com"}, "MaxMB": int64(10),
-			"PhotoAccept": app.PhotoAccept(), "PhotoTypes": app.PhotoTypesLabel(),
+			"PhotoAccept": stubPhotoAccept, "PhotoTypes": stubPhotoTypes,
 		})
 		nav := assertSharedShell(t, output, "Dashboard", "max-w-5xl", "member@example.com")
 		for _, link := range []struct{ path, label string }{{"/dashboard", "Dashboard"}, {"/catalog", "Catalog"}} {
@@ -651,7 +651,7 @@ func TestSharedThemeMarkup(t *testing.T) {
 		data       map[string]any
 	}{
 		{"signed out", "auth/login.html", map[string]any{}},
-		{"signed in", "dashboard.html", map[string]any{"User": app.User{Email: "member@example.com"}, "MaxMB": int64(10), "PhotoAccept": app.PhotoAccept(), "PhotoTypes": app.PhotoTypesLabel()}},
+		{"signed in", "dashboard.html", map[string]any{"User": app.User{Email: "member@example.com"}, "MaxMB": int64(10), "PhotoAccept": stubPhotoAccept, "PhotoTypes": stubPhotoTypes}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			response := httptest.NewRecorder()

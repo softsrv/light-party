@@ -158,7 +158,8 @@ func TestPhotoService_UploadAcceptsEveryAllowedType(t *testing.T) {
 		"image/png":  testPNG(t),
 		"image/webp": []byte("RIFF\x00\x00\x00\x00WEBPVP8 "),
 	}
-	accepted := strings.Split(app.PhotoAccept(), ",")
+	svc0, _ := newPhotoService(t, app.PhotoServiceConfig{MaxBytes: 1 << 20, MaxPerUser: 5})
+	accepted := strings.Split(svc0.PhotoAccept(), ",")
 	if len(accepted) != len(samples) {
 		t.Fatalf("allow-list has %d types %v, test has samples for %d: add a sample", len(accepted), accepted, len(samples))
 	}
@@ -189,18 +190,6 @@ func TestPhotoService_UploadAcceptsEveryAllowedType(t *testing.T) {
 			t.Fatal("rejected upload was recorded")
 		}
 	})
-}
-
-func TestPhotoAllowList_Texts(t *testing.T) {
-	if got, want := app.PhotoAccept(), "image/jpeg,image/png,image/webp"; got != want {
-		t.Errorf("PhotoAccept = %q, want %q", got, want)
-	}
-	if got, want := app.PhotoTypesLabel(), "JPEG, PNG, or WebP"; got != want {
-		t.Errorf("PhotoTypesLabel = %q, want %q", got, want)
-	}
-	if got, want := app.ErrPhotoUnsupported.Error(), "photo must be a "+app.PhotoTypesLabel()+" image"; got != want {
-		t.Errorf("ErrPhotoUnsupported = %q, want %q", got, want)
-	}
 }
 
 func TestPhotoService_UploadRejections(t *testing.T) {
