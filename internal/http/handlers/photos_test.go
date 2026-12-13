@@ -170,22 +170,53 @@ func TestPhotoDashboard_UploadInputFromAllowList(t *testing.T) {
 	assertContains(t, shellElement(t, body, "main"), stubPhotoTypes+" up to 10 MB.")
 }
 
+// realLabelPhotoService answers the allow-list questions from the real
+// *app.PhotoService and everything else from the stub, so the 415 text is
+// checked against the label production actually serves.
+type realLabelPhotoService struct {
+	*stubPhotoService
+	real *app.PhotoService
+}
+
+func (s realLabelPhotoService) PhotoAccept() string { return s.real.PhotoAccept() }
+
+func (s realLabelPhotoService) PhotoTypesLabel() string { return s.real.PhotoTypesLabel() }
+
 func TestPhotoUpload_UnsupportedShowsAllowedTypes(t *testing.T) {
 	t.Parallel()
-	stub := &stubPhotoService{uploadFn: func([]byte) error { return app.ErrPhotoUnsupported }}
-	h := handlers.NewPhotoHandler(stub, newTestRenderer(t))
-	protected, req := authedRequest(t, h.Upload, uuid.New(), http.MethodPost, "/photos")
-	body, ct := multipartBody(t, "photo", "x.gif", []byte("x"))
-	req.Body = io.NopCloser(body)
-	req.Header.Set("Content-Type", ct)
-	rr := httptest.NewRecorder()
-	protected.ServeHTTP(rr, req)
-
-	if rr.Code != http.StatusUnsupportedMediaType {
-		t.Errorf("status = %d, want 415", rr.Code)
+	unsupported := func([]byte) error { return app.ErrPhotoUnsupported }
+	realSvc := app.NewPhotoService(nil, nil, app.PhotoServiceConfig{MaxBytes: 10 << 20})
+	cases := []struct {
+		name    string
+		handler func(t *testing.T) *handlers.PhotoHandler
+		label   string
+	}{
+		{"varied stub list", func(t *testing.T) *handlers.PhotoHandler {
+			return handlers.NewPhotoHandler(&stubPhotoService{uploadFn: unsupported}, newTestRenderer(t))
+		}, stubPhotoTypes},
+		{"real app label", func(t *testing.T) *handlers.PhotoHandler {
+			return handlers.NewPhotoHandler(realLabelPhotoService{&stubPhotoService{uploadFn: unsupported}, realSvc}, newTestRenderer(t))
+		}, realSvc.PhotoTypesLabel()},
 	}
-	if !strings.Contains(rr.Body.String(), stubPhotoTypes) {
-		t.Errorf("body = %q, want it to contain %q", rr.Body.String(), stubPhotoTypes)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := tc.handler(t)
+			protected, req := authedRequest(t, h.Upload, uuid.New(), http.MethodPost, "/photos")
+			body, ct := multipartBody(t, "photo", "x.gif", []byte("x"))
+			req.Body = io.NopCloser(body)
+			req.Header.Set("Content-Type", ct)
+			rr := httptest.NewRecorder()
+			protected.ServeHTTP(rr, req)
+
+			if rr.Code != http.StatusUnsupportedMediaType {
+				t.Errorf("status = %d, want 415", rr.Code)
+			}
+			want := "Photos must be " + tc.label + " images."
+			if tc.label == "" || !strings.Contains(rr.Body.String(), want) {
+				t.Errorf("body = %q, want it to contain %q", rr.Body.String(), want)
+			}
+		})
 	}
 }
 
