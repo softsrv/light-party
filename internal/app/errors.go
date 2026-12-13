@@ -19,7 +19,7 @@ var (
 	ErrForbidden               = errors.New("access denied")
 	ErrPhotoNotFound           = errors.New("photo not found")
 	ErrPhotoTooLarge           = errors.New("photo is too large")
-	ErrPhotoUnsupported        = errors.New("photo must be a JPEG, PNG, or WebP image")
+	ErrPhotoUnsupported        = errors.New("photo must be a " + PhotoTypesLabel() + " image")
 	ErrPhotoLimitReached       = errors.New("photo limit reached")
 	ErrDesignNotFound          = errors.New("design not found")
 	ErrDesignInvalid           = errors.New("invalid design")

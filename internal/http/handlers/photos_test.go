@@ -144,6 +144,40 @@ func TestPhotoUpload_ErrorsRenderInline(t *testing.T) {
 	}
 }
 
+func TestPhotoDashboard_UploadInputFromAllowList(t *testing.T) {
+	t.Parallel()
+	h := handlers.NewPhotoHandler(&stubPhotoService{}, productionRenderer(t))
+	protected, req := authedRequest(t, h.Dashboard, uuid.New(), http.MethodGet, "/dashboard")
+	rr := httptest.NewRecorder()
+	protected.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rr.Code)
+	}
+	body := rr.Body.String()
+	form := shellElement(t, shellElement(t, body, "main"), "form")
+	assertBrowseAttrs(t, form, "input", map[string]string{"id": "house-photo", "accept": app.PhotoAccept()})
+	assertContains(t, shellElement(t, body, "main"), app.PhotoTypesLabel()+" up to 10 MB.")
+}
+
+func TestPhotoUpload_UnsupportedShowsAllowedTypes(t *testing.T) {
+	t.Parallel()
+	stub := &stubPhotoService{uploadFn: func([]byte) error { return app.ErrPhotoUnsupported }}
+	h := handlers.NewPhotoHandler(stub, newTestRenderer(t))
+	protected, req := authedRequest(t, h.Upload, uuid.New(), http.MethodPost, "/photos")
+	body, ct := multipartBody(t, "photo", "x.gif", []byte("x"))
+	req.Body = io.NopCloser(body)
+	req.Header.Set("Content-Type", ct)
+	rr := httptest.NewRecorder()
+	protected.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusUnsupportedMediaType {
+		t.Errorf("status = %d, want 415", rr.Code)
+	}
+	if !strings.Contains(rr.Body.String(), app.PhotoTypesLabel()) {
+		t.Errorf("body = %q, want it to contain %q", rr.Body.String(), app.PhotoTypesLabel())
+	}
+}
+
 func TestPhotoServe_OwnerOnly(t *testing.T) {
 	t.Parallel()
 	owner := uuid.New()

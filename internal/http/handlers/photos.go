@@ -56,6 +56,10 @@ func (h *PhotoHandler) Dashboard(w http.ResponseWriter, r *http.Request) {
 		"User":   user,
 		"Photos": photos,
 		"MaxMB":  h.photos.MaxBytes() >> 20,
+		// The upload input's accept attribute and help text come from the
+		// photo service's allow-list.
+		"PhotoAccept": app.PhotoAccept(),
+		"PhotoTypes":  app.PhotoTypesLabel(),
 	})
 }
 
@@ -120,7 +124,7 @@ func uploadErrorMessage(err error, maxBytes int64) (string, int) {
 	case errors.Is(err, app.ErrPhotoTooLarge), errors.As(err, &maxErr):
 		return "That photo is too large. The limit is " + strconv.FormatInt(maxBytes>>20, 10) + " MB.", http.StatusRequestEntityTooLarge
 	case errors.Is(err, app.ErrPhotoUnsupported):
-		return "Photos must be JPEG, PNG, or WebP images.", http.StatusUnsupportedMediaType
+		return "Photos must be " + app.PhotoTypesLabel() + " images.", http.StatusUnsupportedMediaType
 	case errors.Is(err, app.ErrPhotoLimitReached):
 		return "You've reached the photo limit. Delete a photo to upload another.", http.StatusConflict
 	default:
