@@ -262,6 +262,23 @@ func TestCIRunsAllTestsFixtures(t *testing.T) {
 		{"go test in a multi-line block", wf("      - run: |\n          go test ./...\n"), false},
 		{"go test in a folded block", wf("      - name: t\n        run: >-\n          go test\n          -run X ./...\n"), false},
 		{"multi-line block without go test passes", wf("      - run: |\n          go install x@v1\n          git diff\n      - run: go test ./...\n"), true},
+		{"allowlisted flags in both forms", wf("      - run: go test -v -race -count 1 -tags=integration -timeout 10m ./...\n"), true},
+		{"-coverpkg './...' with no other ./...", wf("      - run: go test -coverpkg './...'\n"), false},
+		{"-coverpkg ./... with a narrowed path", wf("      - run: go test -coverpkg ./... ./internal/app\n"), false},
+		{"-coverpkg=./... beside ./...", wf("      - run: go test -coverpkg=./... ./...\n"), false},
+		{"allowlisted flag taking ./... as its value", wf("      - run: go test -tags './...' ./...\n"), false},
+		{"allowlisted flag missing its value", wf("      - run: go test -race -count\n"), false},
+		{"value on a flag that takes none", wf("      - run: go test -race=true ./...\n"), false},
+		{"unknown flag -failfast", wf("      - run: go test -failfast ./...\n"), false},
+		{"flag after the package", wf("      - run: go test ./... -v\n"), false},
+		{"command before go test", wf("      - run: env go test ./...\n"), false},
+		{"missing ./...", wf("      - run: go test -race\n"), false},
+		{"working-directory on the step", wf("      - name: t\n        working-directory: cmd/app\n        run: go test -race ./...\n"), false},
+		{"working-directory in job defaults", []byte("jobs:\n  test:\n    defaults:\n      run:\n        working-directory: cmd/app\n    steps:\n      - run: go test ./...\n"), false},
+		{"working-directory in workflow defaults", []byte("defaults:\n  run:\n    working-directory: cmd/app\njobs:\n  test:\n    steps:\n      - run: go test ./...\n"), false},
+		{"GOFLAGS in the job env", []byte("jobs:\n  test:\n    env:\n      GOFLAGS: -run=TestX\n    steps:\n      - run: go test ./...\n"), false},
+		{"GOFLAGS in the workflow env", []byte("env:\n  GOFLAGS: -short\njobs:\n  test:\n    steps:\n      - run: go test ./...\n"), false},
+		{"working-directory in another job is not the test job's", []byte("jobs:\n  test:\n    steps:\n      - run: go test ./...\n  docker:\n    steps:\n      - working-directory: x\n        run: make\n"), true},
 	}
 	for _, c := range cases {
 		if err := ciRunsAllTests(c.yml); (err == nil) != c.valid {

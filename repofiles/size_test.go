@@ -181,16 +181,24 @@ func presentFiles(files []string, stat func(string) (fs.FileInfo, error)) ([]str
 }
 
 // ciRunsAllTests checks that the test job of the workflow runs `go test` over
-// every package: a `./...` pattern, no other package path, none of -run,
-// -short or -skip in any spelling the shell reduces to them, and no `if:`
-// gating the job's steps. A go test step it cannot interpret fails.
+// every package: each go test step in the job matches goTestRunsAll's closed
+// grammar, no working-directory or GOFLAGS key (movingKeys) appears before
+// jobs: or anywhere in the test job, and no `if:` gates the job's steps. A go
+// test step it cannot interpret fails.
 func ciRunsAllTests(workflow []byte) error {
+	top, _, _ := strings.Cut("\n"+string(workflow), "\njobs:\n")
+	if k, ok := movingKey(strings.Split(top, "\n")); ok {
+		return fmt.Errorf("the workflow sets %q outside the step; it changes what go test runs", k)
+	}
 	block, ok := jobBlock(string(workflow), "test")
 	if !ok {
 		return fmt.Errorf("no `test` job under jobs:")
 	}
-	var found bool
 	blockLines := strings.Split(block, "\n")
+	if k, ok := movingKey(blockLines); ok {
+		return fmt.Errorf("the test job sets %q; it changes what go test runs", k)
+	}
+	var found bool
 	for n, line := range blockLines {
 		t := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "- "))
 		if strings.HasPrefix(t, "if:") {
@@ -210,13 +218,10 @@ func ciRunsAllTests(workflow []byte) error {
 		if !goTestRE.MatchString(cmd) {
 			continue
 		}
-		all, err := goTestRunsAll(cmd)
-		if err != nil {
+		if err := goTestRunsAll(cmd); err != nil {
 			return fmt.Errorf("go test step %q: %w", t, err)
 		}
-		if all {
-			found = true
-		}
+		found = true
 	}
 	if !found {
 		return fmt.Errorf("the test job has no `go test ... ./...` step")
@@ -227,44 +232,82 @@ func ciRunsAllTests(workflow []byte) error {
 // goTestRE finds a go test invocation however it is spaced.
 var goTestRE = regexp.MustCompile(`\bgo\s+test\b`)
 
-// narrowing are the go test flags that keep tests from running, by the name Go
-// gives them once leading dashes and the test binary's "test." prefix are
-// stripped.
-var narrowing = []string{"run", "short", "skip"}
+// goTestFlags is the closed set of flags the test step may pass, each with
+// whether it takes a value. None of them changes which packages or tests run;
+// any other flag is refused rather than interpreted.
+var goTestFlags = map[string]bool{
+	"race":    false,
+	"v":       false,
+	"count":   true,
+	"tags":    true,
+	"timeout": true,
+}
 
-// goTestRunsAll judges the arguments the shell hands to go test in one run:
-// line, not their spelling: it reports whether they hold the ./... pattern,
-// and fails on a narrowing flag, another package path, or any form it cannot
-// interpret.
-func goTestRunsAll(cmd string) (bool, error) {
+// goTestRunsAll checks one run: line against a closed grammar, by argument
+// role rather than spelling: after shell-word splitting it must be exactly
+// `go test`, then only flags of goTestFlags (`-name`, or `-name=V` / `-name V`
+// for one taking a value), then one positional argument, `./...`, as the last
+// word. Anything else is an error naming what was not understood.
+func goTestRunsAll(cmd string) error {
 	words, err := shellWords(cmd)
 	if err != nil {
-		return false, err
+		return err
 	}
-	i := 0
-	for i < len(words)-1 && (words[i] != "go" || words[i+1] != "test") {
-		i++
+	if len(words) < 2 || words[0] != "go" || words[1] != "test" {
+		return fmt.Errorf("cannot interpret: the command must start with `go test`, got words %q", words)
 	}
-	if i >= len(words)-1 {
-		return false, fmt.Errorf("cannot interpret: no `go test` command in its words %q", words)
-	}
-	var all, args bool
-	for _, w := range words[i+2:] {
-		name, _, _ := strings.Cut(strings.TrimLeft(w, "-"), "=")
-		name = strings.TrimPrefix(name, "test.")
+	rest := words[2:]
+	for len(rest) > 0 && strings.HasPrefix(rest[0], "-") {
+		w := rest[0]
+		rest = rest[1:]
+		name, value, hasValue := strings.Cut(strings.TrimPrefix(w, "-"), "=")
+		takesValue, known := goTestFlags[name]
 		switch {
-		case strings.HasPrefix(w, "-") && slices.Contains(narrowing, name):
-			return false, fmt.Errorf("narrowed by %s; the guard must always run", w)
-		case w == "-args" || w == "--args":
-			args = true // what follows goes to the test binary, not package patterns
-		case args:
-		case w == "./...":
-			all = true
-		case strings.HasPrefix(w, "./") || strings.HasPrefix(w, "../") || strings.HasPrefix(w, "github.com/"):
-			return false, fmt.Errorf("names the package %s; it must run ./... only", w)
+		case !known || strings.HasPrefix(w, "--"):
+			return fmt.Errorf("cannot interpret the flag %s; only -race, -v, -count, -tags and -timeout are understood", w)
+		case !takesValue && hasValue:
+			return fmt.Errorf("cannot interpret %s; -%s takes no value", w, name)
+		case takesValue && !hasValue:
+			if len(rest) == 0 {
+				return fmt.Errorf("the flag %s has no value", w)
+			}
+			value, rest = rest[0], rest[1:]
+		}
+		if takesValue && (value == "" || value == "./..." || strings.HasPrefix(value, "-")) {
+			return fmt.Errorf("cannot interpret %q as the value of -%s", value, name)
 		}
 	}
-	return all, nil
+	if len(rest) != 1 || rest[0] != "./..." {
+		return fmt.Errorf("the package arguments %q must be exactly ./... as the last word", rest)
+	}
+	return nil
+}
+
+// keyLine returns the first line among lines setting the YAML key, as a list
+// item or a mapping entry at any depth.
+func keyLine(lines []string, key string) (string, bool) {
+	for _, line := range lines {
+		t := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "- "))
+		if strings.HasPrefix(t, key+":") {
+			return t, true
+		}
+	}
+	return "", false
+}
+
+// movingKeys are the workflow keys that change what the go test step runs
+// without appearing in its run: line: a working-directory changes what ./...
+// means, and GOFLAGS can add -run, -short or -skip to every go command.
+var movingKeys = []string{"working-directory", "GOFLAGS"}
+
+// movingKey returns the first line among lines setting a movingKeys key.
+func movingKey(lines []string) (string, bool) {
+	for _, k := range movingKeys {
+		if t, ok := keyLine(lines, k); ok {
+			return t, true
+		}
+	}
+	return "", false
 }
 
 // shellWords splits a one-line shell command into the words the shell passes
