@@ -1129,6 +1129,7 @@ var boundaryAllowed = map[string]bool{
 	"Services (`internal/app/`) orchestrate: validate business rules and call repository functions.": true,
 	"Blob storage (`internal/storage/`) holds the photo bytes, outside Postgres.":                    true,
 	"Cross-cutting concerns live in middleware and are composed on the router.":                      true,
+	"A validation rule (a bound, an enum or an allow-list) is defined once, in Go; templates, JS, tests and other layers read it from there or are checked against it by a test, never repeating it by hand.": true,
 }
 
 // boundaryDiagram is the content of the one code block the section may hold.
@@ -4161,8 +4162,8 @@ func TestServiceMethods(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(methods["PhotoService"]) != 5 || len(methods["UserService"]) != 4 || len(methods["AuthService"]) != 10 {
-		t.Errorf("service methods = %v; this test expects 10 Auth, 4 User, 5 Photo", methods)
+	if len(methods["PhotoService"]) != 7 || len(methods["UserService"]) != 4 || len(methods["AuthService"]) != 11 {
+		t.Errorf("service methods = %v; this test expects 11 Auth, 4 User, 7 Photo", methods)
 	}
 	for name, doc := range map[string]string{
 		"DeleteAccount dropped":                     revert(t, real, "  └── DeleteAccount(ctx, userID) → error ", "  └── Remove(ctx, userID) → error "),

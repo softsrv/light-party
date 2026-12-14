@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/mail"
 	"strings"
+	"unicode/utf16"
 )
 
 var (
@@ -31,9 +32,19 @@ func ValidateEmail(email string) error {
 	return nil
 }
 
-// ValidatePassword checks the password meets minimum requirements.
+// passwordLength is the length the minimum is measured in: UTF-16 code
+// units, the unit a browser's native minlength attribute counts. The forms'
+// minlength and this check share PASSWORD_MIN_LENGTH, so they must also share
+// the unit, or the browser blocks passwords the server accepts (or the reverse).
+func passwordLength(password string) int {
+	return len(utf16.Encode([]rune(password)))
+}
+
+// ValidatePassword checks the password meets minimum requirements. The minimum
+// counts characters as the browser's minlength does (UTF-16 code units); the
+// maximum counts bytes, bcrypt's input limit.
 func ValidatePassword(password string, minLength int) error {
-	if len(password) < minLength {
+	if passwordLength(password) < minLength {
 		return fmt.Errorf("%w: minimum %d characters", ErrPasswordTooShort, minLength)
 	}
 	// bcrypt truncates silently at 72 bytes; reject anything longer so the user

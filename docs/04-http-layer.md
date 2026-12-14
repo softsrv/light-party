@@ -220,6 +220,7 @@ AuthService
   ├── VerifyEmail(ctx, rawToken, deviceMeta) → (TokenResult, error)     // link token; auto-login
   ├── ChangePassword(ctx, userID, currentPassword, newPassword) → error
   ├── ResendVerification(ctx, userID) → error
+  ├── PasswordMinLen() → int                                             // configured minimum; register, reset and profile forms read it
   └── Shutdown()                                                         // wait for in-flight email goroutines
 ```
 
@@ -242,6 +243,8 @@ PhotoService
   Open(ctx, userID, photoID) → (Photo, reader, error)
   Delete(ctx, userID, photoID) → error
   MaxBytes() → int64
+  PhotoAccept() → string
+  PhotoTypesLabel() → string
 ```
 
 ### `DesignService`

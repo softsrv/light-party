@@ -36,7 +36,7 @@ func TestDomainModelTemplates(t *testing.T) {
 	user := app.User{ID: uuid.New(), Email: "member@example.com", EmailVerified: true, CreatedAt: created}
 
 	t.Run("profile", func(t *testing.T) {
-		output := renderPage(t, renderer, "profile.html", map[string]any{"User": user})
+		output := renderPage(t, renderer, "profile.html", map[string]any{"User": user, "PasswordMinLen": authMinLen})
 		assertContains(t, output, "member@example.com", "Member since January 2, 2024", "Sign Out", "</html>")
 		main := shellElement(t, output, "main")
 		t.Run("sections and labels", func(t *testing.T) {
@@ -76,6 +76,16 @@ func TestDomainModelTemplates(t *testing.T) {
 				assertBrowseAttrs(t, field, "input", map[string]string{
 					"id": id, "name": id, "type": "password", "required": "", "autocomplete": want[i].autocomplete,
 				})
+				// Only new_password carries the configured minimum; the
+				// current and confirm inputs carry none.
+				attrs := authAttrs(authTag(t, field, "input"))
+				if minlen, ok := attrs["minlength"]; id == "new_password" {
+					if !ok || minlen != fmt.Sprint(authMinLen) {
+						t.Errorf("new_password minlength = %q (present: %v), want %d", minlen, ok, authMinLen)
+					}
+				} else if ok {
+					t.Errorf("%s must not carry minlength, got %q", id, minlen)
+				}
 				button := shellElement(t, field, "button")
 				assertBrowseAttrs(t, button, "button", map[string]string{"type": "button", "data-toggle-pwd": id})
 				icons := authTags(button, "svg")
@@ -128,20 +138,24 @@ func TestDomainModelTemplates(t *testing.T) {
 		})
 	})
 	t.Run("dashboard", func(t *testing.T) {
-		output := renderPage(t, renderer, "dashboard.html", map[string]any{"User": user, "MaxMB": int64(17), "Photos": []app.Photo{}})
+		output := renderPage(t, renderer, "dashboard.html", map[string]any{
+			"User": user, "MaxMB": int64(17), "Photos": []app.Photo{},
+			// Non-default values: a literal left in the template would fail below.
+			"PhotoAccept": "image/x-one,image/x-two", "PhotoTypes": "One or Two",
+		})
 		main := shellElement(t, output, "main")
 		assertContains(t, shellElement(t, main, "h1"), `>Welcome back</h1>`)
 		assertContains(t, main, `>member@example.com</p>`)
 		photos := shellElement(t, main, "section")
 		assertContains(t, shellElement(t, photos, "h2"), `>Your house photos</h2>`)
-		assertContains(t, photos, "JPEG, PNG, or WebP up to 17 MB.", "No photos yet. Upload one to get started.")
+		assertContains(t, photos, "One or Two up to 17 MB.", "No photos yet. Upload one to get started.")
 		form := shellElement(t, photos, "form")
 		assertBrowseAttrs(t, form, "form", map[string]string{
 			"action": "/photos", "method": "post", "enctype": "multipart/form-data", "data-reset-on-success": "",
 			"hx-post": "/photos", "hx-encoding": "multipart/form-data", "hx-target": "#photo-gallery", "hx-swap": "outerHTML",
 		})
 		assertBrowseAttrs(t, form, "input", map[string]string{
-			"id": "house-photo", "name": "photo", "type": "file", "accept": "image/jpeg,image/png,image/webp", "required": "",
+			"id": "house-photo", "name": "photo", "type": "file", "accept": "image/x-one,image/x-two", "required": "",
 		})
 		assertBrowseClasses(t, form, "input", "file-input", "file-input-bordered")
 		label := shellElement(t, form, "label")
@@ -258,6 +272,10 @@ func TestDomainModelTemplatesDetectLateExecutionError(t *testing.T) {
 
 const authResetToken = "fixture-reset-token"
 
+// authMinLen is deliberately not the default (8), so a literal 8 left in a
+// template fails the tests that render with it.
+const authMinLen = 12
+
 func TestAuthPageTemplates(t *testing.T) {
 	renderer := productionRenderer(t)
 	for _, tc := range []struct {
@@ -266,9 +284,9 @@ func TestAuthPageTemplates(t *testing.T) {
 		fields               []string
 	}{
 		{"login", "Sign In", "Sign In", nil, []string{"Email", "Password"}},
-		{"register", "Create Account", "Create Account", nil, []string{"Email", "Password"}},
+		{"register", "Create Account", "Create Account", map[string]any{"PasswordMinLen": authMinLen}, []string{"Email", "Password"}},
 		{"forgot-password", "Reset Password", "Reset Password", nil, []string{"Email"}},
-		{"reset-password", "Set New Password", "Set New Password", map[string]any{"Token": authResetToken}, []string{"New Password"}},
+		{"reset-password", "Set New Password", "Set New Password", map[string]any{"Token": authResetToken, "PasswordMinLen": authMinLen}, []string{"New Password"}},
 		{"verify-email", "Verify Email", "Check your inbox", map[string]any{"Resent": false}, nil},
 	} {
 		t.Run(tc.page, func(t *testing.T) {
@@ -310,7 +328,7 @@ func TestAuthPageTemplates(t *testing.T) {
 				}
 				if tc.page == "register" && tc.fields[i] == "Password" {
 					hint := shellElement(t, group, "p")
-					assertContains(t, hint, ">Minimum 8 characters</p>")
+					assertContains(t, hint, fmt.Sprintf(">Minimum %d characters</p>", authMinLen))
 					hintID := authAttrs(authTag(t, hint, "p"))["id"]
 					if hintID == "" || !slices.Contains(strings.Fields(authAttrs(input)["aria-describedby"]), hintID) {
 						t.Errorf("password input %s does not reference its hint %s", input, hint)
@@ -325,7 +343,7 @@ func TestAuthPageTemplatesFormContract(t *testing.T) {
 	type field struct{ name, kind, autocomplete, min, value string }
 	type link struct{ path, text string }
 	email := field{name: "email", kind: "email", autocomplete: "email"}
-	newPassword := field{name: "password", kind: "password", autocomplete: "new-password", min: "8"}
+	newPassword := field{name: "password", kind: "password", autocomplete: "new-password", min: fmt.Sprint(authMinLen)}
 	renderer := productionRenderer(t)
 	for _, tc := range []struct {
 		page, target, submit, copy string
@@ -336,11 +354,11 @@ func TestAuthPageTemplatesFormContract(t *testing.T) {
 		{"login", "form-error", "Sign In", "Don't have an account?", nil,
 			[]field{email, {name: "password", kind: "password", autocomplete: "current-password"}},
 			[]link{{"/forgot-password", "Forgot password?"}, {"/register", "Sign up"}}},
-		{"register", "form-error", "Create Account", "Already have an account?", nil,
+		{"register", "form-error", "Create Account", "Already have an account?", map[string]any{"PasswordMinLen": authMinLen},
 			[]field{email, newPassword}, []link{{"/login", "Sign in"}}},
 		{"forgot-password", "form-result", "Send Reset Link", "Enter your email address and we'll send you a reset link if an account exists.", nil,
 			[]field{email}, []link{{"/login", "Back to sign in"}}},
-		{"reset-password", "form-error", "Set Password", "", map[string]any{"Token": authResetToken},
+		{"reset-password", "form-error", "Set Password", "", map[string]any{"Token": authResetToken, "PasswordMinLen": authMinLen},
 			[]field{{name: "token", kind: "hidden", value: authResetToken}, newPassword}, nil},
 	} {
 		t.Run(tc.page, func(t *testing.T) {
@@ -459,10 +477,11 @@ func TestAuthPageTemplatesNoRetiredMarkup(t *testing.T) {
 			}
 		})
 	}
-	for _, page := range []string{"login", "register", "forgot-password"} {
+	for _, page := range []string{"login", "forgot-password"} {
 		check(page, page, nil)
 	}
-	check("reset-password", "reset-password", map[string]any{"Token": authResetToken})
+	check("register", "register", map[string]any{"PasswordMinLen": authMinLen})
+	check("reset-password", "reset-password", map[string]any{"Token": authResetToken, "PasswordMinLen": authMinLen})
 	for _, tc := range verificationStates {
 		check("verify-email/"+tc.name, "verify-email", tc.data)
 	}
@@ -549,6 +568,7 @@ func TestSharedShell(t *testing.T) {
 	t.Run("signed in", func(t *testing.T) {
 		output := renderPage(t, renderer, "dashboard.html", map[string]any{
 			"User": app.User{Email: "member@example.com"}, "MaxMB": int64(10),
+			"PhotoAccept": stubPhotoAccept, "PhotoTypes": stubPhotoTypes,
 		})
 		nav := assertSharedShell(t, output, "Dashboard", "max-w-5xl", "member@example.com")
 		for _, link := range []struct{ path, label string }{{"/dashboard", "Dashboard"}, {"/catalog", "Catalog"}} {
@@ -631,7 +651,7 @@ func TestSharedThemeMarkup(t *testing.T) {
 		data       map[string]any
 	}{
 		{"signed out", "auth/login.html", map[string]any{}},
-		{"signed in", "dashboard.html", map[string]any{"User": app.User{Email: "member@example.com"}, "MaxMB": int64(10)}},
+		{"signed in", "dashboard.html", map[string]any{"User": app.User{Email: "member@example.com"}, "MaxMB": int64(10), "PhotoAccept": stubPhotoAccept, "PhotoTypes": stubPhotoTypes}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			response := httptest.NewRecorder()
