@@ -507,14 +507,31 @@ func TestDesignEditorWorkspace(t *testing.T) {
 				t.Errorf("picker item %s lost its script interface: %+v", light.ID, item.attrs)
 			}
 		}
-		marks := page.require(t, "script", "src", "/static/js/design-marks.js")
-		editor := page.require(t, "script", "src", "/static/js/design-editor.js")
-		_, marksDeferred := marks.attrs["defer"]
-		_, editorDeferred := editor.attrs["defer"]
-		if !marksDeferred || !editorDeferred || marks.parent != editor.parent ||
-			slices.Index(marks.parent.children, marks) >= slices.Index(editor.parent.children, editor) {
-			t.Error("marks script must be deferred and precede the deferred editor script")
+		// Each script reads what the one before it published, so the page
+		// loads them deferred, in this order, under one parent.
+		var prev *editorElement
+		for _, name := range []string{"design-marks.js", "design-session.js", "design-sync.js", "design-editor.js"} {
+			script := page.require(t, "script", "src", "/static/js/"+name)
+			if _, deferred := script.attrs["defer"]; !deferred {
+				t.Errorf("%s is not deferred", name)
+			}
+			if prev != nil && (script.parent != prev.parent || slices.Index(script.parent.children, prev) >= slices.Index(script.parent.children, script)) {
+				t.Errorf("%s must come after the script before it, under the same parent", name)
+			}
+			prev = script
 		}
+		// No inline script: every script element on the page has a src
+		// (CSP script-src 'self').
+		var walk func(e *editorElement)
+		walk = func(e *editorElement) {
+			if _, ok := e.attrs["src"]; e.name == "script" && !ok {
+				t.Errorf("inline script element on the editor page: %+v", e.attrs)
+			}
+			for _, c := range e.children {
+				walk(c)
+			}
+		}
+		walk(page)
 	})
 
 	t.Run("template scan tokens", func(t *testing.T) {

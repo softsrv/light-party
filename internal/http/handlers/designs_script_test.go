@@ -166,7 +166,7 @@ func funcBody(t *testing.T, src, name string) string {
 	re := regexp.MustCompile(`(?:async )?function ` + name + `\([^)]*\) \{`)
 	loc := re.FindStringIndex(src)
 	if loc == nil {
-		t.Fatalf("design-editor.js has no function %s", name)
+		t.Fatalf("no editor script has function %s", name)
 	}
 	depth := 0
 	for i := loc[1] - 1; i < len(src); i++ {
@@ -184,21 +184,55 @@ func funcBody(t *testing.T, src, name string) string {
 	return ""
 }
 
-// Claim 1.10: after every edit and after a 204 Save the script swaps in the
-// server's shopping-list fragment for the draft on screen, says the list is out
-// of date when it cannot, and works out no strand or length itself. The repo has
-// no browser rung, so this reads the embedded script, as the other script tests do.
-func TestDesignEditorScriptRefreshesShoppingList(t *testing.T) {
-	raw, err := fs.ReadFile(web.FS, "static/js/design-editor.js")
+// scriptSrc matches the src of a script tag in editor.html.
+var scriptSrc = regexp.MustCompile(`<script\b[^>]*\bsrc="/(static/js/[^"]+)"`)
+
+// editorScriptPaths returns the embedded scripts editor.html loads, in the
+// order it loads them, so no test keeps its own copy of the list. It fails
+// when a script tag has no src: an inline script breaks the CSP.
+func editorScriptPaths(t *testing.T) []string {
+	t.Helper()
+	page, err := fs.ReadFile(web.FS, "templates/designs/editor.html")
 	if err != nil {
-		t.Fatalf("read design-editor.js: %v", err)
+		t.Fatalf("read editor.html: %v", err)
 	}
-	src := string(raw)
+	var paths []string
+	for _, m := range scriptSrc.FindAllStringSubmatch(string(page), -1) {
+		paths = append(paths, m[1])
+	}
+	if tags := regexp.MustCompile(`<script\b`).FindAllString(string(page), -1); len(tags) != len(paths) || len(paths) == 0 {
+		t.Fatalf("editor.html has %d script tags and %d with a /static/js src", len(tags), len(paths))
+	}
+	return paths
+}
+
+// editorScriptSource is the source of every editor script, in page order.
+func editorScriptSource(t *testing.T) string {
+	t.Helper()
+	var src strings.Builder
+	for _, path := range editorScriptPaths(t) {
+		raw, err := fs.ReadFile(web.FS, path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		src.Write(raw)
+		src.WriteByte('\n')
+	}
+	return src.String()
+}
+
+// Claim 1.10: after every edit and after a 204 Save the scripts swap in the
+// server's shopping-list fragment for the draft on screen, say the list is out
+// of date when they cannot, and work out no strand or length themselves. The
+// repo has no browser rung, so this reads the embedded scripts editor.html
+// loads, as the other script tests do.
+func TestDesignEditorScriptRefreshesShoppingList(t *testing.T) {
+	src := editorScriptSource(t)
 
 	// No strand or length arithmetic feeds the list or the preview.
 	for _, bad := range []string{"Math.ceil", "Math.floor", "Math.round", "unitsPerPx", "UnitsPerPx"} {
 		if regexp.MustCompile(bad).MatchString(src) {
-			t.Errorf("design-editor.js does arithmetic (%s) the server owns", bad)
+			t.Errorf("an editor script does arithmetic (%s) the server owns", bad)
 		}
 	}
 
@@ -228,7 +262,7 @@ func TestDesignEditorScriptRefreshesShoppingList(t *testing.T) {
 	// session (finding editor-session-expiry): the only bare fetch calls are
 	// sessionFetch's own and refreshSession's, and design-marks.js makes none.
 	if n := strings.Count(src, "fetch("); n != 3 {
-		t.Errorf("design-editor.js has %d bare fetch( calls, want 3 (sessionFetch's try and retry, refreshSession's)", n)
+		t.Errorf("the editor scripts have %d bare fetch( calls, want 3 (sessionFetch's try and retry, refreshSession's)", n)
 	}
 	for _, name := range []string{"refreshShopping", "preview", "save"} {
 		body := funcBody(t, src, name)

@@ -2,7 +2,6 @@ package handlers_test
 
 import (
 	"encoding/json"
-	"io/fs"
 	"reflect"
 	"strconv"
 	"strings"
@@ -12,10 +11,9 @@ import (
 
 	"github.com/softsrv/light-party/internal/app"
 	"github.com/softsrv/light-party/internal/design"
-	"github.com/softsrv/light-party/web"
 )
 
-// fakeEditorDOM is the smallest DOM design-editor.js touches, built over the
+// fakeEditorDOM is the smallest DOM the editor scripts touch, built over the
 // attribute values the production editor page rendered. fetch records every
 // request and answers from respond(url, opts); timers run only when the test
 // says so, so each debounce is driven explicitly.
@@ -106,50 +104,6 @@ var window = this;
 var windowListeners = {};
 function addEventListener(t, f) { (windowListeners[t] = windowListeners[t] || []).push(f); }
 `
-
-// editorScript runs the real design-marks.js and design-editor.js over a fake
-// DOM carrying the attribute values the production editor page rendered for d.
-func editorScript(t *testing.T, d app.EditorDesign) (*goja.Runtime, string) {
-	t.Helper()
-	body := editorMarkup(t, renderEditorWith(t, d, ""))
-	editor := body.require(t, "div", "id", "design-editor")
-	attr := func(name string) string {
-		value, ok := editor.attrs[name]
-		if !ok {
-			t.Fatalf("editor carries no %s", name)
-		}
-		return value
-	}
-	length := editor.require(t, "input", "data-reference-length", "")
-	selectUnit := editor.require(t, "select", "data-reference-unit", "")
-	unit := selectUnit.require(t, "option", "", "").attrs["value"]
-	if selected := selectUnit.find("option", "selected", ""); selected != nil {
-		unit = selected.attrs["value"]
-	}
-	page := map[string]any{
-		"saveUrl": attr("data-save-url"), "previewUrl": attr("data-preview-url"), "shoppingUrl": attr("data-shopping-url"),
-		"max": attr("data-max-placements"), "layout": attr("data-layout"), "reference": attr("data-reference"),
-		"geometry": attr("data-mark-geometry"), "lightId": c9Warm25ID, "length": length.attrs["value"], "unit": unit,
-	}
-	vm := goja.New()
-	if err := vm.Set("page", page); err != nil {
-		t.Fatal(err)
-	}
-	for _, file := range []string{"", "static/js/design-marks.js", "static/js/design-editor.js"} {
-		src := fakeEditorDOM
-		if file != "" {
-			raw, err := fs.ReadFile(web.FS, file)
-			if err != nil {
-				t.Fatal(err)
-			}
-			src = string(raw)
-		}
-		if _, err := vm.RunString(src); err != nil {
-			t.Fatalf("run %q: %v", file, err)
-		}
-	}
-	return vm, attr("data-reference")
-}
 
 const c9Warm25ID = "c9-warm-white-c9-25ft"
 

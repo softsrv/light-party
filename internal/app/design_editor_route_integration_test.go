@@ -144,8 +144,17 @@ func TestIntegration_DesignEditorPage(t *testing.T) {
 				t.Errorf("editor has %d elements with %s, want 1", len(tagsWithAttr(body, hook)), hook)
 			}
 		}
-		if !strings.Contains(body, `<script src="/static/js/design-editor.js" defer></script>`) {
-			t.Error("editor is missing the design-editor.js script tag")
+		// Each script reads what the one before it published: marks, session,
+		// sync, then the editor, all deferred.
+		last := -1
+		for _, name := range []string{"design-marks.js", "design-session.js", "design-sync.js", "design-editor.js"} {
+			at := strings.Index(body, `<script src="/static/js/`+name+`" defer></script>`)
+			if at < 0 {
+				t.Errorf("editor is missing the %s script tag", name)
+			} else if at < last {
+				t.Errorf("%s is loaded before the script it depends on", name)
+			}
+			last = max(last, at)
 		}
 		for _, tag := range scriptTag.FindAllString(body, -1) {
 			if !strings.Contains(tag, ` src="`) {
