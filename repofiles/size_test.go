@@ -36,7 +36,6 @@ var exceptions = []string{
 	"docs/docs_test.go",
 	"internal/app/auth_service.go",
 	"internal/http/handlers/designs_test.go",
-	"internal/http/handlers/domain_templates_test.go",
 	"internal/http/router_test.go",
 	"web/static/js/design-editor.js",
 }

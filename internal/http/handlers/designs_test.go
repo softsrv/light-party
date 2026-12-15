@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"html"
-	"html/template"
 	"io"
 	"math"
 	"net/http"
@@ -304,15 +303,6 @@ func TestDesignEditorPageData(t *testing.T) {
 func renderProductionEditor(t *testing.T, layout []app.Placement) string {
 	t.Helper()
 	return renderEditorWith(t, app.EditorDesign{Layout: layout}, "")
-}
-
-func productionRenderer(t *testing.T) *handlers.TemplateRenderer {
-	t.Helper()
-	base, err := template.ParseFS(web.FS, "templates/base.html", "templates/partials/*.html")
-	if err != nil {
-		t.Fatalf("parse production templates: %v", err)
-	}
-	return handlers.NewTemplateRenderer(base, web.FS, "templates")
 }
 
 // renderEditorWith serves GET /designs/{id} for d through the real handler and
