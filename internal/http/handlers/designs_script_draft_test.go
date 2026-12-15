@@ -103,6 +103,11 @@ var document = {
 var window = this;
 var windowListeners = {};
 function addEventListener(t, f) { (windowListeners[t] = windowListeners[t] || []).push(f); }
+function leaveGuarded() {
+  var evt = { prevented: false, preventDefault: function () { this.prevented = true; } };
+  (windowListeners.beforeunload || []).forEach(function (f) { f(evt); });
+  return evt.prevented;
+}
 `
 
 const c9Warm25ID = "c9-warm-white-c9-25ft"
@@ -309,11 +314,6 @@ respond = function (url, opts) {
   if (!session.access) { var r = reply(0); r.type = 'opaqueredirect'; r.ok = false; return r; }
   return ordinary(url, opts);
 };
-function leaveGuarded() {
-  var evt = { prevented: false, preventDefault: function () { this.prevented = true; } };
-  (windowListeners.beforeunload || []).forEach(function (f) { f(evt); });
-  return evt.prevented;
-}
 `
 
 type editorView struct {

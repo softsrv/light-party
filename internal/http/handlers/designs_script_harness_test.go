@@ -87,6 +87,92 @@ func editorSaveState(t *testing.T, vm *goja.Runtime) (disabled bool, status stri
 	return s.D, s.S
 }
 
+// holdSaves makes the fake server keep every PUT open until the test settles
+// it: respond hands fetch a pending promise (fetch adopts it), and
+// settleSave(status) answers the oldest open PUT. Other requests are answered
+// as before, at once.
+const holdSaves = `
+var openSaves = [], answerAtOnce = respond;
+respond = function (url, opts) {
+  if (opts.method !== 'PUT') return answerAtOnce(url, opts);
+  return new Promise(function (resolve) { openSaves.push(resolve); });
+};
+function settleSave(status) { openSaves.shift()(reply(status)); }
+`
+
+// Finding editor-pending-save-proof (promise 1.2): a 204 acknowledges the
+// revision the PUT carried, not the one on screen when it lands. An edit made
+// while the PUT is open stays unsaved: the status says so and leaving the page
+// stays guarded; only a second Save, once acknowledged, shows Saved and lifts
+// the guard. Each step runs in its own RunString, so goja settles the
+// promises between them, as a browser would between events.
+func TestDesignEditorScriptEditDuringPendingSave(t *testing.T) {
+	d := app.EditorDesign{Layout: []app.Placement{{LightID: c9Warm25ID, X1: 0.1, Y1: 0.1, X2: 0.5, Y2: 0.1}}}
+	vm, _ := editorScript(t, d)
+	if _, err := vm.RunString(holdSaves); err != nil {
+		t.Fatal(err)
+	}
+	saveURL := vm.Get("page").ToObject(vm).Get("saveUrl").String()
+	const edit = `fire(photo, 'click', { clientX: 300, clientY: 100 });`
+	view := func() (string, bool, int) {
+		t.Helper()
+		v, err := vm.RunString(`JSON.stringify({ s: root.sel['[data-save-status]'].textContent, g: leaveGuarded(), o: openSaves.length })`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var s struct {
+			S string
+			G bool
+			O int
+		}
+		if err := json.Unmarshal([]byte(v.String()), &s); err != nil {
+			t.Fatal(err)
+		}
+		return s.S, s.G, s.O
+	}
+	putLights := func(sent []sentRequest) int {
+		t.Helper()
+		put := requestTo(t, sent, saveURL)
+		var placements []json.RawMessage
+		if put.Method != "PUT" || json.Unmarshal(put.Draft["placements"], &placements) != nil {
+			t.Fatalf("save sent %+v", put)
+		}
+		return len(placements)
+	}
+
+	// Pre-state: the fresh editor holds nothing unsaved.
+	if status, guarded, open := view(); guarded || open != 0 || status == "Saved." {
+		t.Fatalf("start: status %q guarded %v open %d; want unguarded, nothing open", status, guarded, open)
+	}
+	// First edit, then Save: the PUT carries one more light and stays open.
+	takeCalls(t, vm, `fire(picker, 'click'); `+edit)
+	if n := putLights(takeCalls(t, vm, `fire(saveButton, 'click');`)); n != 2 {
+		t.Fatalf("first save sent %d lights, want 2", n)
+	}
+	if status, guarded, open := view(); status != "Saving\u2026" || !guarded || open != 1 {
+		t.Fatalf("while saving: status %q guarded %v open %d; want Saving…, guarded, one open PUT", status, guarded, open)
+	}
+	// Another light while that PUT is in flight (the light stays selected),
+	// then the 204 for the older revision lands.
+	takeCalls(t, vm, edit)
+	if v, err := vm.RunString(`root.sel['[data-overlay]'].children.length`); err != nil || v.ToInteger() != 12 {
+		t.Fatalf("overlay after the edit during the save holds %v marks (err %v), want 12 (3 lights)", v, err)
+	}
+	takeCalls(t, vm, `settleSave(204);`)
+	const unsaved = "Changes made while saving are not saved yet. Press Save again."
+	if status, guarded, _ := view(); status != unsaved || !guarded {
+		t.Fatalf("after the 204 for the older revision: status %q guarded %v; want %q and guarded", status, guarded, unsaved)
+	}
+	// Save again: it carries the newer edit; its 204 is the one that saves.
+	if n := putLights(takeCalls(t, vm, `fire(saveButton, 'click');`)); n != 3 {
+		t.Fatalf("second save sent %d lights, want 3", n)
+	}
+	takeCalls(t, vm, `settleSave(204);`)
+	if status, guarded, open := view(); status != "Saved." || guarded || open != 0 {
+		t.Fatalf("after the second 204: status %q guarded %v open %d; want Saved., unguarded, none open", status, guarded, open)
+	}
+}
+
 // Finding editor-split: a page that did not load the session or the sync
 // script (a blocked or failed request) must not start an editor whose Save
 // path is broken. It fails closed, like the bad-geometry case: Save stays off
