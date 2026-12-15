@@ -1,6 +1,7 @@
 package handlers_test
 
 import (
+	"fmt"
 	"html/template"
 	"net/http"
 	"net/netip"
@@ -28,7 +29,7 @@ func TestDomainModelTemplates(t *testing.T) {
 	user := app.User{ID: uuid.New(), Email: "member@example.com", EmailVerified: true, CreatedAt: created}
 
 	t.Run("profile", func(t *testing.T) {
-		output := renderPage(t, renderer, "profile.html", map[string]any{"User": user})
+		output := renderPage(t, renderer, "profile.html", map[string]any{"User": user, "PasswordMinLen": authMinLen})
 		assertContains(t, output, "member@example.com", "Member since January 2, 2024", "Sign Out", "</html>")
 		main := shellElement(t, output, "main")
 		t.Run("sections and labels", func(t *testing.T) {
@@ -68,6 +69,16 @@ func TestDomainModelTemplates(t *testing.T) {
 				assertBrowseAttrs(t, field, "input", map[string]string{
 					"id": id, "name": id, "type": "password", "required": "", "autocomplete": want[i].autocomplete,
 				})
+				// Only new_password carries the configured minimum; the
+				// current and confirm inputs carry none.
+				attrs := authAttrs(authTag(t, field, "input"))
+				if minlen, ok := attrs["minlength"]; id == "new_password" {
+					if !ok || minlen != fmt.Sprint(authMinLen) {
+						t.Errorf("new_password minlength = %q (present: %v), want %d", minlen, ok, authMinLen)
+					}
+				} else if ok {
+					t.Errorf("%s must not carry minlength, got %q", id, minlen)
+				}
 				button := shellElement(t, field, "button")
 				assertBrowseAttrs(t, button, "button", map[string]string{"type": "button", "data-toggle-pwd": id})
 				icons := authTags(button, "svg")
@@ -120,20 +131,24 @@ func TestDomainModelTemplates(t *testing.T) {
 		})
 	})
 	t.Run("dashboard", func(t *testing.T) {
-		output := renderPage(t, renderer, "dashboard.html", map[string]any{"User": user, "MaxMB": int64(17), "Photos": []app.Photo{}})
+		output := renderPage(t, renderer, "dashboard.html", map[string]any{
+			"User": user, "MaxMB": int64(17), "Photos": []app.Photo{},
+			// Non-default values: a literal left in the template would fail below.
+			"PhotoAccept": "image/x-one,image/x-two", "PhotoTypes": "One or Two",
+		})
 		main := shellElement(t, output, "main")
 		assertContains(t, shellElement(t, main, "h1"), `>Welcome back</h1>`)
 		assertContains(t, main, `>member@example.com</p>`)
 		photos := shellElement(t, main, "section")
 		assertContains(t, shellElement(t, photos, "h2"), `>Your house photos</h2>`)
-		assertContains(t, photos, "JPEG, PNG, or WebP up to 17 MB.", "No photos yet. Upload one to get started.")
+		assertContains(t, photos, "One or Two up to 17 MB.", "No photos yet. Upload one to get started.")
 		form := shellElement(t, photos, "form")
 		assertBrowseAttrs(t, form, "form", map[string]string{
 			"action": "/photos", "method": "post", "enctype": "multipart/form-data", "data-reset-on-success": "",
 			"hx-post": "/photos", "hx-encoding": "multipart/form-data", "hx-target": "#photo-gallery", "hx-swap": "outerHTML",
 		})
 		assertBrowseAttrs(t, form, "input", map[string]string{
-			"id": "house-photo", "name": "photo", "type": "file", "accept": "image/jpeg,image/png,image/webp", "required": "",
+			"id": "house-photo", "name": "photo", "type": "file", "accept": "image/x-one,image/x-two", "required": "",
 		})
 		assertBrowseClasses(t, form, "input", "file-input", "file-input-bordered")
 		label := shellElement(t, form, "label")

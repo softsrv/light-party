@@ -3,6 +3,8 @@ package design_test
 import (
 	"errors"
 	"math"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/softsrv/light-party/internal/catalog"
@@ -44,8 +46,10 @@ func TestReferenceStates(t *testing.T) {
 		{"unsupported unit", func(r *design.Reference) { r.Unit = "cm" }},
 		{"zero width", func(r *design.Reference) { r.PhotoW = 0 }},
 		{"zero height", func(r *design.Reference) { r.PhotoH = 0 }},
-		{"width above maximum", func(r *design.Reference) { r.PhotoW = 1_000_001 }},
-		{"height above maximum", func(r *design.Reference) { r.PhotoH = 1_000_001 }},
+		{"width below minimum", func(r *design.Reference) { r.PhotoW = design.MinPhotoDimension - 1 }},
+		{"height below minimum", func(r *design.Reference) { r.PhotoH = design.MinPhotoDimension - 1 }},
+		{"width above maximum", func(r *design.Reference) { r.PhotoW = design.MaxPhotoDimension + 1 }},
+		{"height above maximum", func(r *design.Reference) { r.PhotoH = design.MaxPhotoDimension + 1 }},
 		{"negative x1", func(r *design.Reference) { r.X1 = -0.1 }},
 		{"nonfinite y1", func(r *design.Reference) { r.Y1 = math.NaN() }},
 		{"nonfinite x2", func(r *design.Reference) { r.X2 = math.Inf(1) }},
@@ -60,6 +64,53 @@ func TestReferenceStates(t *testing.T) {
 			}
 		})
 	}
+	t.Run("every listed unit", func(t *testing.T) {
+		if len(design.Units()) == 0 {
+			t.Fatal("design.Units() is empty")
+		}
+		for _, unit := range design.Units() {
+			ok := ref
+			ok.Unit = unit
+			if err := design.ValidateReference(&ok); err != nil {
+				t.Errorf("listed unit %q rejected: %v", unit, err)
+			}
+		}
+		if slices.Contains(design.Units(), "cm") {
+			t.Error(`"cm" must stay outside design.Units()`)
+		}
+	})
+	t.Run("photo dimensions at their bounds", func(t *testing.T) {
+		for _, w := range []int{design.MinPhotoDimension, design.MaxPhotoDimension} {
+			ok := ref
+			ok.Segment = design.Segment{Y2: 1}
+			ok.PhotoW, ok.PhotoH = w, design.MaxPhotoDimension
+			if err := design.ValidateReference(&ok); err != nil {
+				t.Errorf("width %d rejected: %v", w, err)
+			}
+			ok.Segment = design.Segment{X2: 1}
+			ok.PhotoW, ok.PhotoH = design.MaxPhotoDimension, w
+			if err := design.ValidateReference(&ok); err != nil {
+				t.Errorf("height %d rejected: %v", w, err)
+			}
+		}
+	})
+	t.Run("unsupported unit message lists design.Units()", func(t *testing.T) {
+		bad := ref
+		bad.Unit = "cm"
+		err := design.ValidateReference(&bad)
+		if err == nil {
+			t.Fatal("unsupported unit accepted")
+		}
+		want := "choose a unit: " + strings.Join(design.Units(), ", ")
+		if !strings.HasSuffix(err.Error(), want) {
+			t.Fatalf("message %q does not end with %q", err.Error(), want)
+		}
+		for _, label := range []string{"feet", "metres"} {
+			if strings.Contains(err.Error(), label) {
+				t.Errorf("message %q keeps its own unit name %q", err.Error(), label)
+			}
+		}
+	})
 	t.Run("coincident run", func(t *testing.T) {
 		got, err := design.MeasureRun(&ref, run, light)
 		if err != nil || got == nil || *got != (design.Measurement{Unit: design.Feet}) {

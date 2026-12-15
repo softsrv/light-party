@@ -1,6 +1,7 @@
 package handlers_test
 
 import (
+	"fmt"
 	"regexp"
 	"slices"
 	"strings"
@@ -17,9 +18,9 @@ func TestAuthPageTemplates(t *testing.T) {
 		fields               []string
 	}{
 		{"login", "Sign In", "Sign In", nil, []string{"Email", "Password"}},
-		{"register", "Create Account", "Create Account", nil, []string{"Email", "Password"}},
+		{"register", "Create Account", "Create Account", map[string]any{"PasswordMinLen": authMinLen}, []string{"Email", "Password"}},
 		{"forgot-password", "Reset Password", "Reset Password", nil, []string{"Email"}},
-		{"reset-password", "Set New Password", "Set New Password", map[string]any{"Token": authResetToken}, []string{"New Password"}},
+		{"reset-password", "Set New Password", "Set New Password", map[string]any{"Token": authResetToken, "PasswordMinLen": authMinLen}, []string{"New Password"}},
 		{"verify-email", "Verify Email", "Check your inbox", map[string]any{"Resent": false}, nil},
 	} {
 		t.Run(tc.page, func(t *testing.T) {
@@ -61,7 +62,7 @@ func TestAuthPageTemplates(t *testing.T) {
 				}
 				if tc.page == "register" && tc.fields[i] == "Password" {
 					hint := shellElement(t, group, "p")
-					assertContains(t, hint, ">Minimum 8 characters</p>")
+					assertContains(t, hint, fmt.Sprintf(">Minimum %d characters</p>", authMinLen))
 					hintID := authAttrs(authTag(t, hint, "p"))["id"]
 					if hintID == "" || !slices.Contains(strings.Fields(authAttrs(input)["aria-describedby"]), hintID) {
 						t.Errorf("password input %s does not reference its hint %s", input, hint)
@@ -76,7 +77,7 @@ func TestAuthPageTemplatesFormContract(t *testing.T) {
 	type field struct{ name, kind, autocomplete, min, value string }
 	type link struct{ path, text string }
 	email := field{name: "email", kind: "email", autocomplete: "email"}
-	newPassword := field{name: "password", kind: "password", autocomplete: "new-password", min: "8"}
+	newPassword := field{name: "password", kind: "password", autocomplete: "new-password", min: fmt.Sprint(authMinLen)}
 	renderer := productionRenderer(t)
 	for _, tc := range []struct {
 		page, target, submit, copy string
@@ -87,11 +88,11 @@ func TestAuthPageTemplatesFormContract(t *testing.T) {
 		{"login", "form-error", "Sign In", "Don't have an account?", nil,
 			[]field{email, {name: "password", kind: "password", autocomplete: "current-password"}},
 			[]link{{"/forgot-password", "Forgot password?"}, {"/register", "Sign up"}}},
-		{"register", "form-error", "Create Account", "Already have an account?", nil,
+		{"register", "form-error", "Create Account", "Already have an account?", map[string]any{"PasswordMinLen": authMinLen},
 			[]field{email, newPassword}, []link{{"/login", "Sign in"}}},
 		{"forgot-password", "form-result", "Send Reset Link", "Enter your email address and we'll send you a reset link if an account exists.", nil,
 			[]field{email}, []link{{"/login", "Back to sign in"}}},
-		{"reset-password", "form-error", "Set Password", "", map[string]any{"Token": authResetToken},
+		{"reset-password", "form-error", "Set Password", "", map[string]any{"Token": authResetToken, "PasswordMinLen": authMinLen},
 			[]field{{name: "token", kind: "hidden", value: authResetToken}, newPassword}, nil},
 	} {
 		t.Run(tc.page, func(t *testing.T) {
@@ -210,10 +211,11 @@ func TestAuthPageTemplatesNoRetiredMarkup(t *testing.T) {
 			}
 		})
 	}
-	for _, page := range []string{"login", "register", "forgot-password"} {
+	for _, page := range []string{"login", "forgot-password"} {
 		check(page, page, nil)
 	}
-	check("reset-password", "reset-password", map[string]any{"Token": authResetToken})
+	check("register", "register", map[string]any{"PasswordMinLen": authMinLen})
+	check("reset-password", "reset-password", map[string]any{"Token": authResetToken, "PasswordMinLen": authMinLen})
 	for _, tc := range verificationStates {
 		check("verify-email/"+tc.name, "verify-email", tc.data)
 	}

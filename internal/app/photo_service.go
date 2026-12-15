@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -16,13 +17,67 @@ import (
 	"github.com/softsrv/light-party/internal/storage"
 )
 
-// allowedPhotoTypes maps sniffed content types to the file extension used in
-// the storage key. The type is detected from the bytes, never trusted from the
+// photoType is one allowed photo type: the sniffed content type, the file
+// extension used in the storage key, and the human label shown to users.
+type photoType struct {
+	contentType string
+	ext         string
+	label       string
+}
+
+// allowedPhotoTypes is the one ordered allow-list of photo types. Upload, the
+// dashboard's accept attribute, its help text and the unsupported-type error
+// all read it. The type is detected from the bytes, never trusted from the
 // client's Content-Type header or filename.
-var allowedPhotoTypes = map[string]string{
-	"image/jpeg": ".jpg",
-	"image/png":  ".png",
-	"image/webp": ".webp",
+var allowedPhotoTypes = []photoType{
+	{contentType: "image/jpeg", ext: ".jpg", label: "JPEG"},
+	{contentType: "image/png", ext: ".png", label: "PNG"},
+	{contentType: "image/webp", ext: ".webp", label: "WebP"},
+}
+
+// detectPhotoType decides whether head, the first bytes of an upload, is an
+// allowed photo: it sniffs the content type from the bytes and looks it up in
+// the allow-list, returning the matching entry.
+func detectPhotoType(head []byte) (photoType, bool) {
+	contentType := http.DetectContentType(head)
+	for _, t := range allowedPhotoTypes {
+		if t.contentType == contentType {
+			return t, true
+		}
+	}
+	return photoType{}, false
+}
+
+// PhotoAccept returns the allowed content types, comma-separated in allow-list
+// order, for an <input type="file"> accept attribute.
+func (s *PhotoService) PhotoAccept() string { return photoAccept() }
+
+// PhotoTypesLabel returns the allowed types' human labels in allow-list order,
+// as prose: "JPEG, PNG, or WebP".
+func (s *PhotoService) PhotoTypesLabel() string { return photoTypesLabel() }
+
+func photoAccept() string {
+	types := make([]string, len(allowedPhotoTypes))
+	for i, t := range allowedPhotoTypes {
+		types[i] = t.contentType
+	}
+	return strings.Join(types, ",")
+}
+
+func photoTypesLabel() string {
+	labels := make([]string, len(allowedPhotoTypes))
+	for i, t := range allowedPhotoTypes {
+		labels[i] = t.label
+	}
+	switch len(labels) {
+	case 0:
+		return ""
+	case 1:
+		return labels[0]
+	case 2:
+		return labels[0] + " or " + labels[1]
+	}
+	return strings.Join(labels[:len(labels)-1], ", ") + ", or " + labels[len(labels)-1]
 }
 
 // PhotoQuerier is the subset of db.Querier the photo service needs.
@@ -71,8 +126,7 @@ func (s *PhotoService) Upload(ctx context.Context, userID uuid.UUID, r io.Reader
 	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, bufio.ErrBufferFull) {
 		return Photo{}, fmt.Errorf("read photo: %w", err)
 	}
-	contentType := http.DetectContentType(head)
-	ext, ok := allowedPhotoTypes[contentType]
+	pt, ok := detectPhotoType(head)
 	if !ok {
 		return Photo{}, ErrPhotoUnsupported
 	}
@@ -81,7 +135,7 @@ func (s *PhotoService) Upload(ctx context.Context, userID uuid.UUID, r io.Reader
 	if err != nil {
 		return Photo{}, fmt.Errorf("generate photo id: %w", err)
 	}
-	key := fmt.Sprintf("users/%s/%s%s", userID, id, ext)
+	key := fmt.Sprintf("users/%s/%s%s", userID, id, pt.ext)
 
 	// Read at most MaxBytes+1 so we can tell "exactly at the limit" from "over".
 	counter := &countingReader{r: io.LimitReader(br, s.cfg.MaxBytes+1)}
@@ -101,7 +155,7 @@ func (s *PhotoService) Upload(ctx context.Context, userID uuid.UUID, r io.Reader
 		ID:          id,
 		UserID:      userID,
 		StorageKey:  key,
-		ContentType: contentType,
+		ContentType: pt.contentType,
 		SizeBytes:   counter.n,
 	})
 	if err != nil {

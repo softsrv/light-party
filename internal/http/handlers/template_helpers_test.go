@@ -17,6 +17,10 @@ import (
 	"github.com/softsrv/light-party/web"
 )
 
+// authMinLen is deliberately not the default (8), so a literal 8 left in a
+// template fails the tests that render with it.
+const authMinLen = 12
+
 func productionRenderer(t *testing.T) *handlers.TemplateRenderer {
 	t.Helper()
 	base, err := template.ParseFS(web.FS, "templates/base.html", "templates/partials/*.html")

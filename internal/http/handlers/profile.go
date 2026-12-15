@@ -14,6 +14,7 @@ import (
 
 type profileAuthServicer interface {
 	ChangePassword(ctx context.Context, userID uuid.UUID, currentPassword, newPassword string) error
+	PasswordMinLen() int
 }
 
 type profileUserServicer interface {
@@ -41,7 +42,8 @@ func (h *ProfileHandler) ProfilePage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.renderer.Page(w, http.StatusOK, "profile.html", map[string]any{
-		"User": user,
+		"User":           user,
+		"PasswordMinLen": h.auth.PasswordMinLen(),
 	})
 }
 

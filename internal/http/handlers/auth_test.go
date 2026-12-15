@@ -3,9 +3,11 @@ package handlers_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -30,7 +32,10 @@ type stubAuthService struct {
 	complResetFn func(context.Context, string, string) error
 	verifyFn     func(context.Context, string, app.DeviceMeta) (app.TokenResult, error)
 	resendFn     func(context.Context, uuid.UUID) error
+	minLen       int
 }
+
+func (s *stubAuthService) PasswordMinLen() int { return s.minLen }
 
 func (s *stubAuthService) Register(ctx context.Context, email, password string) (app.User, error) {
 	if s.registerFn != nil {
@@ -355,4 +360,66 @@ type handlerUserFetcher struct {
 
 func (f *handlerUserFetcher) GetByID(context.Context, uuid.UUID) (app.User, error) {
 	return f.user, f.err
+}
+
+// serveAuthPage drives a page handler of the real AuthHandler, with the
+// production templates, against a service configured with the given minimum.
+func serveAuthPage(t *testing.T, page func(*handlers.AuthHandler) http.HandlerFunc, target string, minLen int) string {
+	t.Helper()
+	h := handlers.NewAuthHandler(&stubAuthService{minLen: minLen}, productionRenderer(t), false, 0)
+	rr := httptest.NewRecorder()
+	page(h)(rr, httptest.NewRequest(http.MethodGet, target, nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rr.Code)
+	}
+	return rr.Body.String()
+}
+
+// inputsByName returns the attributes of every <input> on a page, by name.
+func inputsByName(t *testing.T, body string) map[string]map[string]string {
+	t.Helper()
+	byName := map[string]map[string]string{}
+	for _, tag := range authTags(body, "input") {
+		attrs := authAttrs(tag)
+		byName[attrs["name"]] = attrs
+	}
+	return byName
+}
+
+func TestRegisterPage_MinLengthFromService(t *testing.T) {
+	t.Parallel()
+	for _, n := range []int{12, 6} {
+		body := serveAuthPage(t, func(h *handlers.AuthHandler) http.HandlerFunc { return h.RegisterPage }, "/register", n)
+		pw := inputsByName(t, body)["password"]
+		if got := pw["minlength"]; got != strconv.Itoa(n) {
+			t.Errorf("min %d: minlength = %q", n, got)
+		}
+		if want := fmt.Sprintf(">Minimum %d characters</p>", n); !strings.Contains(body, want) {
+			t.Errorf("min %d: hint %q missing", n, want)
+		}
+	}
+}
+
+func TestResetPasswordPage_MinLengthFromService(t *testing.T) {
+	t.Parallel()
+	body := serveAuthPage(t, func(h *handlers.AuthHandler) http.HandlerFunc { return h.ResetPasswordPage }, "/reset-password?token=tok-123", 12)
+	inputs := inputsByName(t, body)
+	if got := inputs["password"]["minlength"]; got != "12" {
+		t.Errorf("password minlength = %q, want 12", got)
+	}
+	token := inputs["token"]
+	if token["value"] != "tok-123" {
+		t.Errorf("token value = %q, want tok-123", token["value"])
+	}
+	if _, ok := token["minlength"]; ok {
+		t.Error("token field must not carry minlength")
+	}
+}
+
+func TestLoginPage_PasswordHasNoMinLength(t *testing.T) {
+	t.Parallel()
+	body := serveAuthPage(t, func(h *handlers.AuthHandler) http.HandlerFunc { return h.LoginPage }, "/login", 12)
+	if _, ok := inputsByName(t, body)["password"]["minlength"]; ok {
+		t.Error("login password input must not carry minlength")
+	}
 }
