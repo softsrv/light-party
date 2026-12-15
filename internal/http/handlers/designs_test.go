@@ -492,9 +492,18 @@ func TestDesignEditorWorkspace(t *testing.T) {
 		unit := ref.require(t, "select", "data-reference-unit", "")
 		_, disabled := clear.attrs["disabled"]
 		if draw.attrs["aria-pressed"] != "false" || !disabled || length.attrs["type"] != "number" ||
-			length.attrs["step"] != "any" || length.attrs["value"] != "" || len(unit.children) != 2 ||
-			unit.children[0].attrs["value"] != "ft" || unit.children[1].attrs["value"] != "m" || unit.find("option", "selected", "") != nil {
-			t.Error("initial reference controls must allow drawing and entering an unset length in feet or metres")
+			length.attrs["step"] != "any" || length.attrs["value"] != "" || unit.find("option", "selected", "") != nil {
+			t.Error("initial reference controls must allow drawing and entering an unset length with no unit preselected")
+		}
+		var offered []string
+		for _, option := range unit.children {
+			if option.name != "option" || option.text != option.attrs["value"] {
+				t.Errorf("unit option %+v must be an option whose label is its value", option.attrs)
+			}
+			offered = append(offered, option.attrs["value"])
+		}
+		if !slices.Equal(offered, design.Units()) {
+			t.Errorf("unit select offers %v, want design.Units() %v", offered, design.Units())
 		}
 		picker := controls.require(t, "ul", "id", "light-picker")
 		if len(picker.children) != len(catalog.All()) {
@@ -680,6 +689,27 @@ func TestDesignEditorReferenceLine(t *testing.T) {
 			}
 			if line.attrs["stroke-dasharray"] != "6 4" || overlay.attrs["aria-hidden"] != "true" {
 				t.Error("reference guide must remain dashed and decorative")
+			}
+		})
+	}
+}
+
+// A saved reference's unit is the one option selected, for every unit the
+// design package lists; a hand-written ft/m option list cannot satisfy it.
+func TestDesignEditorSelectedUnit(t *testing.T) {
+	for _, unit := range design.Units() {
+		t.Run(unit, func(t *testing.T) {
+			ref := &design.Reference{Segment: design.Segment{X2: 0.5}, Length: 25, Unit: unit}
+			page := editorMarkup(t, renderEditorWith(t, app.EditorDesign{Reference: ref}, ""))
+			sel := page.require(t, "select", "data-reference-unit", "")
+			var selected []string
+			for _, option := range sel.children {
+				if _, ok := option.attrs["selected"]; ok {
+					selected = append(selected, option.attrs["value"])
+				}
+			}
+			if !slices.Equal(selected, []string{unit}) {
+				t.Errorf("selected options = %v, want only %q", selected, unit)
 			}
 		})
 	}
