@@ -278,6 +278,14 @@ func TestCIRunsAllTestsFixtures(t *testing.T) {
 		{"working-directory in workflow defaults", []byte("defaults:\n  run:\n    working-directory: cmd/app\njobs:\n  test:\n    steps:\n      - run: go test ./...\n"), false},
 		{"GOFLAGS in the job env", []byte("jobs:\n  test:\n    env:\n      GOFLAGS: -run=TestX\n    steps:\n      - run: go test ./...\n"), false},
 		{"GOFLAGS in the workflow env", []byte("env:\n  GOFLAGS: -short\njobs:\n  test:\n    steps:\n      - run: go test ./...\n"), false},
+		{"GOFLAGS in a workflow env after jobs:", []byte("jobs:\n  test:\n    steps:\n      - run: go test ./...\nenv:\n  GOFLAGS: -skip=^TestRepoFileSizes$\n"), false},
+		{"quoted GOFLAGS key in a step env", wf("      - env:\n          \"GOFLAGS\": -skip=X\n        run: go test ./...\n"), false},
+		{"single-quoted GOFLAGS key in a step env", wf("      - env:\n          'GOFLAGS': -skip=X\n        run: go test ./...\n"), false},
+		{"lower-case goflags", wf("      - env:\n          goflags: -short\n        run: go test ./...\n"), false},
+		{"GOENV in the job env", []byte("jobs:\n  test:\n    env:\n      GOENV: ./x.env\n    steps:\n      - run: go test ./...\n"), false},
+		{"GOENV in another job's env", []byte("jobs:\n  test:\n    steps:\n      - run: go test ./...\n  docker:\n    env:\n      GoEnv: x\n    steps:\n      - run: make\n"), false},
+		{"inline GOFLAGS on the run line", wf("      - run: GOFLAGS=-skip=X go test ./...\n"), false},
+		{"GOFLAGS in a comment", wf("      # GOFLAGS: -short\n      - run: go test ./...\n"), false},
 		{"working-directory in another job is not the test job's", []byte("jobs:\n  test:\n    steps:\n      - run: go test ./...\n  docker:\n    steps:\n      - working-directory: x\n        run: make\n"), true},
 	}
 	for _, c := range cases {

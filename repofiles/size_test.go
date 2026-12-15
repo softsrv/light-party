@@ -182,21 +182,26 @@ func presentFiles(files []string, stat func(string) (fs.FileInfo, error)) ([]str
 
 // ciRunsAllTests checks that the test job of the workflow runs `go test` over
 // every package: each go test step in the job matches goTestRunsAll's closed
-// grammar, no working-directory or GOFLAGS key (movingKeys) appears before
-// jobs: or anywhere in the test job, and no `if:` gates the job's steps. A go
-// test step it cannot interpret fails.
+// grammar, no working-directory key appears before jobs: or anywhere in the
+// test job, no `if:` gates the job's steps, and the text GOFLAGS or GOENV
+// (goFlagNames) appears nowhere in the file. A go test step it cannot
+// interpret fails. Go settings made outside the file (repository or
+// organisation variables, the runner's environment) are not seen.
 func ciRunsAllTests(workflow []byte) error {
+	if name, ok := goFlagName(workflow); ok {
+		return fmt.Errorf("the workflow mentions %s; it can change what go test runs, so it may not appear anywhere in the file", name)
+	}
 	top, _, _ := strings.Cut("\n"+string(workflow), "\njobs:\n")
-	if k, ok := movingKey(strings.Split(top, "\n")); ok {
-		return fmt.Errorf("the workflow sets %q outside the step; it changes what go test runs", k)
+	if k, ok := keyLine(strings.Split(top, "\n"), "working-directory"); ok {
+		return fmt.Errorf("the workflow sets %q outside the step; it changes what ./... means", k)
 	}
 	block, ok := jobBlock(string(workflow), "test")
 	if !ok {
 		return fmt.Errorf("no `test` job under jobs:")
 	}
 	blockLines := strings.Split(block, "\n")
-	if k, ok := movingKey(blockLines); ok {
-		return fmt.Errorf("the test job sets %q; it changes what go test runs", k)
+	if k, ok := keyLine(blockLines, "working-directory"); ok {
+		return fmt.Errorf("the test job sets %q; it changes what ./... means", k)
 	}
 	var found bool
 	for n, line := range blockLines {
@@ -295,16 +300,19 @@ func keyLine(lines []string, key string) (string, bool) {
 	return "", false
 }
 
-// movingKeys are the workflow keys that change what the go test step runs
-// without appearing in its run: line: a working-directory changes what ./...
-// means, and GOFLAGS can add -run, -short or -skip to every go command.
-var movingKeys = []string{"working-directory", "GOFLAGS"}
+// goFlagNames are the Go environment settings that change what every go
+// command runs without appearing in the step's run: line: GOFLAGS can add
+// -run, -short or -skip, and GOENV can point at a file that sets GOFLAGS.
+var goFlagNames = []string{"GOFLAGS", "GOENV"}
 
-// movingKey returns the first line among lines setting a movingKeys key.
-func movingKey(lines []string) (string, bool) {
-	for _, k := range movingKeys {
-		if t, ok := keyLine(lines, k); ok {
-			return t, true
+// goFlagName reports the first goFlagNames name found anywhere in the
+// workflow text, in any case: a key in any env scope, quoted or not, an
+// inline assignment on a run line, or a comment. No YAML scope is decided.
+func goFlagName(workflow []byte) (string, bool) {
+	text := strings.ToUpper(string(workflow))
+	for _, name := range goFlagNames {
+		if strings.Contains(text, name) {
+			return name, true
 		}
 	}
 	return "", false
