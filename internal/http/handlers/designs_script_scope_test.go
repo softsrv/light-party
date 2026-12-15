@@ -18,7 +18,6 @@ type scriptFile struct{ Path, Src string }
 // let/const, a parameter, a catch parameter or a function expression's name.
 type jsBinding struct {
 	name     string
-	isFunc   bool // a function declaration, the only kind checked for use
 	nsAlias  bool // a var bound to window.LightPartyEditor
 	uses     int
 	declared file.Position
@@ -159,9 +158,7 @@ func (w *scopeWalk) block(list []ast.Statement) {
 func (w *scopeWalk) stmts(list []ast.Statement) {
 	for _, s := range list { // function declarations are hoisted to their scope
 		if fd, ok := s.(*ast.FunctionDeclaration); ok {
-			b := w.declare(w.scope, fd.Function.Name)
-			b.isFunc = true
-			w.funcs = append(w.funcs, b)
+			w.funcs = append(w.funcs, w.declare(w.scope, fd.Function.Name)) // the only kind checked for use
 		}
 	}
 	for _, s := range list {
