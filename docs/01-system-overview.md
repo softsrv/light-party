@@ -54,7 +54,10 @@ Cross-cutting concerns live in middleware and are composed on the router.
 │
 ├── internal/
 │   ├── app/                     # Service layer — business logic and orchestration
-│   │   ├── auth_service.go      # Registration, email verification, login, logout, token issue/refresh, password reset/change
+│   │   ├── auth_service.go      # AuthService core: config, types, constructor, shutdown, background email sender
+│   │   ├── auth_registration.go # Registration, email verification, resend verification
+│   │   ├── auth_session.go      # Login, logout, token refresh, token pair issue
+│   │   ├── auth_password.go     # Password reset (capped per address), reset completion, password change
 │   │   ├── user_service.go      # User lookup, sessions (list, revoke), account deletion
 │   │   ├── photo_service.go     # Photo upload (limit, type sniff, size cap), list, open, delete
 │   │   ├── cleanup.go           # Daily expired-token cleanup job
