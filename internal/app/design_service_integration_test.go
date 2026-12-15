@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/softsrv/light-party/internal/app"
 	"github.com/softsrv/light-party/internal/db"
+	"github.com/softsrv/light-party/internal/design"
 	"github.com/softsrv/light-party/internal/storage"
 )
 
@@ -33,11 +35,11 @@ func seedDesignPhoto(t *testing.T, ctx context.Context, queries *db.Queries, use
 
 func createTestDesign(t *testing.T, ctx context.Context, svc *app.DesignService, photo db.Photo) app.Design {
 	t.Helper()
-	design, err := svc.Create(ctx, photo.UserID, photo.ID, uuid.New(), "Roofline")
+	created, err := svc.Create(ctx, photo.UserID, photo.ID, uuid.New(), "Roofline")
 	if err != nil {
 		t.Fatalf("create design: %v", err)
 	}
-	return design
+	return created
 }
 
 func TestIntegration_NewDesignPlacements(t *testing.T) {
@@ -97,16 +99,22 @@ func TestIntegration_DesignReferenceSchema(t *testing.T) {
 	queries := db.New(pool)
 	owner := seedUser(t, ctx, pool)
 	photo := seedDesignPhoto(t, ctx, queries, owner)
-	design := createTestDesign(t, ctx, app.NewDesignService(queries), photo)
+	row := createTestDesign(t, ctx, app.NewDesignService(queries), photo)
 
 	const update = `UPDATE designs SET (ref_x1, ref_y1, ref_x2, ref_y2, ref_length, ref_unit, photo_w, photo_h)
 		= ($3, $4, $5, $6, $7, $8, $9, $10) WHERE id = $1 AND user_id = $2`
 	const fieldCount = 8
 	fields := [fieldCount]string{"ref_x1", "ref_y1", "ref_x2", "ref_y2", "ref_length", "ref_unit", "photo_w", "photo_h"}
-	valid := [fieldCount]any{0.0, 0.25, 1.0, 0.25, 7.62, "m", int32(1200), int32(800)}
+	const (
+		minLength = float64(design.MinReferenceLength)
+		maxLength = float64(design.MaxReferenceLength)
+		minPixels = int32(design.MinPhotoDimension)
+		maxPixels = int32(design.MaxPhotoDimension)
+	)
+	valid := [fieldCount]any{0.0, 0.25, 1.0, 0.25, 7.62, design.Metres, int32(1200), int32(800)}
 	apply := func(t *testing.T, values [fieldCount]any, wantViolation bool) {
 		t.Helper()
-		args := append([]any{design.ID, owner}, values[:]...)
+		args := append([]any{row.ID, owner}, values[:]...)
 		tag, err := pool.Exec(ctx, update, args...)
 		if wantViolation {
 			var pgErr *pgconn.PgError
@@ -121,11 +129,47 @@ func TestIntegration_DesignReferenceSchema(t *testing.T) {
 	}
 
 	t.Run("complete metres", func(t *testing.T) { apply(t, valid, false) })
-	t.Run("complete feet at lower bounds", func(t *testing.T) {
-		apply(t, [fieldCount]any{1.0, 0.0, 0.0, 1.0, 0.000001, "ft", int32(1), int32(1)}, false)
+	t.Run("complete at lower bounds", func(t *testing.T) {
+		apply(t, [fieldCount]any{1.0, 0.0, 0.0, 1.0, minLength, design.Feet, minPixels, minPixels}, false)
 	})
 	t.Run("complete at upper bounds", func(t *testing.T) {
-		apply(t, [fieldCount]any{0.0, 1.0, 1.0, 0.0, 1e9, "m", int32(1000000), int32(1000000)}, false)
+		apply(t, [fieldCount]any{0.0, 1.0, 1.0, 0.0, maxLength, design.Metres, maxPixels, maxPixels}, false)
+	})
+	for _, unit := range design.Units() {
+		t.Run("listed_unit/"+unit, func(t *testing.T) {
+			ok := valid
+			ok[5] = unit
+			apply(t, ok, false)
+		})
+	}
+	t.Run("constraint_equals_go_definition", func(t *testing.T) {
+		// Postgres renders the Go-built predicate on a scratch table with the
+		// same column types; the migrated constraint's whole definition must
+		// equal it, so any extra unit, branch or changed bound fails.
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatalf("begin: %v", err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		_, err = tx.Exec(ctx, `CREATE TEMP TABLE designs_reference_expected (
+			ref_x1 DOUBLE PRECISION, ref_y1 DOUBLE PRECISION, ref_x2 DOUBLE PRECISION, ref_y2 DOUBLE PRECISION,
+			ref_length DOUBLE PRECISION, ref_unit TEXT, photo_w INTEGER, photo_h INTEGER,
+			CONSTRAINT designs_reference_check CHECK (`+goReferenceCheck()+`)) ON COMMIT DROP`)
+		if err != nil {
+			t.Fatalf("render Go-built check %s: %v", goReferenceCheck(), err)
+		}
+		const defOf = `SELECT pg_get_constraintdef(oid) FROM pg_constraint
+			WHERE conname = 'designs_reference_check' AND conrelid = $1::text::regclass`
+		var migrated, expected string
+		if err := tx.QueryRow(ctx, defOf, "designs").Scan(&migrated); err != nil {
+			t.Fatalf("read migrated designs_reference_check: %v", err)
+		}
+		if err := tx.QueryRow(ctx, defOf, "designs_reference_expected").Scan(&expected); err != nil {
+			t.Fatalf("read Go-built designs_reference_check: %v", err)
+		}
+		if migrated != expected {
+			t.Fatalf("migrated designs_reference_check differs from scale.go's bounds and units:\nmigrated %s\n  Go     %s", migrated, expected)
+		}
 	})
 	for i, field := range fields {
 		t.Run("missing/"+field, func(t *testing.T) {
@@ -144,20 +188,24 @@ func TestIntegration_DesignReferenceSchema(t *testing.T) {
 		})
 	}
 	t.Run("length_range", func(t *testing.T) {
-		for _, v := range []float64{0, -1, math.Nextafter(0.000001, 0), math.Nextafter(1e9, math.Inf(1)), math.Inf(-1), math.Inf(1), math.NaN()} {
+		for _, v := range []float64{0, -1, math.Nextafter(minLength, 0), math.Nextafter(maxLength, math.Inf(1)), math.Inf(-1), math.Inf(1), math.NaN()} {
 			bad := valid
 			bad[4] = v
 			apply(t, bad, true)
 		}
 	})
 	t.Run("unsupported_unit", func(t *testing.T) {
+		const unsupported = "cm"
+		if slices.Contains(design.Units(), unsupported) {
+			t.Fatalf("%q is listed in design.Units(); pick an unlisted unit for this case", unsupported)
+		}
 		bad := valid
-		bad[5] = "cm"
+		bad[5] = unsupported
 		apply(t, bad, true)
 	})
 	for i := 6; i < fieldCount; i++ {
 		t.Run("pixel_dimension_range/"+fields[i], func(t *testing.T) {
-			for _, v := range []int32{0, -1, 1000001} {
+			for _, v := range []int32{minPixels - 1, maxPixels + 1} {
 				bad := valid
 				bad[i] = v
 				apply(t, bad, true)
@@ -208,13 +256,13 @@ func TestIntegration_DesignAccountDeletion(t *testing.T) {
 		{design: deletedDesign, want: false},
 		{design: remainingDesign, want: true},
 	} {
-		var user, photo, design bool
-		err := pool.QueryRow(ctx, rowsExist, tc.design.UserID, tc.design.PhotoID, tc.design.ID).Scan(&user, &photo, &design)
+		var user, photo, designExists bool
+		err := pool.QueryRow(ctx, rowsExist, tc.design.UserID, tc.design.PhotoID, tc.design.ID).Scan(&user, &photo, &designExists)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if user != tc.want || photo != tc.want || design != tc.want {
-			t.Errorf("user %s: user/photo/design exist = %t/%t/%t, want all %t", tc.design.UserID, user, photo, design, tc.want)
+		if user != tc.want || photo != tc.want || designExists != tc.want {
+			t.Errorf("user %s: user/photo/design exist = %t/%t/%t, want all %t", tc.design.UserID, user, photo, designExists, tc.want)
 		}
 	}
 }
