@@ -47,7 +47,7 @@
           <div class="relative">
             <input id="new_password" name="new_password" type="password" required
                    class="input w-full pr-10"
-                   autocomplete="new-password" />
+                   autocomplete="new-password" minlength="{{.PasswordMinLen}}" />
             <button type="button" aria-label="Toggle new password visibility"
                     data-toggle-pwd="new_password"
                     class="absolute inset-y-0 right-0 flex items-center px-3 text-base-content/40 hover:text-base-content">

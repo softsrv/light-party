@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"sort"
@@ -1443,8 +1444,8 @@ func TestServiceMethods(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(methods["PhotoService"]) != 5 || len(methods["UserService"]) != 4 || len(methods["AuthService"]) != 10 {
-		t.Errorf("service methods = %v; this test expects 10 Auth, 4 User, 5 Photo", methods)
+	if len(methods["PhotoService"]) != 7 || len(methods["UserService"]) != 4 || len(methods["AuthService"]) != 11 {
+		t.Errorf("service methods = %v; this test expects 11 Auth, 4 User, 7 Photo", methods)
 	}
 	for name, doc := range map[string]string{
 		"DeleteAccount dropped":                     revert(t, real, "  └── DeleteAccount(ctx, userID) → error ", "  └── Remove(ctx, userID) → error "),
@@ -1473,16 +1474,43 @@ func TestServiceMethods(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fsys := fstest.MapFS{"internal/app/user_service.go": {Data: append(src, []byte("\nfunc (s *UserService) Delete(ctx context.Context) error { return nil }\n")...)}}
-	for _, rel := range []string{"internal/app/auth_service.go", "internal/app/photo_service.go"} {
-		b, err := os.ReadFile(filepath.Join("..", rel))
+	// The fixture holds every non-test .go file of internal/app, wherever a
+	// service's methods live; user_service.go is the one file mutated.
+	fsys := fstest.MapFS{}
+	entries, err := os.ReadDir("../internal/app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") || name == "user_service.go" {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join("..", "internal/app", name))
 		if err != nil {
 			t.Fatal(err)
 		}
-		fsys[rel] = &fstest.MapFile{Data: b}
+		fsys["internal/app/"+name] = &fstest.MapFile{Data: b}
 	}
-	if err := checkServiceMethods(real, fsys); err == nil {
-		t.Error("UserService.Delete added without a doc line: check passed, want failure")
+	fsys["internal/app/user_service.go"] = &fstest.MapFile{Data: src}
+	// The fixture is not partial: it declares the same methods as the repo.
+	full, err := serviceMethods(fsys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(full, methods) {
+		t.Fatalf("fixture methods = %v; repo methods = %v", full, methods)
+	}
+	if err := checkServiceMethods(real, fsys); err != nil {
+		t.Fatalf("control: unmutated fixture: %v", err)
+	}
+	fsys["internal/app/user_service.go"] = &fstest.MapFile{Data: append(src, []byte("\nfunc (s *UserService) Delete(ctx context.Context) error { return nil }\n")...)}
+	err = checkServiceMethods(real, fsys)
+	if err == nil {
+		t.Fatal("UserService.Delete added without a doc line: check passed, want failure")
+	}
+	if !strings.Contains(err.Error(), "UserService") || !strings.Contains(err.Error(), "Delete") {
+		t.Errorf("UserService.Delete added: error %q does not name UserService and Delete", err)
 	}
 }
 

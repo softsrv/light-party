@@ -93,6 +93,7 @@ var boundaryAllowed = map[string]bool{
 	"Services (`internal/app/`) orchestrate: validate business rules and call repository functions.": true,
 	"Blob storage (`internal/storage/`) holds the photo bytes, outside Postgres.":                    true,
 	"Cross-cutting concerns live in middleware and are composed on the router.":                      true,
+	"A validation rule (a bound, an enum or an allow-list) is defined once, in Go; templates, JS, tests and other layers read it from there or are checked against it by a test, never repeating it by hand.": true,
 }
 
 // boundaryDiagram is the content of the one code block the section may hold.

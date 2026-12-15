@@ -45,6 +45,11 @@ type designEditorPage struct {
 	Lights []catalog.Light
 	// MaxPlacements is the most lights a layout may hold; the script stops there.
 	MaxPlacements int
+	// Units is the reference-unit select's options, in order, from the
+	// design package that validates them; SelectedUnit is the saved
+	// reference's unit, empty when the design has none.
+	Units        []string
+	SelectedUnit string
 	// LayoutJSON is the saved layout the editor script starts from, in the
 	// same shape the save route accepts.
 	LayoutJSON    string
@@ -285,15 +290,18 @@ func (h *DesignHandler) Editor(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var line *design.Segment
+	var selectedUnit string
 	if ref := owned.Reference; ref != nil {
 		line = &design.Segment{X1: ref.X1 * 100, Y1: ref.Y1 * 100, X2: ref.X2 * 100, Y2: ref.Y2 * 100}
+		selectedUnit = ref.Unit
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	h.renderer.Page(w, http.StatusOK, "designs/editor.html", designEditorPage{
 		User: user, Design: owned, Marks: placementMarks(layout),
 		Shopping:      newShoppingView(owned.Shopping, h.amazonTag),
 		ReferenceJSON: string(refJSON), EstimatesJSON: string(estimatesJSON), ReferenceLine: line,
-		Lights: catalog.All(), MaxPlacements: app.MaxDesignPlacements, LayoutJSON: string(layoutJSON),
+		Lights: catalog.All(), MaxPlacements: app.MaxDesignPlacements,
+		Units: design.Units(), SelectedUnit: selectedUnit, LayoutJSON: string(layoutJSON),
 		Geometry: editorMarkGeometry, GeometryJSON: string(geometryJSON),
 	})
 }

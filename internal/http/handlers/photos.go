@@ -26,6 +26,8 @@ type photoServicer interface {
 	Open(ctx context.Context, userID, photoID uuid.UUID) (app.Photo, io.ReadCloser, error)
 	Delete(ctx context.Context, userID, photoID uuid.UUID) error
 	MaxBytes() int64
+	PhotoAccept() string
+	PhotoTypesLabel() string
 }
 
 // PhotoHandler serves the dashboard and the photo upload/view/delete endpoints.
@@ -56,6 +58,10 @@ func (h *PhotoHandler) Dashboard(w http.ResponseWriter, r *http.Request) {
 		"User":   user,
 		"Photos": photos,
 		"MaxMB":  h.photos.MaxBytes() >> 20,
+		// The upload input's accept attribute and help text come from the
+		// photo service's allow-list.
+		"PhotoAccept": h.photos.PhotoAccept(),
+		"PhotoTypes":  h.photos.PhotoTypesLabel(),
 	})
 }
 
@@ -73,7 +79,7 @@ func (h *PhotoHandler) Upload(w http.ResponseWriter, r *http.Request) {
 
 	_, err := h.uploadFirstPhoto(r, user.ID)
 	if err != nil {
-		msg, status := uploadErrorMessage(err, h.photos.MaxBytes())
+		msg, status := uploadErrorMessage(err, h.photos.MaxBytes(), h.photos.PhotoTypesLabel())
 		if status == http.StatusInternalServerError {
 			slog.ErrorContext(r.Context(), "upload photo", "user_id", user.ID, "error", err)
 		}
@@ -112,7 +118,7 @@ func (h *PhotoHandler) uploadFirstPhoto(r *http.Request, userID uuid.UUID) (app.
 
 var errNoPhoto = errors.New("no photo in request")
 
-func uploadErrorMessage(err error, maxBytes int64) (string, int) {
+func uploadErrorMessage(err error, maxBytes int64, photoTypes string) (string, int) {
 	var maxErr *http.MaxBytesError
 	switch {
 	case errors.Is(err, errNoPhoto):
@@ -120,7 +126,7 @@ func uploadErrorMessage(err error, maxBytes int64) (string, int) {
 	case errors.Is(err, app.ErrPhotoTooLarge), errors.As(err, &maxErr):
 		return "That photo is too large. The limit is " + strconv.FormatInt(maxBytes>>20, 10) + " MB.", http.StatusRequestEntityTooLarge
 	case errors.Is(err, app.ErrPhotoUnsupported):
-		return "Photos must be JPEG, PNG, or WebP images.", http.StatusUnsupportedMediaType
+		return "Photos must be " + photoTypes + " images.", http.StatusUnsupportedMediaType
 	case errors.Is(err, app.ErrPhotoLimitReached):
 		return "You've reached the photo limit. Delete a photo to upload another.", http.StatusConflict
 	default:
