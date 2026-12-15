@@ -68,6 +68,8 @@ graph TD
 
 The HTTP layer depends on app-owned domain types; database row types stay in the service and repository layers.
 
+A validation rule (a bound, an enum or an allow-list) is defined once, in Go. Templates, JS, tests and other layers read it from there or are checked against it by a test; they never repeat it by hand. For example, the password minimum is `PASSWORD_MIN_LENGTH`, read by `AuthService.PasswordMinLen()`, and the register, reset-password and profile forms take their `minlength` from it.
+
 ### Key packages
 
 | Package | Purpose |
