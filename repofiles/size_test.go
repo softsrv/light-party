@@ -32,11 +32,9 @@ const gitTimeout = 30 * time.Second
 // anyway or is gone fails the guard until the entry is deleted. A listed file
 // is exempt from the limit, not from growing; do not add to this list.
 var exceptions = []string{
-	"buildpins/pins_test.go",
 	"docs/docs_test.go",
 	"internal/http/handlers/designs_test.go",
 	"internal/http/handlers/domain_templates_test.go",
-	"internal/http/router_test.go",
 	"web/static/js/design-editor.js",
 }
 
