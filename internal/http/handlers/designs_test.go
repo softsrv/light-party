@@ -515,6 +515,14 @@ func TestDesignEditorWorkspace(t *testing.T) {
 			if _, deferred := script.attrs["defer"]; !deferred {
 				t.Errorf("%s is not deferred", name)
 			}
+			// async (or a module type) makes the browser ignore defer and run
+			// the script as soon as it arrives, out of document order.
+			if _, async := script.attrs["async"]; async {
+				t.Errorf("%s is async, so it may run before the script it depends on", name)
+			}
+			if typ, ok := script.attrs["type"]; ok && typ != "text/javascript" {
+				t.Errorf("%s has type=%q; it must be a classic script", name, typ)
+			}
 			if prev != nil && (script.parent != prev.parent || slices.Index(script.parent.children, prev) >= slices.Index(script.parent.children, script)) {
 				t.Errorf("%s must come after the script before it, under the same parent", name)
 			}
