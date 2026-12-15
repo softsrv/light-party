@@ -3,178 +3,13 @@ package handlers_test
 import (
 	"fmt"
 	"io/fs"
-	"reflect"
 	"slices"
 	"sort"
 	"strings"
 	"testing"
 
-	"github.com/dop251/goja/ast"
-	"github.com/dop251/goja/parser"
-
 	"github.com/softsrv/light-party/web"
 )
-
-// namespaceName is the object the editor scripts publish to each other on.
-const namespaceName = "LightPartyEditor"
-
-type scriptFile struct{ Path, Src string }
-
-// scriptFacts is what one script's syntax tree says about names: the
-// functions it declares, how often code (never a comment or string) refers to
-// each name, and what it publishes on, and reads from, window.LightPartyEditor.
-type scriptFacts struct {
-	path      string
-	declared  []string
-	refs      map[string]int
-	published []string
-	members   map[string]bool // members of the namespace this script reads
-}
-
-type dotUse struct {
-	left ast.Expression
-	name string
-	node *ast.DotExpression
-}
-
-// astWalk collects a script's facts over goja's syntax tree. goja has no
-// walker, so it follows every exported field of every node by reflection: a
-// node type this walk has never heard of is still reached.
-type astWalk struct {
-	declared []string
-	refs     map[string]int
-	stack    []string // names of the function declarations being read
-	seen     map[any]bool
-	aliases  map[string]bool // vars bound to window.LightPartyEditor
-	dots     []dotUse
-	targets  map[*ast.DotExpression]bool // dots that are assigned to
-}
-
-// skipFields hold hoisted copies of declarations, source text or file data,
-// never code to read.
-var skipFields = map[string]bool{"DeclarationList": true, "File": true, "Source": true}
-
-func (w *astWalk) ref(name string) {
-	if !slices.Contains(w.stack, name) { // a function calling itself is not a use
-		w.refs[name]++
-	}
-}
-
-func isNamespaceDot(e ast.Expression) bool {
-	d, ok := e.(*ast.DotExpression)
-	if !ok || d.Identifier.Name.String() != namespaceName {
-		return false
-	}
-	left, ok := d.Left.(*ast.Identifier)
-	return ok && left.Name.String() == "window"
-}
-
-// node handles the node types that name things; it reports whether it
-// walked the node's children itself.
-func (w *astWalk) node(p any) bool {
-	switch n := p.(type) {
-	case *ast.Identifier:
-		w.ref(n.Name.String())
-	case *ast.DotExpression:
-		// The property after the dot is a member name, never a variable.
-		w.dots = append(w.dots, dotUse{n.Left, n.Identifier.Name.String(), n})
-		w.visit(reflect.ValueOf(n.Left))
-	case *ast.AssignExpression:
-		if d, ok := n.Left.(*ast.DotExpression); ok {
-			w.targets[d] = true
-		}
-		return false
-	case *ast.FunctionDeclaration:
-		name := n.Function.Name.Name.String()
-		w.declared = append(w.declared, name)
-		w.stack = append(w.stack, name)
-		w.visit(reflect.ValueOf(n.Function.ParameterList))
-		w.visit(reflect.ValueOf(n.Function.Body))
-		w.stack = w.stack[:len(w.stack)-1]
-	case *ast.FunctionLiteral: // a function expression's own name is a declaration, not a use
-		w.visit(reflect.ValueOf(n.ParameterList))
-		w.visit(reflect.ValueOf(n.Body))
-	case *ast.Binding: // a bound name is a declaration, not a use
-		if id, ok := n.Target.(*ast.Identifier); ok {
-			if isNamespaceDot(n.Initializer) {
-				w.aliases[id.Name.String()] = true
-			}
-		} else {
-			w.visit(reflect.ValueOf(n.Target))
-		}
-		w.visit(reflect.ValueOf(n.Initializer))
-	case *ast.CatchStatement:
-		if _, ok := n.Parameter.(*ast.Identifier); !ok {
-			w.visit(reflect.ValueOf(n.Parameter))
-		}
-		w.visit(reflect.ValueOf(n.Body))
-	case *ast.PropertyKeyed: // `{key: value}`: the key is a name, not a variable
-		if _, bare := n.Key.(*ast.Identifier); !bare || n.Computed {
-			w.visit(reflect.ValueOf(n.Key))
-		}
-		w.visit(reflect.ValueOf(n.Value))
-	case *ast.LabelledStatement:
-		w.visit(reflect.ValueOf(n.Statement))
-	case *ast.BranchStatement, *ast.MetaProperty:
-	default:
-		return false
-	}
-	return true
-}
-
-func (w *astWalk) visit(v reflect.Value) {
-	switch v.Kind() {
-	case reflect.Interface:
-		if !v.IsNil() {
-			w.visit(v.Elem())
-		}
-	case reflect.Pointer:
-		if v.IsNil() || w.seen[v.Interface()] {
-			return
-		}
-		w.seen[v.Interface()] = true
-		if !w.node(v.Interface()) {
-			w.visit(v.Elem())
-		}
-	case reflect.Struct:
-		if id, ok := v.Interface().(ast.Identifier); ok { // a shorthand property `{name}`
-			w.ref(id.Name.String())
-			return
-		}
-		for i := range v.NumField() {
-			if f := v.Type().Field(i); f.IsExported() && !skipFields[f.Name] {
-				w.visit(v.Field(i))
-			}
-		}
-	case reflect.Slice:
-		for i := range v.Len() {
-			w.visit(v.Index(i))
-		}
-	}
-}
-
-// analyzeScript parses one script and reads its facts.
-func analyzeScript(f scriptFile) (scriptFacts, error) {
-	prog, err := parser.ParseFile(nil, f.Path, f.Src, 0)
-	if err != nil {
-		return scriptFacts{}, fmt.Errorf("%s does not parse: %w", f.Path, err)
-	}
-	w := &astWalk{refs: map[string]int{}, seen: map[any]bool{}, aliases: map[string]bool{}, targets: map[*ast.DotExpression]bool{}}
-	w.visit(reflect.ValueOf(prog))
-	facts := scriptFacts{path: f.Path, declared: w.declared, refs: w.refs, members: map[string]bool{}}
-	for _, d := range w.dots {
-		id, isAlias := d.left.(*ast.Identifier)
-		if !isNamespaceDot(d.left) && !(isAlias && w.aliases[id.Name.String()]) {
-			continue
-		}
-		if w.targets[d.node] {
-			facts.published = append(facts.published, d.name)
-		} else {
-			facts.members[d.name] = true
-		}
-	}
-	return facts, nil
-}
 
 // deadScriptCode returns one message per piece of dead code in the scripts: a
 // function its own file never refers to in code, or a member published on
@@ -184,17 +19,14 @@ func deadScriptCode(scripts []scriptFile) []string {
 	var out []string
 	var all []scriptFacts
 	for _, s := range scripts {
-		facts, err := analyzeScript(s)
-		if err != nil {
-			out = append(out, err.Error())
-			continue
-		}
+		facts, errs := analyzeScript(s)
+		out = append(out, errs...)
 		all = append(all, facts)
 	}
 	for _, f := range all {
-		for _, name := range f.declared {
-			if f.refs[name] == 0 {
-				out = append(out, fmt.Sprintf("%s: function %s is never referenced in code", f.path, name))
+		for _, fn := range f.funcs {
+			if fn.uses == 0 {
+				out = append(out, fmt.Sprintf("%s: function %s is never referenced in code (declared at %s)", f.path, fn.name, fn.declared))
 			}
 		}
 		for _, name := range f.published {
@@ -230,11 +62,11 @@ func TestDesignEditorScriptsHaveNoDeadCode(t *testing.T) {
 	published := map[string]bool{}
 	var declared int
 	for _, s := range scripts {
-		facts, err := analyzeScript(s)
-		if err != nil {
-			t.Fatal(err)
+		facts, errs := analyzeScript(s)
+		if len(errs) > 0 {
+			t.Fatal(errs)
 		}
-		declared += len(facts.declared)
+		declared += len(facts.funcs)
 		for _, name := range facts.published {
 			published[name] = true
 		}
@@ -282,6 +114,32 @@ func TestDeadScriptCodeBadFixtures(t *testing.T) {
 			{"a.js", "window.LightPartyEditor.mine = 1;"},
 			{"b.js", "var other = {}; other.mine; window.Elsewhere.mine;"},
 		}, []string{"a.js: LightPartyEditor.mine is published but no other script uses it"}},
+		{"a parameter of the same name does not use the function", []scriptFile{{"a.js", "function idle() {} [1].map(function (idle) { return idle; });"}},
+			[]string{"a.js: function idle is never referenced in code"}},
+		{"a var, catch or let of the same name does not use the function", []scriptFile{{"a.js",
+			"function idle() {} function f() { var idle = 1; return idle; } try {} catch (idle) { idle; } { let idle = 2; idle; } f();"}},
+			[]string{"a.js: function idle is never referenced in code"}},
+		{"a call from an inner scope reaches the hoisted declaration", []scriptFile{{"a.js",
+			"function f() { if (true) { for (var i = 0; i < 1; i++) { g(); } } } function g() {} f();"}}, nil},
+		{"a read through a shadow of the alias is not a use", []scriptFile{
+			{"a.js", "window.LightPartyEditor.idle = 1;"},
+			{"b.js", "var ns = window.LightPartyEditor; function f(ns) { return ns.idle; } f({});"},
+		}, []string{"a.js: LightPartyEditor.idle is published but no other script uses it"}},
+		{"an alias of another object is not the namespace", []scriptFile{
+			{"a.js", "window.LightPartyEditor.idle = 1;"},
+			{"b.js", "var ns = window.Elsewhere; ns.idle;"},
+		}, []string{"a.js: LightPartyEditor.idle is published but no other script uses it"}},
+		{"a key of an object assigned to the namespace is published", []scriptFile{
+			{"a.js", "window.LightPartyEditor = { idle: 1, used: 2 };"},
+			{"b.js", "window.LightPartyEditor.used;"},
+		}, []string{"a.js: LightPartyEditor.idle is published but no other script uses it"}},
+		{"a key of a || default assigned to the namespace is published", []scriptFile{
+			{"a.js", "window.LightPartyEditor = window.LightPartyEditor || { idle: 1 };"},
+		}, []string{"a.js: LightPartyEditor.idle is published but no other script uses it"}},
+		{"unsupported syntax is rejected, not skipped", []scriptFile{{"a.js", "var f = (x) => x; f(1);"}},
+			[]string{"a.js: unsupported syntax *ast.ArrowFunctionLiteral at a.js:1:9"}},
+		{"a shorthand property is rejected", []scriptFile{{"a.js", "var idle = 1; var o = { idle }; o;"}},
+			[]string{"a.js: unsupported syntax *ast.PropertyShort"}},
 		{"a script that does not parse", []scriptFile{{"a.js", "function ("}},
 			[]string{"a.js does not parse: "}},
 	} {
