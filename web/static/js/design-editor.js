@@ -8,7 +8,6 @@
   'use strict';
 
   var SVG_NS = 'http://www.w3.org/2000/svg';
-  var SAVE_TIMEOUT_MS = 10000;
 
   var root = document.getElementById('design-editor');
   if (!root) return;
@@ -29,7 +28,6 @@
   var referenceStatus = root.querySelector('[data-reference-status]');
   var estimatesStatus = root.querySelector('[data-estimates-status]');
   var estimatesList = root.querySelector('[data-run-estimates]');
-  var previewTimer, activePreview, activeShopping;
   var drawing = false, referenceGesture = null;
   var pickerItems = Array.prototype.slice.call(root.querySelectorAll('[data-picker-item]'));
 
@@ -78,6 +76,25 @@
     return;
   }
 
+  // The session and sync scripts (design-session.js and design-sync.js,
+  // loaded before this file) own every request: the draft payloads, the
+  // unload guard, the estimates, the shopping list and Save. They get the
+  // elements and the state here and give back queuePreview and save. A page
+  // that did not load them leaves Save off.
+  var editorNs = window.LightPartyEditor;
+  if (!editorNs || !editorNs.session || !editorNs.createSync) {
+    saveButton.disabled = true;
+    showStatus('Could not load the editor scripts. Reload the page.', false);
+    return;
+  }
+  var sync = editorNs.createSync({
+    root: root, state: state, saveButton: saveButton,
+    lengthInput: lengthInput, unitInput: unitInput,
+    estimatesStatus: estimatesStatus, estimatesList: estimatesList,
+    saveUrl: saveUrl, previewUrl: previewUrl, shoppingUrl: shoppingUrl,
+    showStatus: showStatus
+  });
+
   function deleteOffset(p) { return marks.deleteOffset(p, geom); }
   var isDot = marks.isDot;
 
@@ -115,7 +132,7 @@
   function markChanged() {
     state.revision++;
     showStatus('Unsaved changes.', true);
-    queuePreview();
+    sync.queuePreview();
   }
 
   function paintReference(line) {
@@ -440,240 +457,6 @@
     }
   });
 
-  function placementsOnScreen() {
-    return state.placements.map(function (p) {
-      return { light_id: p.light_id, x1: p.x1, y1: p.y1, x2: p.x2, y2: p.y2 };
-    });
-  }
-
-  // The reference line, length and unit the editor shows; null when none.
-  function referenceOnScreen() {
-    return state.reference ? Object.assign({}, state.reference, { length: lengthInput.valueAsNumber, unit: unitInput.value }) : null;
-  }
-
-  // Save omits an untouched calibration, so the stored one is preserved; null
-  // is sent only for an explicit clear.
-  function saveBody() {
-    var draft = { placements: placementsOnScreen() };
-    if (state.referenceChanged) draft.reference = referenceOnScreen();
-    return JSON.stringify(draft);
-  }
-
-  // Every request that measures the draft (run estimates and the shopping
-  // list) sends the complete draft on screen: the reference is always present,
-  // null when the editor shows none, so a reference saved from another tab is
-  // never measured against in place of the one on screen.
-  function previewBody() {
-    return JSON.stringify({ placements: placementsOnScreen(), reference: referenceOnScreen() });
-  }
-
-  // sessionFetch is the one way this editor calls the server. The access
-  // cookie lives 15 minutes; once it expires the auth middleware answers 303
-  // to /login, which redirect: 'manual' shows here as an opaqueredirect.
-  // sessionFetch then renews the session once through POST /auth/refresh (the
-  // endpoint app.js uses for HTMX requests) and retries the request once. It
-  // hands back the opaqueredirect only when the refresh itself fails, so the
-  // caller says the session ended. Concurrent callers share one refresh.
-  var refreshing = null;
-  function refreshSession() {
-    if (!refreshing) {
-      var controller = new AbortController();
-      var timer = setTimeout(function () { controller.abort(); }, SAVE_TIMEOUT_MS);
-      refreshing = fetch('/auth/refresh', {
-        method: 'POST', redirect: 'manual', credentials: 'same-origin', signal: controller.signal
-      }).then(function (res) { return res.ok; }, function () { return false; })
-        .then(function (ok) { clearTimeout(timer); refreshing = null; return ok; });
-    }
-    return refreshing;
-  }
-
-  async function sessionFetch(url, opts) {
-    var res = await fetch(url, opts);
-    if (res.type !== 'opaqueredirect') return res;
-    if (!(await refreshSession())) return res;
-    return fetch(url, opts);
-  }
-
-  // The layout lives only on this page until a Save returns 204. Signing in
-  // again in this tab would navigate away and drop it, so the session-ended
-  // messages send the user to another tab, and leaving with unsaved edits asks
-  // first.
-  var savedRevision = 0;
-  window.addEventListener('beforeunload', function (evt) {
-    if (state.revision === savedRevision) return;
-    evt.preventDefault();
-    evt.returnValue = '';
-  });
-
-  function showEstimates(estimates, message) {
-    estimatesList.replaceChildren();
-    estimatesStatus.textContent = message;
-    estimates.forEach(function (m) {
-      var item = document.createElement('li');
-      item.className = 'list-decimal list-inside';
-      var length = Number(m.length.toPrecision(6));
-      item.textContent = length + ' ' + m.unit + ' · ' + m.strands + (m.strands === 1 ? ' strand' : ' strands');
-      estimatesList.appendChild(item);
-    });
-  }
-
-  // The shopping list is the server's fragment for the draft on screen: this
-  // script only swaps it in. It counts no strands and sums no lengths.
-  // markShoppingStale is the one way the list is left unrefreshed: it drops the
-  // rows, which no longer match the draft, and says so. The status element is
-  // looked up each time because every swap replaces the section.
-  function markShoppingStale(message) {
-    var section = root.querySelector('[data-shopping-list]');
-    if (!section) return;
-    var rows = section.querySelector('[data-shopping-rows]');
-    if (rows) rows.remove();
-    var note = section.querySelector('[data-shopping-status]');
-    if (!note) {
-      note = document.createElement('p');
-      note.setAttribute('data-shopping-status', '');
-      note.setAttribute('role', 'status');
-      note.className = 'text-sm';
-      section.appendChild(note);
-    }
-    note.textContent = message;
-  }
-
-  async function refreshShopping() {
-    if (activeShopping) activeShopping.abort();
-    var controller = new AbortController();
-    activeShopping = controller;
-    var revision = state.revision;
-    var timer = setTimeout(function () { controller.abort(); }, SAVE_TIMEOUT_MS);
-    var fragment = '', message = '';
-    try {
-      var res = await sessionFetch(shoppingUrl, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: previewBody(),
-        redirect: 'manual', credentials: 'same-origin', signal: controller.signal
-      });
-      if (res.type === 'opaqueredirect') {
-        message = 'The shopping list is out of date. Your session ended; sign in again in another tab.';
-      } else if (res.ok) {
-        fragment = await res.text();
-      } else {
-        message = 'The shopping list is out of date. It could not be refreshed.';
-      }
-    } catch (_) {
-      message = 'The shopping list is out of date. Check your connection and try again.';
-    } finally {
-      clearTimeout(timer);
-    }
-    // A newer edit aborted this request and owns the list now.
-    if (activeShopping !== controller) return;
-    activeShopping = null;
-    // A slow reply must never replace the list for a newer draft.
-    if (revision !== state.revision) return;
-    var section = root.querySelector('[data-shopping-list]');
-    var holder = document.createElement('template');
-    holder.innerHTML = fragment;
-    var fresh = holder.content.querySelector('[data-shopping-list]');
-    if (section && fresh) {
-      section.replaceWith(fresh);
-    } else {
-      markShoppingStale(message || 'The shopping list is out of date. It could not be refreshed.');
-    }
-  }
-
-  function queuePreview() {
-    clearTimeout(previewTimer);
-    if (activePreview) activePreview.abort();
-    if (activeShopping) { activeShopping.abort(); activeShopping = null; }
-    if (!state.reference) {
-      showEstimates([], 'Set one reference measurement to see lengths and strand counts.');
-      previewTimer = setTimeout(refreshShopping, 250);
-    } else if (!Number.isFinite(lengthInput.valueAsNumber)) {
-      showEstimates([], 'Enter the real length of the reference line.');
-      markShoppingStale('The shopping list is out of date. Enter the real length of the reference line.');
-    } else {
-      showEstimates([], 'Updating estimates…');
-      previewTimer = setTimeout(preview, 250);
-    }
-  }
-
-  async function preview() {
-    var controller = new AbortController();
-    activePreview = controller;
-    var revision = state.revision;
-    var timer = setTimeout(function () { controller.abort(); }, SAVE_TIMEOUT_MS);
-    var results = [], message = '';
-    refreshShopping();
-    try {
-      var res = await sessionFetch(previewUrl, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: previewBody(),
-        redirect: 'manual', credentials: 'same-origin', signal: controller.signal
-      });
-      if (res.type === 'opaqueredirect') {
-        message = 'Your session ended. Sign in again in another tab to preview estimates.';
-      } else if (res.ok) {
-        results = await res.json();
-        if (!results.length) message = 'Place lights to see run estimates.';
-      } else {
-        message = (await res.text()).trim() || 'Could not preview estimates.';
-      }
-    } catch (_) {
-      message = 'Could not preview estimates. Check your connection and try again.';
-    } finally {
-      clearTimeout(timer);
-      if (activePreview === controller) activePreview = null;
-    }
-    // A slow reply must never replace the estimate for a newer draft.
-    if (revision === state.revision) showEstimates(results, message);
-  }
-
-  // save counts as saved only on 204. A redirect (an ended sign-in answers
-  // 303 to /login or /verify-email) is not followed: sessionFetch renews an
-  // expired session and retries once, and every other outcome
-  // keeps the layout on screen and shows a failure message.
-  async function save() {
-    if (state.referenceChanged && state.reference && !Number.isFinite(lengthInput.valueAsNumber)) {
-      showStatus('Enter the real length of the reference line before saving.', false);
-      lengthInput.focus();
-      return;
-    }
-    var controller = new AbortController();
-    var timer = setTimeout(function () { controller.abort(); }, SAVE_TIMEOUT_MS);
-    // The revision this request carries: a 204 counts as saved only if the
-    // layout on screen is still that one.
-    var sentRevision = state.revision;
-    saveButton.disabled = true;
-    showStatus('Saving…', true);
-    try {
-      var res = await sessionFetch(saveUrl, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: saveBody(),
-        redirect: 'manual',
-        credentials: 'same-origin',
-        signal: controller.signal
-      });
-      if (res.type === 'opaqueredirect') {
-        showStatus('Your session ended. Sign in again in another tab, then press Save here; this layout stays on screen.', false);
-      } else if (res.status === 204) {
-        savedRevision = sentRevision;
-        if (state.revision === sentRevision) {
-          state.referenceChanged = false;
-          showStatus('Saved.', true);
-        } else {
-          showStatus('Changes made while saving are not saved yet. Press Save again.', false);
-        }
-        refreshShopping();
-      } else {
-        var text = '';
-        try { text = (await res.text()).trim(); } catch (_) { /* fall through to the generic text */ }
-        showStatus(text || 'Could not save (status ' + res.status + ').', false);
-      }
-    } catch (_) {
-      showStatus('Could not save. Check your connection and try again.', false);
-    } finally {
-      clearTimeout(timer);
-      saveButton.disabled = false;
-    }
-  }
-
-  saveButton.addEventListener('click', save);
+  saveButton.addEventListener('click', sync.save);
   render();
 })();

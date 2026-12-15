@@ -38,7 +38,6 @@ var exceptions = []string{
 	"internal/http/handlers/designs_test.go",
 	"internal/http/handlers/domain_templates_test.go",
 	"internal/http/router_test.go",
-	"web/static/js/design-editor.js",
 }
 
 // vendored are third-party files kept in the tree as published, exempt by
