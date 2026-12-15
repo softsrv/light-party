@@ -149,10 +149,12 @@ Cross-cutting concerns live in middleware and are composed on the router.
 │       ├── css/
 │       │   └── app.css          # Tailwind input file (source); output goes to dist/
 │       └── js/
-│           ├── theme.js         # Restores the browser's Light/Dark/Dracula choice before CSS
-│           ├── app.js           # Minimal JS: HTMX config, token-refresh listener
-│           ├── design-marks.js  # Design editor mark builder (runs, rings, delete controls); a Go test compares it with the server's markup
-│           └── design-editor.js # Design editor: place, move, stretch and delete lights on the photo, Save
+│           ├── theme.js          # Restores the browser's Light/Dark/Dracula choice before CSS
+│           ├── app.js            # Minimal JS: HTMX config, token-refresh listener
+│           ├── design-marks.js   # Design editor mark builder (runs, rings, delete controls); a Go test compares it with the server's markup
+│           ├── design-session.js # Design editor session: sessionFetch renews an expired session once and retries
+│           ├── design-sync.js    # Design editor server calls: live estimate preview, shopping list, Save, unsaved-edits guard
+│           └── design-editor.js  # Design editor: place, move, stretch and delete lights on the photo
 │
 ├── db/
 │   ├── migrations/              # golang-migrate numbered SQL files
