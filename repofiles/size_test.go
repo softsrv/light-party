@@ -33,8 +33,6 @@ const gitTimeout = 30 * time.Second
 // is exempt from the limit, not from growing; do not add to this list.
 var exceptions = []string{
 	"docs/docs_test.go",
-	"internal/http/handlers/designs_test.go",
-	"internal/http/handlers/domain_templates_test.go",
 	"web/static/js/design-editor.js",
 }
 
