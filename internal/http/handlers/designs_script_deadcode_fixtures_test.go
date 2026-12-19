@@ -45,7 +45,7 @@ func TestDeadScriptCodeBadFixtures(t *testing.T) {
 		{"same name declared and used in another file", []scriptFile{
 			{"a.js", "function twin() {}"},
 			{"b.js", "function twin() {} twin();"},
-		}, []string{"a.js: function twin is never referenced in code"}},
+		}, []string{"a.js: function twin is never referenced in code", "b.js: top-level twin is also bound by a.js at b.js:1:10"}},
 		{"published but used only in its own file", []scriptFile{
 			{"a.js", "window.LightPartyEditor.mine = function () {}; window.LightPartyEditor.mine();"},
 			{"b.js", "var x = 1;"},

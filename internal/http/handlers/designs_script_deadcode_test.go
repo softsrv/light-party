@@ -3,6 +3,7 @@ package handlers_test
 import (
 	"fmt"
 	"io/fs"
+	"maps"
 	"slices"
 	"sort"
 	"testing"
@@ -20,10 +21,21 @@ import (
 func deadScriptCode(scripts []scriptFile) []string {
 	var out []string
 	var all []scriptFacts
+	firstTop := map[string]string{} // a top-level name to the script that bound it first
 	for _, s := range scripts {
 		facts, errs := analyzeScript(s)
 		out = append(out, errs...)
 		all = append(all, facts)
+		// Classic scripts share one top level: a name a later script binds
+		// again is the earlier script's binding (a bare `var x;` keeps its
+		// value), which a walk of each file alone cannot follow.
+		for _, name := range slices.Sorted(maps.Keys(facts.top)) {
+			if first, ok := firstTop[name]; ok {
+				out = append(out, fmt.Sprintf("%s: top-level %s is also bound by %s at %s", s.Path, name, first, facts.top[name].declared))
+				continue
+			}
+			firstTop[name] = s.Path
+		}
 	}
 	for _, f := range all {
 		for _, fn := range f.funcs {

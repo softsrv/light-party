@@ -93,6 +93,8 @@ type scopeWalk struct {
 	scope     *jsScope
 	ids       []idUse
 	dots      []dotUse
+	computed  []bracketUse
+	top       map[string]*jsBinding
 	funcs     []*jsBinding
 	published []pubMember
 	errs      []string
@@ -106,6 +108,7 @@ type scriptFacts struct {
 	funcs     []*jsBinding
 	published []pubMember
 	members   map[string]bool
+	top       map[string]*jsBinding // the script's top-level bindings, shared with every script
 }
 
 func (w *scopeWalk) pos(n ast.Node) file.Position {
@@ -135,6 +138,9 @@ func (w *scopeWalk) pop() { w.scope = w.scope.parent }
 func (w *scopeWalk) declare(s *jsScope, id *ast.Identifier, fn, alias bool) *jsBinding {
 	name := id.Name.String()
 	w.guardBinding(id)
+	if s.parent == nil && slices.Contains(scriptGlobals, name) && !slices.Contains(reservedNames, name) { // would rebind it for every later script
+		w.errorf(id, "top-level binding of the global %s", name)
+	}
 	if b, ok := s.names[name]; ok {
 		if b.fn || b.nsAlias || fn || alias {
 			w.errorf(id, "redeclared %s", name)
@@ -159,6 +165,14 @@ func (w *scopeWalk) bind(list []*ast.Binding, isVar bool) {
 			w.unsupported(b.Target)
 			w.expr(b.Initializer)
 			continue
+		}
+		// A var hoists past the blocks around it, but its initializer writes
+		// the nearest binding of its name: a catch parameter or a block-bound
+		// name between here and the function scope would take the value.
+		for in := w.scope; in != s; in = in.parent {
+			if _, ok := in.names[id.Name.String()]; ok {
+				w.errorf(id, "var %s redeclares a block-bound name", id.Name.String())
+			}
 		}
 		if win := nsWindow(b.Initializer); win != nil {
 			w.declare(s, id, false, true)
@@ -294,7 +308,7 @@ func (w *scopeWalk) expr(e ast.Expression) {
 		w.dot(n, 0)
 	case *ast.BracketExpression:
 		w.expr(n.Left)
-		w.guardBracket(n.Member)
+		w.guardBracket(n)
 		w.expr(n.Member)
 	case *ast.CallExpression:
 		w.expr(n.Callee)
@@ -420,6 +434,7 @@ func analyzeScript(f scriptFile) (scriptFacts, []string) {
 	}
 	w := &scopeWalk{prog: prog, path: f.Path}
 	w.push(true, nil)
+	w.top = w.scope.names
 	w.stmts(prog.Body)
 	facts := w.resolve()
 	return facts, w.errs

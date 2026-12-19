@@ -105,6 +105,39 @@ func TestNamespaceFormsFailClosed(t *testing.T) {
 		{name: "a local window", b: "%[1]s window = {}; window.%[3]s;",
 			want: []nsWant{{"b", "binding named window", "window"}}},
 
+		// Classic scripts share one top level; each file is walked alone, so a
+		// name bound in another script fails instead of resolving silently.
+		{name: "alias shared across scripts, bracket write", a: "%[1]s %[2]s = window.LightPartyEditor;", b: "%[2]s['%[3]s'] = 1;",
+			want: []nsWant{{"b", "unresolved name %[2]s", "%[2]s["}}},
+		{name: "alias shared across scripts, dotted write", a: "%[1]s %[2]s = window.LightPartyEditor;", b: "%[2]s.%[3]s = 1;",
+			want: []nsWant{{"b", "unresolved name %[2]s", "%[2]s."}}},
+		{name: "top-level name bound again by a later script", a: "%[1]s %[2]s = window.LightPartyEditor;", b: "var %[2]s; %[2]s.%[3]s = 1;",
+			want: []nsWant{{"b", "top-level %[2]s is also bound by a.js", "%[2]s;"}}},
+		{name: "top-level binding of an allowed global", b: "%[1]s fetch = %[2]s; function %[2]s() {}",
+			want: []nsWant{{"b", "top-level binding of the global fetch", "fetch"}}},
+
+		// A var's initializer writes the nearest binding of its name, not the
+		// hoisted var: redeclaring a catch or block-bound name fails.
+		{name: "var redeclaring a catch parameter", b: "try { throw 0; } catch (%[2]s) { var %[2]s = window.LightPartyEditor; %[2]s['%[3]s'] = 1; }", varOnly: true,
+			want: []nsWant{{"b", "var %[2]s redeclares a block-bound name", "%[2]s = window"}}},
+		{name: "var redeclaring a parameter", b: "function f(%[2]s) { var %[2]s = window.LightPartyEditor; %[2]s.%[3]s = 1; } f();", varOnly: true,
+			want: []nsWant{{"b", "redeclared %[2]s", "%[2]s = window"}}},
+
+		// A bracket key that is not a literal fails unless its object is a
+		// local binding that is not an alias; a key of literals fails anywhere.
+		{name: "computed guarded keys on document", b: "document['default' + 'View']['LightParty' + 'Editor'].%[3]s = 1;",
+			want: []nsWant{{"b", "computed key built only of literals", "'default'"}, {"b", "computed key built only of literals", "'LightParty'"},
+				{"b", "global document used outside a dotted access", "document"}}},
+		{name: "computed template key", b: "document[`default${'View'}`];",
+			want: []nsWant{{"b", "computed key built only of literals", "`"}, {"b", "global document used outside a dotted access", "document"}}},
+		{name: "computed key on window", b: "%[1]s %[2]s = 'x'; window[%[2]s];",
+			want: []nsWant{{"b", "computed key on something other than a local binding", "%[2]s]"}, {"b", "global window used outside", "window["}}},
+		{name: "computed key on an alias", b: "function f() { var %[2]s = window.LightPartyEditor; var k = '%[3]s'; return %[2]s[k]; } f();",
+			want: []nsWant{{"b", "alias %[2]s used as a value", "%[2]s[k"}, {"b", "computed key on something other than a local binding", "k]"}}},
+		{name: "computed key on a call's result", b: "%[1]s %[2]s = '%[3]s'; f()[%[2]s]; function f() { return {}; }",
+			want: []nsWant{{"b", "computed key on something other than a local binding", "%[2]s]"}}},
+		{name: "computed key on a local object passes", b: "%[1]s %[2]s = {}; %[1]s k = '%[3]s'; %[2]s[k] = 1; %[2]s.x[k];"},
+
 		// Node kinds the walker lacks.
 		{name: "switch", b: "switch (%[3]s) { default: }", want: []nsWant{{"b", "unsupported syntax *ast.SwitchStatement", "switch"}}},
 		{name: "do while", b: "do { %[3]s(); } while (false);", want: []nsWant{{"b", "unsupported syntax *ast.DoWhileStatement", "do"}}},
