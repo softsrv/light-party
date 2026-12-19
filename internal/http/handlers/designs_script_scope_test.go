@@ -2,6 +2,7 @@ package handlers_test
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/dop251/goja/ast"
 	"github.com/dop251/goja/file"
@@ -9,16 +10,14 @@ import (
 	"github.com/dop251/goja/token"
 )
 
-// namespaceName is the object the editor scripts publish to each other on.
-const namespaceName = "LightPartyEditor"
-
 type scriptFile struct{ Path, Src string }
 
 // jsBinding is one name a script binds: a function declaration, a var, a
 // let/const, a parameter, a catch parameter or a function expression's name.
 type jsBinding struct {
 	name     string
-	nsAlias  bool // a var bound to window.LightPartyEditor
+	fn       bool // a function declaration, the only kind checked for use
+	nsAlias  bool // bound to window.LightPartyEditor
 	uses     int
 	declared file.Position
 }
@@ -51,9 +50,38 @@ func (s *jsScope) within(b *jsBinding) bool {
 	return false
 }
 
+// useCtx is the position an identifier occurs in. Only ctxDotLeft and ctxNot
+// may hold an alias of the namespace; every other position fails on one.
+type useCtx int
+
+const (
+	ctxValue   useCtx = iota // read as a value: passed, returned, compared, called
+	ctxDotLeft               // the object of a dotted member access
+	ctxNot                   // the operand of !
+	ctxTarget                // assigned, incremented or decremented
+)
+
+// idUse is one identifier occurrence in code, resolved after the whole script
+// is walked, so a write anywhere in the script counts against its binding.
+type idUse struct {
+	id    *ast.Identifier
+	scope *jsScope
+	ctx   useCtx
+	prop  string // with ctxDotLeft, the member name after the dot
+}
+
+// dotUse is one dotted member access; write is 0 for a read, else the
+// operator that writes it (=, +=, ++, --, ...).
 type dotUse struct {
-	node   *ast.DotExpression
-	target bool // assigned to, so a publish
+	node  *ast.DotExpression
+	scope *jsScope
+	write token.Token
+}
+
+// pubMember is one member published on window.LightPartyEditor.
+type pubMember struct {
+	name string
+	at   file.Position
 }
 
 // scopeWalk reads one script's syntax tree. It handles only the syntax the
@@ -63,10 +91,10 @@ type scopeWalk struct {
 	prog      *ast.Program
 	path      string
 	scope     *jsScope
-	uses      map[*ast.Identifier]*jsScope // every identifier read in code, with its scope
+	ids       []idUse
 	dots      []dotUse
 	funcs     []*jsBinding
-	published []string
+	published []pubMember
 	errs      []string
 }
 
@@ -76,7 +104,7 @@ type scopeWalk struct {
 type scriptFacts struct {
 	path      string
 	funcs     []*jsBinding
-	published []string
+	published []pubMember
 	members   map[string]bool
 }
 
@@ -84,8 +112,15 @@ func (w *scopeWalk) pos(n ast.Node) file.Position {
 	return w.prog.File.Position(int(n.Idx0()) - w.prog.File.Base())
 }
 
-func (w *scopeWalk) unsupported(n ast.Node) {
-	w.errs = append(w.errs, fmt.Sprintf("%s: unsupported syntax %T at %s", w.path, n, w.pos(n)))
+// errorf records a failure in the form `<path>: <message> at <path>:<line>:<col>`.
+func (w *scopeWalk) errorf(n ast.Node, format string, args ...any) {
+	w.errs = append(w.errs, fmt.Sprintf("%s: %s at %s", w.path, fmt.Sprintf(format, args...), w.pos(n)))
+}
+
+func (w *scopeWalk) unsupported(n ast.Node) { w.errorf(n, "unsupported syntax %T", n) }
+
+func (w *scopeWalk) use(id *ast.Identifier, ctx useCtx, prop string) {
+	w.ids = append(w.ids, idUse{id: id, scope: w.scope, ctx: ctx, prop: prop})
 }
 
 func (w *scopeWalk) push(fn bool, owner *jsBinding) {
@@ -94,13 +129,25 @@ func (w *scopeWalk) push(fn bool, owner *jsBinding) {
 
 func (w *scopeWalk) pop() { w.scope = w.scope.parent }
 
-func (w *scopeWalk) declare(s *jsScope, id *ast.Identifier) *jsBinding {
-	b := &jsBinding{name: id.Name.String(), declared: w.pos(id)}
-	s.names[b.name] = b
+// declare binds id in s. A repeat of a plain var or parameter is the same
+// binding, as in JavaScript; a repeat involving a function declaration or a
+// namespace alias fails, since either would change what a use resolves to.
+func (w *scopeWalk) declare(s *jsScope, id *ast.Identifier, fn, alias bool) *jsBinding {
+	name := id.Name.String()
+	w.guardBinding(id)
+	if b, ok := s.names[name]; ok {
+		if b.fn || b.nsAlias || fn || alias {
+			w.errorf(id, "redeclared %s", name)
+		}
+		return b
+	}
+	b := &jsBinding{name: name, fn: fn, nsAlias: alias, declared: w.pos(id)}
+	s.names[name] = b
 	return b
 }
 
 // bind declares a var (in the nearest function scope) or a let/const (here).
+// A binding initialised with window.LightPartyEditor is an alias of it.
 func (w *scopeWalk) bind(list []*ast.Binding, isVar bool) {
 	s := w.scope
 	for isVar && !s.fn {
@@ -110,22 +157,17 @@ func (w *scopeWalk) bind(list []*ast.Binding, isVar bool) {
 		id, ok := b.Target.(*ast.Identifier)
 		if !ok {
 			w.unsupported(b.Target)
+			w.expr(b.Initializer)
 			continue
 		}
-		decl := w.declare(s, id)
-		decl.nsAlias = w.isNamespaceDot(b.Initializer)
+		if win := nsWindow(b.Initializer); win != nil {
+			w.declare(s, id, false, true)
+			w.use(win, ctxDotLeft, namespaceName)
+			continue
+		}
+		w.declare(s, id, false, false)
 		w.expr(b.Initializer)
 	}
-}
-
-// isNamespaceDot reports `window.LightPartyEditor`, with window the global.
-func (w *scopeWalk) isNamespaceDot(e ast.Expression) bool {
-	d, ok := e.(*ast.DotExpression)
-	if !ok || d.Identifier.Name.String() != namespaceName {
-		return false
-	}
-	left, ok := d.Left.(*ast.Identifier)
-	return ok && left.Name.String() == "window" && w.scope.lookup("window") == nil
 }
 
 // function walks a function's parameters and body in a new function scope.
@@ -133,7 +175,7 @@ func (w *scopeWalk) function(f *ast.FunctionLiteral, owner *jsBinding) {
 	w.push(true, owner)
 	defer w.pop()
 	if owner == nil && f.Name != nil { // a function expression's own name
-		w.declare(w.scope, f.Name)
+		w.declare(w.scope, f.Name, false, false)
 	}
 	if f.ParameterList.Rest != nil {
 		w.unsupported(f.ParameterList.Rest)
@@ -144,7 +186,7 @@ func (w *scopeWalk) function(f *ast.FunctionLiteral, owner *jsBinding) {
 			w.unsupported(p)
 			continue
 		}
-		w.declare(w.scope, id)
+		w.declare(w.scope, id, false, false)
 	}
 	w.stmts(f.Body.List)
 }
@@ -158,7 +200,9 @@ func (w *scopeWalk) block(list []ast.Statement) {
 func (w *scopeWalk) stmts(list []ast.Statement) {
 	for _, s := range list { // function declarations are hoisted to their scope
 		if fd, ok := s.(*ast.FunctionDeclaration); ok {
-			w.funcs = append(w.funcs, w.declare(w.scope, fd.Function.Name)) // the only kind checked for use
+			if b := w.declare(w.scope, fd.Function.Name, true, false); !slices.Contains(w.funcs, b) {
+				w.funcs = append(w.funcs, b)
+			}
 		}
 	}
 	for _, s := range list {
@@ -168,7 +212,7 @@ func (w *scopeWalk) stmts(list []ast.Statement) {
 
 func (w *scopeWalk) stmt(s ast.Statement) {
 	switch n := s.(type) {
-	case nil, *ast.EmptyStatement:
+	case nil, *ast.EmptyStatement: // nil: an if without else
 	case *ast.FunctionDeclaration:
 		w.function(n.Function, w.scope.names[n.Function.Name.Name.String()])
 	case *ast.BlockStatement:
@@ -210,7 +254,7 @@ func (w *scopeWalk) stmt(s ast.Statement) {
 		if n.Catch != nil {
 			w.push(false, nil)
 			if id, ok := n.Catch.Parameter.(*ast.Identifier); ok {
-				w.declare(w.scope, id)
+				w.declare(w.scope, id, false, false)
 			} else if n.Catch.Parameter != nil {
 				w.unsupported(n.Catch.Parameter)
 			}
@@ -231,21 +275,26 @@ func (w *scopeWalk) exprs(list []ast.Expression) {
 	}
 }
 
+// expr walks an expression in value position.
 func (w *scopeWalk) expr(e ast.Expression) {
 	switch n := e.(type) {
-	case nil, *ast.StringLiteral, *ast.NumberLiteral, *ast.BooleanLiteral, *ast.NullLiteral, *ast.ThisExpression, *ast.RegExpLiteral:
+	case nil, *ast.StringLiteral, *ast.NumberLiteral, *ast.BooleanLiteral, *ast.NullLiteral, *ast.RegExpLiteral:
 	case *ast.TemplateLiteral:
 		if n.Tag != nil {
 			w.unsupported(n.Tag)
 		}
 		w.exprs(n.Expressions)
 	case *ast.Identifier:
-		w.uses[n] = w.scope
-	case *ast.DotExpression: // the name after the dot is a member, never a variable
-		w.dots = append(w.dots, dotUse{node: n})
-		w.expr(n.Left)
+		w.use(n, ctxValue, "")
+	case *ast.DotExpression:
+		if nsWindow(n) != nil {
+			w.errorf(n, "namespace used as a value")
+			return
+		}
+		w.dot(n, 0)
 	case *ast.BracketExpression:
 		w.expr(n.Left)
+		w.guardBracket(n.Member)
 		w.expr(n.Member)
 	case *ast.CallExpression:
 		w.expr(n.Callee)
@@ -254,21 +303,12 @@ func (w *scopeWalk) expr(e ast.Expression) {
 		w.expr(n.Callee)
 		w.exprs(n.ArgumentList)
 	case *ast.AssignExpression:
-		if d, ok := n.Left.(*ast.DotExpression); ok {
-			w.dots = append(w.dots, dotUse{node: d, target: true})
-			w.expr(d.Left)
-		} else {
-			w.expr(n.Left)
-		}
-		if n.Operator == token.ASSIGN && w.isNamespaceDot(n.Left) {
-			w.publishKeys(n.Right)
-		}
-		w.expr(n.Right)
+		w.assign(n)
 	case *ast.BinaryExpression:
 		w.expr(n.Left)
 		w.expr(n.Right)
 	case *ast.UnaryExpression:
-		w.expr(n.Operand)
+		w.unary(n)
 	case *ast.ConditionalExpression:
 		w.expr(n.Test)
 		w.expr(n.Consequent)
@@ -280,14 +320,7 @@ func (w *scopeWalk) expr(e ast.Expression) {
 	case *ast.ArrayLiteral:
 		w.exprs(n.Value)
 	case *ast.ObjectLiteral:
-		for _, p := range n.Value {
-			k, ok := p.(*ast.PropertyKeyed)
-			if !ok || k.Computed || k.Kind != ast.PropertyKindValue {
-				w.unsupported(p)
-				continue
-			}
-			w.expr(k.Value) // the key is a member name, never a variable
-		}
+		w.object(n, false)
 	case *ast.FunctionLiteral:
 		w.function(n, nil)
 	default:
@@ -295,81 +328,99 @@ func (w *scopeWalk) expr(e ast.Expression) {
 	}
 }
 
-// publishKeys records every key of an object literal assigned to
-// window.LightPartyEditor, directly or as an operand of ||.
-func (w *scopeWalk) publishKeys(e ast.Expression) {
-	switch n := e.(type) {
-	case *ast.ObjectLiteral:
-		for _, p := range n.Value {
-			if k, ok := p.(*ast.PropertyKeyed); ok && !k.Computed {
-				if key, ok := k.Key.(*ast.StringLiteral); ok {
-					w.published = append(w.published, key.Value.String())
-				}
+// dot walks a dotted member access; its object is the only expression
+// position, besides !, where an alias of the namespace may stand.
+func (w *scopeWalk) dot(n *ast.DotExpression, write token.Token) {
+	w.guardProperty(n)
+	if win := nsWindow(n.Left); win != nil {
+		w.use(win, ctxDotLeft, namespaceName)
+	} else if id, ok := n.Left.(*ast.Identifier); ok {
+		w.use(id, ctxDotLeft, n.Identifier.Name.String())
+	} else {
+		w.expr(n.Left)
+	}
+	w.dots = append(w.dots, dotUse{node: n, scope: w.scope, write: write})
+}
+
+func (w *scopeWalk) assign(n *ast.AssignExpression) {
+	switch left := n.Left.(type) {
+	case *ast.Identifier:
+		w.use(left, ctxTarget, "")
+	case *ast.DotExpression:
+		if win := nsWindow(left); win != nil {
+			w.use(win, ctxDotLeft, namespaceName)
+			w.publishIdiom(n)
+			return
+		}
+		w.dot(left, n.Operator)
+	default: // a bracket or a pattern: on the namespace or an alias, a value use
+		w.expr(n.Left)
+	}
+	w.expr(n.Right)
+}
+
+func (w *scopeWalk) unary(n *ast.UnaryExpression) {
+	switch n.Operator {
+	case token.INCREMENT, token.DECREMENT: // the operand is written, as by an assignment
+		switch op := n.Operand.(type) {
+		case *ast.Identifier:
+			w.use(op, ctxTarget, "")
+		case *ast.DotExpression:
+			if nsWindow(op) != nil {
+				w.errorf(op, "unresolved write to the namespace")
+				return
 			}
+			w.dot(op, n.Operator)
+		default:
+			w.expr(n.Operand)
 		}
-	case *ast.BinaryExpression:
-		if n.Operator == token.LOGICAL_OR {
-			w.publishKeys(n.Left)
-			w.publishKeys(n.Right)
+	case token.NOT: // the guard `!editorNs`
+		if id, ok := n.Operand.(*ast.Identifier); ok {
+			w.use(id, ctxNot, "")
+		} else if win := nsWindow(n.Operand); win != nil {
+			w.use(win, ctxDotLeft, namespaceName)
+		} else {
+			w.expr(n.Operand)
 		}
+	case token.DELETE:
+		w.unsupported(n)
+	default:
+		w.expr(n.Operand)
 	}
 }
 
-// nsMember reports whether a dot's left side is window.LightPartyEditor, or a
-// name whose own binding is an alias of it.
-func (w *scopeWalk) nsMember(left ast.Expression, at *jsScope) bool {
-	if id, ok := left.(*ast.Identifier); ok {
-		b := at.lookup(id.Name.String())
-		return b != nil && b.nsAlias
+// object walks a plain object literal; publish records its keys as members of
+// window.LightPartyEditor.
+func (w *scopeWalk) object(n *ast.ObjectLiteral, publish bool) {
+	for _, p := range n.Value {
+		k, ok := p.(*ast.PropertyKeyed)
+		if !ok || k.Computed || k.Kind != ast.PropertyKindValue {
+			w.unsupported(p)
+			continue
+		}
+		key, ok := k.Key.(*ast.StringLiteral)
+		if !ok {
+			w.unsupported(k.Key)
+			continue
+		}
+		w.guardKey(key)
+		if publish {
+			w.published = append(w.published, pubMember{key.Value.String(), w.pos(key)})
+		}
+		w.expr(k.Value) // the key is a member name, never a variable
 	}
-	d, ok := left.(*ast.DotExpression)
-	if !ok || d.Identifier.Name.String() != namespaceName {
-		return false
-	}
-	win, ok := d.Left.(*ast.Identifier)
-	return ok && win.Name.String() == "window" && w.uses[win] != nil && w.uses[win].lookup("window") == nil
 }
 
-// analyzeScript parses one script, resolves each identifier to its nearest
-// lexical binding and credits only that binding.
+// analyzeScript parses one script, walks it and resolves every identifier to
+// its nearest lexical binding, crediting only that binding.
 func analyzeScript(f scriptFile) (scriptFacts, []string) {
 	prog, err := parser.ParseFile(nil, f.Path, f.Src, 0)
 	if err != nil {
 		return scriptFacts{}, []string{fmt.Sprintf("%s does not parse: %v", f.Path, err)}
 	}
-	w := &scopeWalk{prog: prog, path: f.Path, uses: map[*ast.Identifier]*jsScope{}}
+	w := &scopeWalk{prog: prog, path: f.Path}
 	w.push(true, nil)
 	w.stmts(prog.Body)
-	for id, at := range w.uses {
-		if b := at.lookup(id.Name.String()); b != nil && !at.within(b) { // a function calling itself is not a use
-			b.uses++
-		}
-	}
-	facts := scriptFacts{path: f.Path, funcs: w.funcs, published: w.published, members: map[string]bool{}}
-	for _, d := range w.dots {
-		at := w.uses[leftmost(d.node)]
-		if at == nil || !w.nsMember(d.node.Left, at) {
-			continue
-		}
-		if d.target {
-			facts.published = append(facts.published, d.node.Identifier.Name.String())
-		} else {
-			facts.members[d.node.Identifier.Name.String()] = true
-		}
-	}
+	facts := w.resolve()
 	return facts, w.errs
-}
-
-// leftmost is the identifier a dot chain starts from, whose scope is the dot's.
-func leftmost(e ast.Expression) *ast.Identifier {
-	for {
-		switch n := e.(type) {
-		case *ast.DotExpression:
-			e = n.Left
-		case *ast.Identifier:
-			return n
-		default:
-			return nil
-		}
-	}
 }
